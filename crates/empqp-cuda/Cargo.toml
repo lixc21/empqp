@@ -1,0 +1,42 @@
+[package]
+name = "empqp-cuda"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "LICENSE"
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/empqp-cuda"
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "CUDA GPU batch evaluator for explicit mpQP/mpLP solution tables with C99 and PyTorch bindings."
+build = "build.rs"
+exclude = [
+    "target/",
+    "target_*/",
+    "docs/",
+    "private/",
+    "tmp/",
+    "*.empqpsol",
+    "*.empsol",
+    "*.mpqpbin",
+    "*.jsonl",
+    "*.profraw",
+    "*.profdata",
+]
+
+[lib]
+name = "empqp_cuda"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+cuda = []
+
+[dependencies]
+empqp-core = { version = "1.0.0", path = "../empqp-core" }
+empqp-online = { version = "1.0.0", path = "../empqp-online" }
+
+[lints]
+workspace = true

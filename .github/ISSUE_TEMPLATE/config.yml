@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/lixc21/empqp/security/advisories/new
+    about: Report security issues privately via GitHub Security Advisories instead of opening a public issue.
+  - name: Documentation & Quick Start
+    url: https://github.com/lixc21/empqp#readme
+    about: Check the README, examples, and CHANGELOG before filing a question.

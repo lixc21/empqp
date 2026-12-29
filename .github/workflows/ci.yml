@@ -1,0 +1,1705 @@
+name: empQP Multi-Platform CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  static-contracts:
+    name: Static Contracts (Fmt, Zero-Dep, Portable, Safe FMA, Hygiene)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check rustfmt across entire workspace
+        shell: bash
+        run: cargo fmt --all -- --check
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify no tracked Python bytecode or cache files in repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          tracked_pyc=$(git ls-files '*.pyc' '*.pyo' '*__pycache__*')
+          if [ -n "$tracked_pyc" ]; then
+            echo "ERROR: tracked Python bytecode/cache files found:" >&2
+            echo "$tracked_pyc" >&2
+            exit 1
+          fi
+          echo "Tracked bytecode check passed (0 .pyc/.pyo/__pycache__ files)."
+
+      - name: Audit workspace members, zero external deps, zero target-cpu=native, safe FMA, CUDA host FMA, & release hygiene
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          root = pathlib.Path(".")
+          errors: list[str] = []
+
+          # 1. Assert all 8 expected workspace crates exist and have zero external runtime dependencies.
+          root_toml = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+          ws_pkg = root_toml.get("workspace", {}).get("package", {})
+          ws_version = ws_pkg.get("version")
+          if not isinstance(ws_version, str) or not ws_version:
+              errors.append("Cargo.toml [workspace.package].version must be a non-empty string")
+
+          expected_members = {
+              "crates/empqp-core",
+              "crates/empqp-online",
+              "crates/empqp-offline",
+              "crates/empqp-verify",
+              "crates/empqp-cli",
+              "crates/empqp-codegen-c",
+              "crates/empqp-cuda",
+              "crates/empqp-ffi",
+          }
+          actual_members = set(root_toml.get("workspace", {}).get("members", []))
+          missing_members = sorted(expected_members - actual_members)
+          if missing_members:
+              errors.append(f"Cargo.toml [workspace].members missing required crates: {missing_members}")
+
+          ws_deps = root_toml.get("workspace", {}).get("dependencies", {})
+          for name, spec in ws_deps.items():
+              if not (isinstance(spec, dict) and "path" in spec and "git" not in spec and "registry" not in spec):
+                  errors.append(f"Cargo.toml [workspace.dependencies]: forbidden external crate '{name}': {spec!r}")
+              elif "version" in spec and spec["version"] != ws_version:
+                  errors.append(
+                      f"Cargo.toml [workspace.dependencies]: '{name}' version {spec['version']!r} != workspace version {ws_version!r}"
+                  )
+
+          crate_manifests = sorted(root.glob("crates/*/Cargo.toml"))
+          if len(crate_manifests) < len(expected_members):
+              errors.append(f"Expected at least {len(expected_members)} crates/*/Cargo.toml manifests, found {len(crate_manifests)}")
+
+          workspace_crate_names = {pathlib.Path(m).name for m in actual_members}
+
+          def check_runtime_deps(manifest: pathlib.Path, section: str, deps: dict) -> None:
+              for name, spec in deps.items():
+                  if not isinstance(spec, dict):
+                      errors.append(f"{manifest} [{section}]: forbidden external crate '{name}' = {spec!r}")
+                      continue
+                  if spec.get("workspace") is True:
+                      if name not in ws_deps or name not in workspace_crate_names:
+                          errors.append(
+                              f"{manifest} [{section}]: workspace dep '{name}' not declared in [workspace.dependencies] or members"
+                          )
+                      continue
+                  has_path = "path" in spec
+                  has_forbidden = any(k in spec for k in ("git", "registry"))
+                  if not has_path or has_forbidden:
+                      errors.append(f"{manifest} [{section}]: forbidden external crate '{name}' = {spec!r}")
+                      continue
+                  if "version" in spec and spec["version"] != ws_version:
+                      errors.append(
+                          f"{manifest} [{section}]: workspace dep '{name}' version {spec['version']!r} != {ws_version!r}"
+                      )
+                  resolved = (manifest.parent / spec["path"]).resolve()
+                  if not resolved.is_relative_to((root / "crates").resolve()):
+                      errors.append(f"{manifest} [{section}]: path dependency '{name}' escapes crates/: {spec['path']}")
+                  if name not in workspace_crate_names:
+                      errors.append(f"{manifest} [{section}]: dependency '{name}' is not a registered workspace member")
+
+          for manifest in crate_manifests:
+              doc = tomllib.loads(manifest.read_text(encoding="utf-8"))
+              for dep_sec in ("dependencies", "dev-dependencies", "build-dependencies"):
+                  check_runtime_deps(manifest, dep_sec, doc.get(dep_sec, {}))
+              for target_cfg, target_tbl in doc.get("target", {}).items():
+                  if isinstance(target_tbl, dict):
+                      for dep_sec in ("dependencies", "dev-dependencies", "build-dependencies"):
+                          check_runtime_deps(
+                              manifest,
+                              f"target.{target_cfg}.{dep_sec}",
+                              target_tbl.get(dep_sec, {}),
+                          )
+
+          # Helper: strip Rust/C comments while keeping exact line counts
+          def strip_c_like_comments(src: str, nested_block: bool = True) -> str:
+              out: list[str] = []
+              i, n = 0, len(src)
+              while i < n:
+                  if src[i:i + 2] == "//":
+                      while i < n and src[i] != "\n":
+                          i += 1
+                  elif src[i:i + 2] == "/*":
+                      depth = 1
+                      i += 2
+                      while i < n and depth > 0:
+                          if nested_block and src[i:i + 2] == "/*":
+                              depth += 1
+                              i += 2
+                          elif src[i:i + 2] == "*/":
+                              depth -= 1
+                              i += 2
+                          else:
+                              if src[i] == "\n":
+                                  out.append("\n")
+                              i += 1
+                  else:
+                      out.append(src[i])
+                      i += 1
+              return "".join(out)
+
+          # 2. Zero `-C target-cpu=native` in build config and non-comment source files
+          native_re = re.compile(r"target-cpu\s*=\s*['\"]?native\b", re.IGNORECASE)
+          config_targets = [
+              root / "Cargo.toml",
+              *crate_manifests,
+              *sorted(root.glob(".cargo/config*")),
+              *sorted(root.glob("crates/**/build.rs")),
+              *sorted(root.glob("bindings/**/pyproject.toml")),
+          ]
+          for path in config_targets:
+              if not path.is_file():
+                  continue
+              text = path.read_text(encoding="utf-8", errors="replace")
+              if path.suffix == ".rs":
+                  text = strip_c_like_comments(text, nested_block=True)
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  if native_re.search(line):
+                      errors.append(f"{path}:{lineno}: forbidden target-cpu=native: {line.strip()}")
+
+          rs_files = sorted(root.glob("crates/**/*.rs"))
+          for path in rs_files:
+              cleaned = strip_c_like_comments(path.read_text(encoding="utf-8"), nested_block=True)
+              for lineno, line in enumerate(cleaned.splitlines(), 1):
+                  if native_re.search(line):
+                      errors.append(f"{path}:{lineno}: forbidden target-cpu=native: {line.strip()}")
+
+          # 3. Zero unprotected `.mul_add(` / `::mul_add(` outside FMA/NEON target_feature or cfg guards
+          def is_fma_neon_guard(attr: str) -> bool:
+              compact = " ".join(attr.split())
+              tf_match = re.search(r'target_feature\s*\(\s*enable\s*=\s*"([^"]+)"\s*\)', compact)
+              if tf_match:
+                  feats = {f.strip() for f in tf_match.group(1).split(",")}
+                  if "fma" in feats or "neon" in feats:
+                      return True
+              if re.match(r"^cfg\s*\(", compact) and not re.match(r"^cfg\s*\(\s*not\s*\(", compact):
+                  if re.search(r'\bnot\s*\([^)]*target_feature\s*=\s*"(?:fma|neon)"', compact):
+                      return False
+                  if re.search(r'target_feature\s*=\s*"fma"', compact):
+                      return True
+                  if (
+                      re.search(r'all\s*\([^)]*target_arch\s*=\s*"aarch64"', compact)
+                      and re.search(r'all\s*\([^)]*target_feature\s*=\s*"neon"', compact)
+                  ):
+                      return True
+              return False
+
+          protected_mul_add = 0
+          for path in rs_files:
+              src = path.read_text(encoding="utf-8")
+              i, n, line = 0, len(src), 1
+              depth = 0
+              guard_depths: list[int] = []
+              pending_guard = False
+
+              while i < n:
+                  ch = src[i]
+                  if ch == "\n":
+                      line += 1
+                      i += 1
+                      continue
+                  if src[i:i + 2] == "//":
+                      while i < n and src[i] != "\n":
+                          i += 1
+                      continue
+                  if src[i:i + 2] == "/*":
+                      cdepth = 1
+                      i += 2
+                      while i < n and cdepth > 0:
+                          if src[i:i + 2] == "/*":
+                              cdepth += 1
+                              i += 2
+                          elif src[i:i + 2] == "*/":
+                              cdepth -= 1
+                              i += 2
+                          else:
+                              if src[i] == "\n":
+                                  line += 1
+                              i += 1
+                      continue
+                  if src[i:i + 2] == "#[":
+                      i += 2
+                      bdepth = 1
+                      start = i
+                      in_str = False
+                      while i < n and bdepth > 0:
+                          c = src[i]
+                          if c == "\n":
+                              line += 1
+                          if in_str:
+                              if c == "\\" and i + 1 < n:
+                                  i += 2
+                                  continue
+                              if c == '"':
+                                  in_str = False
+                          else:
+                              if c == '"':
+                                  in_str = True
+                              elif c == "[":
+                                  bdepth += 1
+                              elif c == "]":
+                                  bdepth -= 1
+                          i += 1
+                      attr_body = src[start:i - 1]
+                      if is_fma_neon_guard(attr_body):
+                          pending_guard = True
+                      continue
+                  raw_m = re.match(r'b?r(#*)"', src[i:i + 16])
+                  if raw_m and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+                      hashes = raw_m.group(1)
+                      i += raw_m.end()
+                      end_tok = '"' + hashes
+                      end_idx = src.find(end_tok, i)
+                      if end_idx == -1:
+                          break
+                      line += src.count("\n", i, end_idx + len(end_tok))
+                      i = end_idx + len(end_tok)
+                      continue
+                  if ch == '"' or (src[i:i + 2] == 'b"' and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"))):
+                      i += 2 if ch == "b" else 1
+                      while i < n:
+                          if src[i] == "\n":
+                              line += 1
+                          if src[i] == "\\" and i + 1 < n:
+                              if src[i + 1] == "\n":
+                                  line += 1
+                              i += 2
+                              continue
+                          if src[i] == '"':
+                              i += 1
+                              break
+                          i += 1
+                      continue
+                  if ch == "'":
+                      cm = re.match(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'", src[i:i + 16])
+                      if cm:
+                          i += cm.end()
+                          continue
+                      i += 1
+                      continue
+                  if ch == "{":
+                      depth += 1
+                      if pending_guard:
+                          guard_depths.append(depth)
+                          pending_guard = False
+                      i += 1
+                      continue
+                  if ch == "}":
+                      if guard_depths and guard_depths[-1] == depth:
+                          guard_depths.pop()
+                      depth = max(0, depth - 1)
+                      pending_guard = False
+                      i += 1
+                      continue
+                  if ch == ";":
+                      pending_guard = False
+                      i += 1
+                      continue
+                  if src[i:i + 9] == ".mul_add(" or src[i:i + 10] == "::mul_add(":
+                      if not guard_depths:
+                          errors.append(f"{path}:{line}: unprotected mul_add outside FMA/NEON guard")
+                      else:
+                          protected_mul_add += 1
+                      i += 9 if src[i] == "." else 10
+                      continue
+                  i += 1
+
+          # 4. Zero host-side `fma`/`fmaf`/`fmal` calls inside CUDA `.cu` sources.
+          cu_files = sorted(root.glob("crates/**/*.cu"))
+          if not cu_files:
+              errors.append("Expected CUDA source files under crates/**/*.cu, found 0")
+          device_fma_calls = 0
+          for cu_path in cu_files:
+              cleaned = strip_c_like_comments(cu_path.read_text(encoding="utf-8"), nested_block=False)
+              # Track brace scopes (including inside `namespace { ... }` and `struct { ... }`)
+              # for `__device__` / `__global__` (and NOT `__host__`) functions.
+              brace_depth = 0
+              device_depths: list[int] = []
+              header_buf: list[str] = []
+              for lineno, raw_line in enumerate(cleaned.splitlines(), 1):
+                  line_no_str = re.sub(r'"(?:\\.|[^"\\])*"', '""', raw_line)
+                  for tok in re.finditer(r"__device__|__global__|__host__|\bfma[fl]?\s*\(|[{}]|;", line_no_str):
+                      s = tok.group(0)
+                      if s in ("__device__", "__global__", "__host__"):
+                          if not device_depths:
+                              header_buf.append(s)
+                      elif s == "{":
+                          brace_depth += 1
+                          if not device_depths and header_buf:
+                              is_dev = ("__device__" in header_buf or "__global__" in header_buf) and ("__host__" not in header_buf)
+                              if is_dev:
+                                  device_depths.append(brace_depth)
+                              header_buf.clear()
+                      elif s == "}":
+                          if device_depths and device_depths[-1] == brace_depth:
+                              device_depths.pop()
+                          brace_depth = max(0, brace_depth - 1)
+                          if not device_depths:
+                              header_buf.clear()
+                      elif s == ";":
+                          if not device_depths:
+                              header_buf.clear()
+                      else:
+                          # Matched fma/fmaf/fmal call
+                          if not device_depths:
+                              errors.append(f"{cu_path}:{lineno}: forbidden host-side CUDA FMA call: {raw_line.strip()}")
+                          else:
+                              device_fma_calls += 1
+
+          # 5. Zero private workstation paths in release deliverables.
+          hygiene_re = re.compile(
+              r"/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\",
+              re.IGNORECASE,
+          )
+          hygiene_roots = [
+              root / "Cargo.toml",
+              root / "CMakeLists.txt",
+              root / "rustfmt.toml",
+              root / "mkdocs.yml",
+              root / "README.md",
+              root / "CHANGELOG.md",
+              root / "CITATION.cff",
+              root / "CONTRIBUTING.md",
+              root / "SECURITY.md",
+              root / "CODE_OF_CONDUCT.md",
+              root / "LICENSE",
+              *sorted(root.glob("crates/**/*")),
+              *sorted(root.glob("bindings/**/*")),
+              *sorted(root.glob("examples/**/*")),
+              *sorted(root.glob("guide/**/*")),
+              *sorted(root.glob("notebooks/**/*")),
+          ]
+          hygiene_checked = 0
+          for path in hygiene_roots:
+              if not path.is_file():
+                  continue
+              if any(p in ("target", "target_prof", "__pycache__", ".pytest_cache", "build", "dist") for p in path.parts):
+                  continue
+              if path.suffix.lower() in (".pyc", ".so", ".dll", ".dylib", ".lib", ".a", ".o", ".exe", ".pdb", ".whl"):
+                  continue
+              hygiene_checked += 1
+              for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                  if hygiene_re.search(line):
+                      errors.append(f"{path}:{lineno}: private path or internal artifact reference leaked: {line.strip()[:120]}")
+
+          if errors:
+              print("STATIC CONTRACT AUDIT FAILED:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(
+              f"STATIC CONTRACT AUDIT PASSED: {len(crate_manifests)} crates (0 external runtime deps), "
+              f"0 target-cpu=native, 0 unprotected mul_add ({protected_mul_add} guarded sites across {len(rs_files)} .rs files), "
+              f"0 host-side CUDA fma ({device_fma_calls} device-only sites across {len(cu_files)} .cu files), "
+              f"0 leaked private paths ({hygiene_checked} files checked)."
+          )
+          PY
+
+  msrv:
+    name: MSRV 1.89 Check & Core Unit Tests
+    needs: static-contracts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust MSRV 1.89 toolchain
+        uses: dtolnay/rust-toolchain@1.89
+
+      - name: Cache Cargo artifacts (MSRV 1.89)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.89
+
+      - name: Verify MSRV 1.89 toolchain & check all workspace targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          cargo check --locked --workspace --all-targets
+
+      - name: Run core unit tests under MSRV 1.89
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p empqp-core --lib
+          cargo test --locked --release -p empqp-online --lib
+          cargo test --locked --release -p empqp-verify --lib
+
+  cargo-package-check:
+    name: Cargo Package & Acyclic Publish DAG Contract
+    needs: static-contracts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts (cargo-package)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cargo-package-linux
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Audit cargo package --list, packaged manifests, & acyclic publish order
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOPO_CRATES=(
+            empqp-core
+            empqp-online
+            empqp-verify
+            empqp-offline
+            empqp-codegen-c
+            empqp-cuda
+            empqp-ffi
+            empqp-cli
+          )
+
+          # Full standalone package + compile verification of all 8 workspace crates
+          # via Cargo's local workspace tmp-registry (also works before first crates.io publish).
+          rm -rf target/package
+          cargo package --locked --workspace
+
+          for crate in "${TOPO_CRATES[@]}"; do
+            echo "=== cargo package --list -p ${crate} ==="
+            list_out=$(cargo package --locked --list -p "${crate}")
+            echo "${list_out}" | head -n 40
+            if echo "${list_out}" | grep -qE '(^|/)(docs|private|target|target_prof|__pycache__)/|\.(empqpsol|empsol|jsonl|whl)$'; then
+              echo "ERROR: ${crate} package list contains forbidden internal or artifact paths!" >&2
+              echo "${list_out}" | grep -E '(^|/)(docs|private|target|target_prof|__pycache__)/|\.(empqpsol|empsol|jsonl|whl)$' >&2
+              exit 1
+            fi
+            if ! echo "${list_out}" | grep -qx "LICENSE"; then
+              echo "ERROR: ${crate} package list is missing required license file: LICENSE" >&2
+              exit 1
+            fi
+          done
+
+          python3 - <<'PY'
+          import pathlib
+          import sys
+          import tarfile
+          import tomllib
+
+          topo = [
+              "empqp-core",
+              "empqp-online",
+              "empqp-verify",
+              "empqp-offline",
+              "empqp-codegen-c",
+              "empqp-cuda",
+              "empqp-ffi",
+              "empqp-cli",
+          ]
+          rank = {name: idx for idx, name in enumerate(topo)}
+          pkg_dir = pathlib.Path("target/package")
+          errors: list[str] = []
+
+          def collect_dep_names(doc: dict) -> dict[str, set[str]]:
+              out: dict[str, set[str]] = {}
+              for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
+                  out[sec] = set(doc.get(sec, {}).keys())
+              for tgt, tbl in doc.get("target", {}).items():
+                  if isinstance(tbl, dict):
+                      for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
+                          out[f"target.{tgt}.{sec}"] = set(tbl.get(sec, {}).keys())
+              return out
+
+          for crate in topo:
+              matches = sorted(pkg_dir.glob(f"{crate}-*.crate"))
+              if len(matches) != 1:
+                  errors.append(f"Expected 1 .crate archive for {crate} in {pkg_dir}, found {matches}")
+                  continue
+              crate_tar = matches[0]
+              with tarfile.open(crate_tar, "r:gz") as tf:
+                  members = tf.getmembers()
+                  root_files = {
+                      m.name.split("/", 1)[1]
+                      for m in members
+                      if m.isfile() and m.name.count("/") == 1
+                  }
+                  if "LICENSE" not in root_files:
+                      errors.append(f"{crate_tar.name}: missing required license file 'LICENSE'")
+                  toml_members = [
+                      m for m in members
+                      if m.name.endswith("/Cargo.toml") and m.name.count("/") == 1
+                  ]
+                  if len(toml_members) != 1:
+                      errors.append(f"{crate_tar.name}: expected 1 root Cargo.toml, found {[m.name for m in toml_members]}")
+                      continue
+                  fh = tf.extractfile(toml_members[0])
+                  assert fh is not None
+                  doc = tomllib.loads(fh.read().decode("utf-8"))
+
+              deps_by_sec = collect_dep_names(doc)
+              all_deps = set().union(*deps_by_sec.values()) if deps_by_sec else set()
+
+              external = sorted(all_deps - set(topo))
+              if external:
+                  errors.append(f"{crate_tar.name}: forbidden external deps in packaged Cargo.toml: {external}")
+
+              if crate == "empqp-verify" and "empqp-offline" in all_deps:
+                  errors.append(
+                      f"{crate_tar.name}: packaged Cargo.toml must not depend on empqp-offline "
+                      f"(creates crates.io publish cycle): {deps_by_sec}"
+                  )
+
+              for sec, names in deps_by_sec.items():
+                  for dep in sorted(names):
+                      if dep in rank and rank[dep] >= rank[crate]:
+                          errors.append(
+                              f"{crate_tar.name} [{sec}]: dependency '{dep}' (rank {rank[dep]}) "
+                              f"violates topological crates.io publish order for '{crate}' (rank {rank[crate]})"
+                          )
+
+          if errors:
+              print("CARGO PACKAGE CONTRACT FAILED:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"CARGO PACKAGE CONTRACT PASSED: all {len(topo)} crates packaged with LICENSE and acyclic topological DAG.")
+          PY
+
+  python-wheel-smoke:
+    name: Python ${{ matrix.python-version }} Wheel Packaging & Isolated Venv Verification (Linux)
+    needs: static-contracts
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts (python-wheel)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: python-wheel-linux
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build empqp-ffi Release library & platform wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p empqp-ffi
+          python3 -m pip install --upgrade pip "setuptools>=77" wheel
+          rm -rf /tmp/empqp_wheels
+          mkdir -p /tmp/empqp_wheels
+          python3 bindings/python/scripts/build_wheel.py --no-build --out-dir /tmp/empqp_wheels
+          ls -la /tmp/empqp_wheels
+
+      - name: Verify installed wheel in isolated /tmp venv (no EMPQP_* / LD_LIBRARY_PATH)
+        shell: bash
+        run: |
+          set -euo pipefail
+          whl=$(find /tmp/empqp_wheels -maxdepth 1 -name 'empqp-*.whl' | sort | head -n 1)
+          if [ -z "$whl" ]; then
+            echo "ERROR: built wheel not found in /tmp/empqp_wheels" >&2
+            exit 1
+          fi
+
+          rm -rf /tmp/empqp_wheel_venv /tmp/empqp_wheel_tests
+          python3 -m venv /tmp/empqp_wheel_venv
+          /tmp/empqp_wheel_venv/bin/python -m pip install --upgrade pip
+          /tmp/empqp_wheel_venv/bin/python -m pip install "${whl}[dev]"
+
+          # Copy tests and scripts (excluding source package tree) to /tmp so imports must hit site-packages
+          mkdir -p /tmp/empqp_wheel_tests
+          cp -r bindings/python/tests /tmp/empqp_wheel_tests/tests
+          cp -r bindings/python/scripts /tmp/empqp_wheel_tests/scripts
+
+          (
+            cd /tmp
+            env -u EMPQP_LIB_DIR -u EMPQP_LIB_PATH -u EMPQP_CUDA_LIB -u LD_LIBRARY_PATH -u PYTHONPATH \
+              /tmp/empqp_wheel_venv/bin/python - <<'PY'
+          import pathlib
+          import empqp
+
+          pkg_file = pathlib.Path(empqp.__file__).resolve()
+          print("Resolved empqp package:", pkg_file)
+          assert "/tmp/empqp_wheel_venv/" in str(pkg_file), f"Expected venv site-packages import, got {pkg_file}"
+          bundled = pkg_file.parent / "_libs" / "libempqp_ffi.so"
+          assert bundled.is_file(), f"Expected bundled native library at {bundled}"
+          print("Verified bundled library:", bundled, "ABI:", hex(empqp.abi_version()))
+          PY
+
+            env -u EMPQP_LIB_DIR -u EMPQP_LIB_PATH -u EMPQP_CUDA_LIB -u LD_LIBRARY_PATH -u PYTHONPATH \
+              /tmp/empqp_wheel_venv/bin/pytest -v /tmp/empqp_wheel_tests/tests
+
+            env -u EMPQP_LIB_DIR -u EMPQP_LIB_PATH -u EMPQP_CUDA_LIB -u LD_LIBRARY_PATH -u PYTHONPATH \
+              /tmp/empqp_wheel_venv/bin/python "$GITHUB_WORKSPACE/examples/python/01_quickstart.py"
+          )
+
+  cuda-compile-check:
+    name: CUDA Compile-Only & Static cudart / Zero-RPATH Audit (Linux)
+    needs: static-contracts
+    runs-on: ubuntu-latest
+    container:
+      image: nvidia/cuda:12.6.3-devel-ubuntu22.04
+    steps:
+      - name: Install build prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl build-essential binutils git python3
+          rm -rf /var/lib/apt/lists/*
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.89 via rustup
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain 1.89
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build empqp-cuda (static cudart) & audit ELF dynamic table
+        shell: bash
+        env:
+          EMPQP_CUDA_STATIC_CUDART: "1"
+          EMPQP_NVCC_THREADS: "4"
+        run: |
+          set -euo pipefail
+          rustc --version
+          nvcc --version
+          cargo build --locked --release -p empqp-cuda --features cuda
+
+          so="target/release/libempqp_cuda.so"
+          if [ ! -f "$so" ]; then
+            echo "ERROR: expected CUDA shared library missing: $so" >&2
+            exit 1
+          fi
+
+          echo "=== readelf -d $so ==="
+          dyn_out=$(readelf -d "$so")
+          echo "$dyn_out"
+
+          if echo "$dyn_out" | grep -qi 'libcudart'; then
+            echo "ERROR: $so dynamically links libcudart despite EMPQP_CUDA_STATIC_CUDART=1!" >&2
+            exit 1
+          fi
+
+          if echo "$dyn_out" | grep -qiE '\((RPATH|RUNPATH)\)'; then
+            echo "ERROR: $so embeds forbidden RPATH/RUNPATH!" >&2
+            exit 1
+          fi
+
+          bad_fma=$(nm -D -u "$so" | awk '{s=$NF; sub(/@.*/, "", s); if (s=="fma" || s=="fmaf" || s=="fmal") print}')
+          if [ -n "$bad_fma" ]; then
+            echo "ERROR: $so has forbidden host-side ELF FMA imports: $bad_fma" >&2
+            exit 1
+          fi
+
+          python3 - "$so" <<'PY'
+          import pathlib
+          import sys
+
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          for marker in (b"kernel_eval_batch", b"k_fill_status_from_reg"):
+              if marker not in data:
+                  print(f"ERROR: CUDA kernel registration marker {marker!r} missing from {sys.argv[1]}", file=sys.stderr)
+                  sys.exit(1)
+          print("CUDA COMPILE AUDIT PASS: kernels embedded, 0 libcudart NEEDED, 0 RPATH/RUNPATH, 0 host FMA.")
+          PY
+
+  build-and-test:
+    name: ${{ matrix.name }}
+    needs: static-contracts
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64-msvc
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            simd_tier: avx2fma
+            is_windows: true
+            is_linux: false
+            is_linux_x86: false
+            is_macos: false
+          - name: linux-x86_64-gnu
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            simd_tier: avx2fma
+            is_windows: false
+            is_linux: true
+            is_linux_x86: true
+            is_macos: false
+          - name: linux-aarch64-gnu
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            simd_tier: neon
+            is_windows: false
+            is_linux: true
+            is_linux_x86: false
+            is_macos: false
+          - name: macos-aarch64-apple
+            os: macos-15
+            target: aarch64-apple-darwin
+            simd_tier: neon
+            is_windows: false
+            is_linux: false
+            is_linux_x86: false
+            is_macos: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup MSVC developer command prompt (Windows)
+        if: matrix.is_windows
+        uses: ilammy/msvc-dev-cmd@v1
+
+      # ------------------------------------------------------------------
+      # Shared quality gates: examples check, doc tests, and clippy
+      # ------------------------------------------------------------------
+      - name: Check workspace examples & run doc tests (Windows)
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo check --locked --workspace --examples
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --doc --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check workspace examples & run doc tests (Unix)
+        if: "!matrix.is_windows"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked --workspace --examples
+          cargo test --locked --doc --workspace
+
+      - name: Clippy lint gate (Ubuntu x86_64)
+        if: matrix.is_linux_x86
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # ------------------------------------------------------------------
+      # Windows x86_64 MSVC: dual-path Release tests, PE FMA audit, C99, Python
+      # ------------------------------------------------------------------
+      - name: Workspace Release tests — AVX2+FMA path (Windows)
+        if: matrix.is_windows
+        shell: pwsh
+        env:
+          EMPQP_CPU_TIER: ${{ matrix.simd_tier }}
+        run: cargo test --locked --release --workspace
+
+      - name: Workspace Release tests — Scalar path (Windows)
+        if: matrix.is_windows
+        shell: pwsh
+        env:
+          EMPQP_FORCE_SCALAR: "1"
+        run: cargo test --locked --release --workspace
+
+      - name: Build Release workspace (Windows)
+        if: matrix.is_windows
+        shell: pwsh
+        run: cargo build --locked --release --workspace
+
+      - name: Audit Windows PE import tables (0 fma/fmaf/fmal across empqp-cli.exe, empqp_ffi.dll, empqp_cuda.dll)
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import pathlib
+          import struct
+          import sys
+
+          FORBIDDEN = {"fma", "fmaf", "fmal", "_fma", "_fmaf", "_fmal"}
+
+          def read_cstr(buf: bytes, off: int) -> str:
+              end = buf.find(b"\x00", off)
+              if end == -1:
+                  raise ValueError(f"Unterminated C string at offset {off:#x}")
+              return buf[off:end].decode("ascii", errors="replace")
+
+          def audit_pe(path: pathlib.Path) -> tuple[int, int, list[str]]:
+              data = path.read_bytes()
+              if len(data) < 0x40 or data[:2] != b"MZ":
+                  raise ValueError(f"{path}: invalid DOS MZ header")
+              pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+              if data[pe_off:pe_off + 4] != b"PE\x00\x00":
+                  raise ValueError(f"{path}: invalid PE signature")
+
+              num_sections = struct.unpack_from("<H", data, pe_off + 6)[0]
+              opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+              opt_off = pe_off + 24
+              magic = struct.unpack_from("<H", data, opt_off)[0]
+              if magic == 0x20B:
+                  is_pe64 = True
+                  dd_off = opt_off + 112
+              elif magic == 0x10B:
+                  is_pe64 = False
+                  dd_off = opt_off + 96
+              else:
+                  raise ValueError(f"{path}: unsupported PE optional header magic {magic:#x}")
+
+              sec_off = opt_off + opt_size
+              sections: list[tuple[int, int, int]] = []
+              for idx in range(num_sections):
+                  s = sec_off + idx * 40
+                  vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, s + 8)
+                  sections.append((vaddr, max(vsize, rsize), rptr))
+
+              def rva_to_off(rva: int) -> int:
+                  for vaddr, span, rptr in sections:
+                      if vaddr <= rva < vaddr + span:
+                          return rptr + (rva - vaddr)
+                  raise ValueError(f"{path}: unmapped RVA {rva:#x}")
+
+              thunk_fmt = "<Q" if is_pe64 else "<I"
+              thunk_step = 8 if is_pe64 else 4
+              ord_flag = (1 << 63) if is_pe64 else (1 << 31)
+
+              dlls: set[str] = set()
+              total_syms = 0
+              hits: list[str] = []
+
+              def scan_thunks(dll_name: str, thunk_rva: int) -> None:
+                  nonlocal total_syms
+                  if thunk_rva == 0:
+                      return
+                  toff = rva_to_off(thunk_rva)
+                  while True:
+                      entry = struct.unpack_from(thunk_fmt, data, toff)[0]
+                      if entry == 0:
+                          break
+                      total_syms += 1
+                      if not (entry & ord_flag):
+                          hn_off = rva_to_off(entry & 0x7FFFFFFF)
+                          fn_name = read_cstr(data, hn_off + 2)
+                          base = fn_name.split("@", 1)[0].lower()
+                          if base in FORBIDDEN:
+                              hits.append(f"{dll_name}!{fn_name}")
+                      toff += thunk_step
+
+              # Data Directory 1: Standard Import Table
+              imp_rva, imp_size = struct.unpack_from("<II", data, dd_off + 8)
+              if imp_rva != 0 and imp_size != 0:
+                  off = rva_to_off(imp_rva)
+                  while True:
+                      oft, _ts, _fwd, name_rva, ft = struct.unpack_from("<IIIII", data, off)
+                      if oft == 0 and name_rva == 0 and ft == 0:
+                          break
+                      dll = read_cstr(data, rva_to_off(name_rva))
+                      dlls.add(dll)
+                      scan_thunks(dll, oft if oft != 0 else ft)
+                      off += 20
+
+              # Data Directory 13: Delay-Load Import Table
+              delay_rva, delay_size = struct.unpack_from("<II", data, dd_off + 13 * 8)
+              if delay_rva != 0 and delay_size != 0:
+                  off = rva_to_off(delay_rva)
+                  while True:
+                      attrs, name_rva, _hmod, _iat, int_rva, _biat, _uiat, _ts = struct.unpack_from("<IIIIIIII", data, off)
+                      if name_rva == 0 and int_rva == 0:
+                          break
+                      if attrs & 1:
+                          dll = read_cstr(data, rva_to_off(name_rva))
+                          dlls.add(dll)
+                          scan_thunks(dll, int_rva)
+                      off += 32
+
+              return len(dlls), total_syms, hits
+
+          targets = [
+              pathlib.Path("target/release/empqp-cli.exe"),
+              pathlib.Path("target/release/empqp_ffi.dll"),
+              pathlib.Path("target/release/empqp_cuda.dll"),
+          ]
+
+          failed = False
+          for bin_path in targets:
+              if not bin_path.is_file():
+                  print(f"ERROR: expected PE artifact missing: {bin_path}", file=sys.stderr)
+                  failed = True
+                  continue
+              n_dlls, n_syms, bad = audit_pe(bin_path)
+              if n_syms == 0:
+                  print(f"ERROR: {bin_path} reported 0 PE imports (parser sanity check failed)", file=sys.stderr)
+                  failed = True
+                  continue
+              if bad:
+                  print(f"ERROR: {bin_path} has forbidden FMA imports: {bad}", file=sys.stderr)
+                  failed = True
+              else:
+                  print(f"PE AUDIT PASS: {bin_path} ({n_dlls} DLLs, {n_syms} imports, 0 fma/fmaf/fmal)")
+
+          if failed:
+              sys.exit(1)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: C99 empqp-ffi smoke test (Windows MSVC)
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $hdr = Get-ChildItem -Path "crates/empqp-ffi" -Recurse -Filter "*.h" | Sort-Object FullName | Select-Object -First 1
+          if (-not $hdr) { throw "crates/empqp-ffi C99 header (*.h) not found" }
+          $hdrDir = $hdr.Directory.FullName
+          $impLib = "target\release\empqp_ffi.dll.lib"
+          if (-not (Test-Path $impLib)) { throw "expected import library missing: $impLib" }
+          $env:PATH = "$PWD\target\release;$env:PATH"
+
+          $smokeFiles = Get-ChildItem -Path "crates/empqp-ffi" -Recurse -Filter "*.c" |
+            Where-Object { $_.FullName -match '\\(tests|examples)\\' } | Sort-Object FullName
+          if ($smokeFiles.Count -lt 1) {
+            throw "Expected >= 1 C99 FFI smoke .c file under crates/empqp-ffi/{tests,examples}"
+          }
+          foreach ($src in $smokeFiles) {
+            Write-Host "Compiling & running Windows MSVC C99 FFI smoke test: $($src.FullName)"
+            $outExe = Join-Path $env:TEMP "empqp_ffi_smoke_win.exe"
+            & cl /nologo /TC /W3 /WX /D_CRT_SECURE_NO_WARNINGS /I "$hdrDir" "$($src.FullName)" /Fe:"$outExe" /link "$impLib"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $outExe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: C++17 empqp-ffi consumer smoke test (Windows MSVC)
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $hdr = Get-ChildItem -Path "crates/empqp-ffi" -Recurse -Filter "*.h" | Sort-Object FullName | Select-Object -First 1
+          if (-not $hdr) { throw "crates/empqp-ffi C99 header (*.h) not found" }
+          $hdrDir = $hdr.Directory.FullName
+          $impLib = "target\release\empqp_ffi.dll.lib"
+          if (-not (Test-Path $impLib)) { throw "expected import library missing: $impLib" }
+          $env:PATH = "$PWD\target\release;$env:PATH"
+
+          $cppFiles = Get-ChildItem -Path "crates/empqp-ffi" -Recurse -Filter "*.cpp" |
+            Where-Object { $_.FullName -match '\\(tests|examples)\\' } | Sort-Object FullName
+          if ($cppFiles.Count -lt 1) {
+            throw "Expected >= 1 C++17 FFI smoke .cpp file under crates/empqp-ffi/{tests,examples}"
+          }
+          foreach ($src in $cppFiles) {
+            Write-Host "Compiling & running Windows MSVC C++17 FFI smoke test: $($src.FullName)"
+            $outExe = Join-Path $env:TEMP ("empqp_ffi_cpp_" + $src.BaseName + ".exe")
+            & cl /nologo /EHsc /std:c++17 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /I "$hdrDir" "$($src.FullName)" /Fe:"$outExe" /link "$impLib"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $outExe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Python bindings/python test suite & strict C99 codegen compile check (Windows)
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --upgrade pip "setuptools>=77" wheel
+          python -m pip install -e "bindings/python[dev]"
+          $env:EMPQP_LIB_DIR = "$PWD\target\release"
+          $env:EMPQP_LIB_PATH = "$PWD\target\release\empqp_ffi.dll"
+          $env:EMPQP_CUDA_LIB = "$PWD\target\release\empqp_cuda.dll"
+          $env:PATH = "$PWD\target\release;$env:PATH"
+          pytest -v bindings/python
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Generate real BVH & Tondel OHDD C99 controllers via empqp-cli and compile with MSVC /W4 /WX
+          $outDir = Join-Path $env:TEMP "empqp_ci_codegen_win"
+          if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
+          New-Item -ItemType Directory -Path $outDir | Out-Null
+          $solPath = Join-Path $outDir "smoke.empqpsol"
+          @'
+          import sys, numpy as np, empqp
+          with empqp.Problem.from_dense(
+              H=np.array([[2.0, 0.3], [0.3, 1.8]], dtype=np.float64),
+              c=np.array([0.1, -0.1], dtype=np.float64),
+              F=np.array([[-1.5, 0.2], [-0.2, -1.4]], dtype=np.float64),
+              A=np.array([[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]], dtype=np.float64),
+              b=np.array([0.5, 0.5, 0.4, 0.4], dtype=np.float64),
+              lb_th=np.array([-1.0, -1.0], dtype=np.float64),
+              ub_th=np.array([1.0, 1.0], dtype=np.float64),
+          ) as prob:
+              sol, stats = prob.solve(threads=2, verify=True)
+              assert sol is not None and stats.verify_passed
+              with sol:
+                  sol.save(sys.argv[1])
+          '@ | python - "$solPath"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & target\release\empqp-cli.exe codegen-c "$solPath" --out-dir "$outDir" --prefix ci_bvh --index bvh --scalar f64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & target\release\empqp-cli.exe codegen-c "$solPath" --out-dir "$outDir" --prefix ci_ohdd --index tondel --scalar f32
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $genCFiles = Get-ChildItem -Path $outDir -Filter "*.c" | Sort-Object FullName
+          if ($genCFiles.Count -lt 2) {
+            throw "Expected >= 2 generated C99 codegen .c files, found $($genCFiles.Count)"
+          }
+          foreach ($src in $genCFiles) {
+            Write-Host "Strict Windows MSVC compile check: $($src.FullName)"
+            $objOut = Join-Path $outDir ($src.BaseName + ".obj")
+            & cl /nologo /TC /W4 /WX /c /I "$outDir" "$($src.FullName)" /Fo:"$objOut"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Python wheel packaging & isolated venv verification (Windows)
+        if: matrix.is_windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $whlDir = Join-Path $env:TEMP "empqp_wheels_win"
+          $venvDir = Join-Path $env:TEMP "empqp_wheel_venv_win"
+          $testsDir = Join-Path $env:TEMP "empqp_wheel_tests_win"
+          foreach ($d in @($whlDir, $venvDir, $testsDir)) {
+            if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+          }
+          New-Item -ItemType Directory -Force -Path $whlDir, $testsDir | Out-Null
+
+          python bindings\python\scripts\build_wheel.py --no-build --plat-name win_amd64 --out-dir "$whlDir"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $whl = Get-ChildItem -Path $whlDir -Filter "empqp-*-py3-none-win_amd64.whl" | Sort-Object Name | Select-Object -First 1
+          if (-not $whl) { throw "Expected win_amd64 wheel missing in $whlDir" }
+
+          python -m venv "$venvDir"
+          $vpy = Join-Path $venvDir "Scripts\python.exe"
+          & $vpy -m pip install --upgrade pip
+          & $vpy -m pip install "$($whl.FullName)[dev]"
+
+          Copy-Item -Recurse -Force "bindings\python\tests" (Join-Path $testsDir "tests")
+          Copy-Item -Recurse -Force "bindings\python\scripts" (Join-Path $testsDir "scripts")
+
+          Push-Location $env:TEMP
+          try {
+            Remove-Item Env:EMPQP_LIB_DIR -ErrorAction SilentlyContinue
+            Remove-Item Env:EMPQP_LIB_PATH -ErrorAction SilentlyContinue
+            Remove-Item Env:EMPQP_FFI_LIB -ErrorAction SilentlyContinue
+            Remove-Item Env:EMPQP_CUDA_LIB -ErrorAction SilentlyContinue
+            Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+
+            $env:EMPQP_CI_VENV = $venvDir
+            @'
+          import os, pathlib, empqp
+
+          pkg_file = pathlib.Path(empqp.__file__).resolve()
+          venv_root = pathlib.Path(os.environ["EMPQP_CI_VENV"]).resolve()
+          print("Resolved empqp package (Windows):", pkg_file)
+          assert pkg_file.is_relative_to(venv_root), f"Expected venv site-packages import, got {pkg_file}"
+          bundled = pkg_file.parent / "_libs" / "empqp_ffi.dll"
+          assert bundled.is_file(), f"Expected bundled native library at {bundled}"
+          print("Verified bundled library:", bundled, "ABI:", hex(empqp.abi_version()))
+          '@ | & $vpy -
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            & $vpy -m pytest -v (Join-Path $testsDir "tests")
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            & $vpy (Join-Path $env:GITHUB_WORKSPACE "examples\python\01_quickstart.py")
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item Env:EMPQP_CI_VENV -ErrorAction SilentlyContinue
+            Pop-Location
+          }
+
+      # ------------------------------------------------------------------
+      # Unix (Ubuntu x86_64, Ubuntu ARM64, macOS Apple Silicon) dual-path
+      # ------------------------------------------------------------------
+      - name: Workspace Release tests — SIMD path (${{ matrix.simd_tier }})
+        if: "!matrix.is_windows"
+        shell: bash
+        env:
+          EMPQP_CPU_TIER: ${{ matrix.simd_tier }}
+        run: cargo test --locked --release --workspace
+
+      - name: Workspace Release tests — Scalar path (EMPQP_FORCE_SCALAR=1)
+        if: "!matrix.is_windows"
+        shell: bash
+        env:
+          EMPQP_FORCE_SCALAR: "1"
+        run: cargo test --locked --release --workspace
+
+      - name: Build Release workspace (Unix)
+        if: "!matrix.is_windows"
+        shell: bash
+        run: cargo build --locked --release --workspace
+
+      - name: Rust Release doc tests & zero-data quickstart example (Linux)
+        if: matrix.is_linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --doc --workspace
+          cargo run --locked --release -p empqp-offline --example quickstart
+
+      # ------------------------------------------------------------------
+      # Linux ELF 0-FMA audit (x86_64 & aarch64: cli, ffi, cuda)
+      # ------------------------------------------------------------------
+      - name: Audit Linux ELF dynamic imports (0 fma/fmaf/fmal across empqp-cli, libempqp_ffi.so, libempqp_cuda.so)
+        if: matrix.is_linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          audit_elf() {
+            local bin="$1"
+            if [ ! -f "$bin" ]; then
+              echo "ERROR: expected ELF artifact missing: $bin" >&2
+              return 1
+            fi
+            local total_dyn
+            total_dyn=$(nm -D -u "$bin" | wc -l)
+            if [ "$total_dyn" -eq 0 ]; then
+              echo "ERROR: $bin reported 0 dynamic undefined symbols (sanity check failed)" >&2
+              return 1
+            fi
+            local bad_nm_dyn bad_nm_all bad_obj nm_err nm_rc
+            bad_nm_dyn=$(nm -D -u "$bin" | awk '{s=$NF; sub(/@.*/, "", s); if (s=="fma" || s=="fmaf" || s=="fmal") print}')
+            nm_err=$(mktemp)
+            set +e
+            bad_nm_all=$(nm -u "$bin" 2>"$nm_err" | awk '{s=$NF; sub(/@.*/, "", s); if (s=="fma" || s=="fmaf" || s=="fmal") print}')
+            nm_rc=${PIPESTATUS[0]}
+            set -e
+            if [ "$nm_rc" -ne 0 ]; then
+              if grep -qiE "no symbols" "$nm_err"; then
+                echo "Note: $bin static symbol table is stripped; relying on dynamic nm -D -u and objdump -T."
+              else
+                echo "ERROR: nm -u failed unexpectedly on $bin:" >&2
+                cat "$nm_err" >&2
+                rm -f "$nm_err"
+                return 1
+              fi
+            fi
+            rm -f "$nm_err"
+            bad_obj=$(objdump -T "$bin" | awk '/\*UND\*/ {s=$NF; sub(/@.*/, "", s); if (s=="fma" || s=="fmaf" || s=="fmal") print}')
+            if [ -n "$bad_nm_dyn" ] || [ -n "$bad_nm_all" ] || [ -n "$bad_obj" ]; then
+              echo "ERROR: $bin has forbidden ELF FMA imports:" >&2
+              echo "  nm -D -u:   $bad_nm_dyn" >&2
+              echo "  nm -u:      $bad_nm_all" >&2
+              echo "  objdump -T: $bad_obj" >&2
+              return 1
+            fi
+            echo "ELF AUDIT PASS: $bin ($total_dyn dynamic undef symbols, 0 fma/fmaf/fmal)"
+          }
+
+          audit_elf target/release/empqp-cli
+          audit_elf target/release/libempqp_ffi.so
+          audit_elf target/release/libempqp_cuda.so
+
+      # ------------------------------------------------------------------
+      # Linux (x86_64 & aarch64): C99 FFI dynamic + static (ASan/UBSan/LSan on x86_64),
+      # examples/c/quickstart.c, root CMakeLists.txt + ctest, strict codegen-c, Python pytest
+      # ------------------------------------------------------------------
+      - name: C99 empqp-ffi (dynamic + static, ASan/UBSan/LSan), examples/c/quickstart.c, & CMake/CTest (Linux)
+        if: matrix.is_linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          hdr=$(find crates/empqp-ffi -maxdepth 3 -name '*.h' | sort | awk 'NR==1{print}')
+          if [ -z "$hdr" ]; then
+            echo "ERROR: crates/empqp-ffi C99 header (*.h) not found" >&2
+            exit 1
+          fi
+          hdr_dir=$(dirname "$hdr")
+          hdr_base=$(basename "$hdr")
+          shared_lib="$PWD/target/release/libempqp_ffi.so"
+          static_lib="$PWD/target/release/libempqp_ffi.a"
+          if [ ! -f "$shared_lib" ] || [ ! -f "$static_lib" ]; then
+            echo "ERROR: expected both $shared_lib and $static_lib to exist" >&2
+            exit 1
+          fi
+
+          SAN_FLAGS=""
+          SAN_ENV=()
+          if [ "${{ matrix.is_linux_x86 }}" = "true" ]; then
+            SAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+            SAN_ENV=("ASAN_OPTIONS=detect_leaks=1:halt_on_error=1" "UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1")
+          fi
+
+          run_san() {
+            if [ "${#SAN_ENV[@]}" -gt 0 ]; then
+              env "${SAN_ENV[@]}" "$@"
+            else
+              "$@"
+            fi
+          }
+
+          echo "Compiling C99 header syntax check (dynamic + static): $hdr"
+          printf '#include "%s"\nint main(void) { return 0; }\n' "$hdr_base" > /tmp/empqp_ffi_hdr_check.c
+          gcc -std=c99 -Wall -Wextra -Werror -pedantic $SAN_FLAGS -I "$hdr_dir" /tmp/empqp_ffi_hdr_check.c \
+            -L "$PWD/target/release" -lempqp_ffi -Wl,-rpath,"$PWD/target/release" -lm -lpthread -ldl \
+            -o /tmp/empqp_ffi_hdr_check_dyn
+          run_san env LD_LIBRARY_PATH="$PWD/target/release" /tmp/empqp_ffi_hdr_check_dyn
+
+          gcc -std=c99 -Wall -Wextra -Werror -pedantic $SAN_FLAGS -I "$hdr_dir" /tmp/empqp_ffi_hdr_check.c \
+            "$static_lib" -lm -lpthread -ldl -lrt \
+            -o /tmp/empqp_ffi_hdr_check_static
+          run_san /tmp/empqp_ffi_hdr_check_static
+
+          smoke_count=0
+          while IFS= read -r src; do
+            smoke_count=$((smoke_count + 1))
+            echo "Compiling & running C99 FFI smoke test (dynamic): $src"
+            gcc -std=c99 -Wall -Wextra -Werror $SAN_FLAGS -I "$hdr_dir" "$src" \
+              -L "$PWD/target/release" -lempqp_ffi -Wl,-rpath,"$PWD/target/release" -lm -lpthread -ldl \
+              -o /tmp/empqp_ffi_smoke_dyn
+            run_san env LD_LIBRARY_PATH="$PWD/target/release" /tmp/empqp_ffi_smoke_dyn
+
+            echo "Compiling & running C99 FFI smoke test (static): $src"
+            gcc -std=c99 -Wall -Wextra -Werror $SAN_FLAGS -I "$hdr_dir" "$src" \
+              "$static_lib" -lm -lpthread -ldl -lrt \
+              -o /tmp/empqp_ffi_smoke_static
+            run_san /tmp/empqp_ffi_smoke_static
+          done < <(find crates/empqp-ffi \( -path '*/tests/*.c' -o -path '*/examples/*.c' \) | sort)
+          if [ "$smoke_count" -lt 1 ]; then
+            echo "ERROR: expected >= 1 C99 FFI smoke .c file under crates/empqp-ffi/{tests,examples}" >&2
+            exit 1
+          fi
+
+          for c_ex in examples/c/quickstart.c examples/c/codegen_c99.c; do
+            if [ ! -f "$c_ex" ]; then
+              echo "ERROR: expected C99 example missing: $c_ex" >&2
+              exit 1
+            fi
+            base=$(basename "$c_ex" .c)
+            echo "Compiling & running $c_ex (-std=c99 -Wall -Wextra -Werror -pedantic, dynamic + static)"
+            gcc -std=c99 -Wall -Wextra -Werror -pedantic $SAN_FLAGS -I "$hdr_dir" "$c_ex" \
+              -L "$PWD/target/release" -lempqp_ffi -Wl,-rpath,"$PWD/target/release" -lm -lpthread -ldl \
+              -o "/tmp/empqp_c_${base}_dyn"
+            run_san env LD_LIBRARY_PATH="$PWD/target/release" "/tmp/empqp_c_${base}_dyn"
+
+            gcc -std=c99 -Wall -Wextra -Werror -pedantic $SAN_FLAGS -I "$hdr_dir" "$c_ex" \
+              "$static_lib" -lm -lpthread -ldl -lrt \
+              -o "/tmp/empqp_c_${base}_static"
+            run_san "/tmp/empqp_c_${base}_static"
+          done
+
+          cmake_build=$(mktemp -d)
+          trap 'rm -rf "$cmake_build"' EXIT
+          cmake --version
+          EMPQP_LIB_DIR="$PWD/target/release" cmake -S . -B "$cmake_build" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$cmake_build"
+          ctest --test-dir "$cmake_build" --output-on-failure
+
+          echo "C99 FFI & CMAKE PASS: executed $smoke_count smoke file(s), C99 examples (dyn+static), and CMake/CTest."
+
+      - name: C++17 empqp-ffi consumer smoke test (Linux g++, dynamic + static, ASan/UBSan/LSan)
+        if: matrix.is_linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          hdr=$(find crates/empqp-ffi -maxdepth 3 -name '*.h' | sort | awk 'NR==1{print}')
+          if [ -z "$hdr" ]; then
+            echo "ERROR: crates/empqp-ffi C99 header (*.h) not found" >&2
+            exit 1
+          fi
+          hdr_dir=$(dirname "$hdr")
+          static_lib="$PWD/target/release/libempqp_ffi.a"
+
+          SAN_FLAGS=""
+          SAN_ENV=()
+          if [ "${{ matrix.is_linux_x86 }}" = "true" ]; then
+            SAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+            SAN_ENV=("ASAN_OPTIONS=detect_leaks=1:halt_on_error=1" "UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1")
+          fi
+
+          run_san() {
+            if [ "${#SAN_ENV[@]}" -gt 0 ]; then
+              env "${SAN_ENV[@]}" "$@"
+            else
+              "$@"
+            fi
+          }
+
+          cpp_count=0
+          while IFS= read -r src; do
+            cpp_count=$((cpp_count + 1))
+            echo "Compiling & running C++17 FFI smoke test (dynamic): $src"
+            g++ -std=c++17 -Wall -Wextra -Werror $SAN_FLAGS -I "$hdr_dir" "$src" \
+              -L "$PWD/target/release" -lempqp_ffi -Wl,-rpath,"$PWD/target/release" -lm -lpthread -ldl \
+              -o /tmp/empqp_ffi_cpp_smoke_dyn
+            run_san env LD_LIBRARY_PATH="$PWD/target/release" /tmp/empqp_ffi_cpp_smoke_dyn
+
+            echo "Compiling & running C++17 FFI smoke test (static): $src"
+            g++ -std=c++17 -Wall -Wextra -Werror $SAN_FLAGS -I "$hdr_dir" "$src" \
+              "$static_lib" -lm -lpthread -ldl -lrt \
+              -o /tmp/empqp_ffi_cpp_smoke_static
+            run_san /tmp/empqp_ffi_cpp_smoke_static
+          done < <(find crates/empqp-ffi \( -path '*/tests/*.cpp' -o -path '*/examples/*.cpp' \) | sort)
+          if [ "$cpp_count" -lt 1 ]; then
+            echo "ERROR: expected >= 1 C++17 FFI smoke .cpp file under crates/empqp-ffi/{tests,examples}" >&2
+            exit 1
+          fi
+          echo "C++17 FFI PASS: executed $cpp_count consumer smoke file(s) (dyn+static)."
+
+      - name: Python bindings/python test suite & examples (Linux)
+        if: matrix.is_linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip "setuptools>=77" wheel
+          python3 -m pip install -e "bindings/python[dev]"
+          export EMPQP_LIB_DIR="$PWD/target/release"
+          export EMPQP_LIB_PATH="$PWD/target/release/libempqp_ffi.so"
+          export EMPQP_CUDA_LIB="$PWD/target/release/libempqp_cuda.so"
+          export LD_LIBRARY_PATH="$PWD/target/release:${LD_LIBRARY_PATH:-}"
+          export MPLBACKEND=Agg
+          pytest -v bindings/python
+
+          ex_tmp=$(mktemp -d)
+          trap 'rm -rf "$ex_tmp"' EXIT
+          python3 examples/python/01_quickstart.py
+          python3 examples/python/02_linear_mpc.py
+          python3 examples/python/03_export_embedded_c99.py --out-dir "$ex_tmp/c99"
+          python3 examples/python/04_visualize_partitions.py --out-dir "$ex_tmp/plots"
+          python3 examples/python/05_mplp_and_psd_qp.py
+          python3 examples/python/06_large_scale_streaming.py
+
+      - name: PyTorch CPU example & differentiable layer check (Ubuntu x86_64)
+        if: matrix.is_linux_x86
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          export EMPQP_LIB_DIR="$PWD/target/release"
+          export EMPQP_LIB_PATH="$PWD/target/release/libempqp_ffi.so"
+          export LD_LIBRARY_PATH="$PWD/target/release:${LD_LIBRARY_PATH:-}"
+          pytest -v bindings/python/tests/test_ergonomics.py
+          python3 examples/pytorch/differentiable_qp_layer.py --device cpu
+
+      - name: C99 empqp-codegen-c strict test (Linux gcc -Wpedantic -Wconversion -Wshadow)
+        if: matrix.is_linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcc --version
+          STRICT_CFLAGS="-std=c99 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow"
+          EMPQP_CC=gcc EMPQP_C99_FLAGS="$STRICT_CFLAGS" cargo test --locked --release -p empqp-codegen-c
+
+          out_dir=$(mktemp -d)
+          trap 'rm -rf "$out_dir"' EXIT
+          EMPQP_LIB_DIR="$PWD/target/release" LD_LIBRARY_PATH="$PWD/target/release:${LD_LIBRARY_PATH:-}" \
+            python3 - "$out_dir/smoke.empqpsol" <<'PY'
+          import sys, numpy as np, empqp
+          with empqp.Problem.from_dense(
+              H=np.array([[2.0, 0.3], [0.3, 1.8]], dtype=np.float64),
+              c=np.array([0.1, -0.1], dtype=np.float64),
+              F=np.array([[-1.5, 0.2], [-0.2, -1.4]], dtype=np.float64),
+              A=np.array([[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]], dtype=np.float64),
+              b=np.array([0.5, 0.5, 0.4, 0.4], dtype=np.float64),
+              lb_th=np.array([-1.0, -1.0], dtype=np.float64),
+              ub_th=np.array([1.0, 1.0], dtype=np.float64),
+          ) as prob:
+              sol, stats = prob.solve(threads=2, verify=True)
+              assert sol is not None and stats.verify_passed
+              with sol:
+                  sol.save(sys.argv[1])
+          PY
+
+          ./target/release/empqp-cli codegen-c "$out_dir/smoke.empqpsol" --out-dir "$out_dir" --prefix ci_bvh --index bvh --scalar f64
+          ./target/release/empqp-cli codegen-c "$out_dir/smoke.empqpsol" --out-dir "$out_dir" --prefix ci_ohdd --index tondel --scalar f32
+
+          cg_count=0
+          while IFS= read -r src; do
+            cg_count=$((cg_count + 1))
+            inc_dir=$(dirname "$src")
+            echo "Strict C99 compile check: $src"
+            gcc $STRICT_CFLAGS -I "$inc_dir" -c "$src" -o "${src}.o"
+          done < <(find "$out_dir" crates/empqp-codegen-c \( -path "$out_dir/*.c" -o -path '*/tests/*.c' -o -path '*/examples/*.c' \) | sort)
+          if [ "$cg_count" -lt 2 ]; then
+            echo "ERROR: expected >= 2 strict C99 codegen .c files compiled, got $cg_count" >&2
+            exit 1
+          fi
+          echo "C99 CODEGEN STRICT PASS: compiled $cg_count file(s)."
+
+      - name: Workspace Release tests — prof feature dual-path (Ubuntu x86_64)
+        if: matrix.is_linux_x86
+        shell: bash
+        run: |
+          set -euo pipefail
+          EMPQP_CPU_TIER=avx2fma cargo test --locked --release --workspace --features empqp-offline/prof
+          EMPQP_FORCE_SCALAR=1 cargo test --locked --release --workspace --features empqp-offline/prof
+
+          CARGO_TARGET_DIR=target_prof cargo build --locked --release -p empqp-cli --features prof
+          prof_bin="target_prof/release/empqp-cli"
+          total_prof_dyn=$(nm -D -u "$prof_bin" | wc -l)
+          if [ "$total_prof_dyn" -eq 0 ]; then
+            echo "ERROR: $prof_bin reported 0 dynamic undefined symbols (sanity check failed)" >&2
+            exit 1
+          fi
+          bad_prof_nm=$(nm -D -u "$prof_bin" | awk '{s=$NF; sub(/@.*/, "", s); if (s=="fma" || s=="fmaf" || s=="fmal") print}')
+          bad_prof_obj=$(objdump -T "$prof_bin" | awk '/\*UND\*/ {s=$NF; sub(/@.*/, "", s); if (s=="fma" || s=="fmaf" || s=="fmal") print}')
+          if [ -n "$bad_prof_nm" ] || [ -n "$bad_prof_obj" ]; then
+            echo "ERROR: $prof_bin has forbidden ELF FMA imports: nm=[$bad_prof_nm] objdump=[$bad_prof_obj]" >&2
+            exit 1
+          fi
+          echo "ELF AUDIT PASS: $prof_bin ($total_prof_dyn dynamic undef symbols, 0 fma/fmaf/fmal)"
+
+      # ------------------------------------------------------------------
+      # macOS Apple Silicon: no-CUDA stub, Mach-O FMA audit, C99 clang, Python
+      # ------------------------------------------------------------------
+      - name: Verify empqp-cuda compiles cleanly without CUDA (macOS Apple Silicon)
+        if: matrix.is_macos
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked --release -p empqp-cuda --no-default-features --all-targets
+          cargo test --locked --release -p empqp-cuda --no-default-features
+          cargo test --locked --release -p empqp-cuda
+
+      - name: Audit macOS Mach-O external imports (0 _fma/_fmaf/_fmal across empqp-cli, libempqp_ffi.dylib, libempqp_cuda.dylib)
+        if: matrix.is_macos
+        shell: bash
+        run: |
+          set -euo pipefail
+          audit_macho() {
+            local bin="$1"
+            if [ ! -f "$bin" ]; then
+              echo "ERROR: expected Mach-O artifact missing: $bin" >&2
+              return 1
+            fi
+            local total_undef bad
+            total_undef=$(nm -u "$bin" | wc -l)
+            if [ "$total_undef" -eq 0 ]; then
+              echo "ERROR: $bin reported 0 undefined Mach-O symbols (sanity check failed)" >&2
+              return 1
+            fi
+            bad=$(nm -u "$bin" | awk '{s=$NF; if (s=="_fma" || s=="_fmaf" || s=="_fmal" || s=="fma" || s=="fmaf" || s=="fmal") print}')
+            if [ -n "$bad" ]; then
+              echo "ERROR: $bin has forbidden Mach-O FMA imports: $bad" >&2
+              return 1
+            fi
+            echo "MACH-O AUDIT PASS: $bin ($total_undef undef symbols, 0 _fma/_fmaf/_fmal)"
+          }
+          audit_macho target/release/empqp-cli
+          audit_macho target/release/libempqp_ffi.dylib
+          audit_macho target/release/libempqp_cuda.dylib
+
+      - name: C99 empqp-ffi smoke test (macOS clang -std=c99 -Wall -Wextra -Werror)
+        if: matrix.is_macos
+        shell: bash
+        run: |
+          set -euo pipefail
+          hdr=$(find crates/empqp-ffi -maxdepth 3 -name '*.h' | sort | awk 'NR==1{print}')
+          if [ -z "$hdr" ]; then
+            echo "ERROR: crates/empqp-ffi C99 header (*.h) not found" >&2
+            exit 1
+          fi
+          hdr_dir=$(dirname "$hdr")
+          hdr_base=$(basename "$hdr")
+          printf '#include "%s"\nint main(void) { return 0; }\n' "$hdr_base" > /tmp/empqp_ffi_hdr_check.c
+          clang -std=c99 -Wall -Wextra -Werror -I "$hdr_dir" /tmp/empqp_ffi_hdr_check.c \
+            -L "$PWD/target/release" -lempqp_ffi -Wl,-rpath,"$PWD/target/release" -lm -lpthread \
+            -o /tmp/empqp_ffi_hdr_check
+          DYLD_LIBRARY_PATH="$PWD/target/release" /tmp/empqp_ffi_hdr_check
+
+          smoke_count=0
+          while IFS= read -r src; do
+            smoke_count=$((smoke_count + 1))
+            echo "Compiling & running macOS clang C99 FFI smoke test: $src"
+            clang -std=c99 -Wall -Wextra -Werror -I "$hdr_dir" "$src" \
+              -L "$PWD/target/release" -lempqp_ffi -Wl,-rpath,"$PWD/target/release" -lm -lpthread \
+              -o /tmp/empqp_ffi_smoke
+            DYLD_LIBRARY_PATH="$PWD/target/release" /tmp/empqp_ffi_smoke
+          done < <(find crates/empqp-ffi \( -path '*/tests/*.c' -o -path '*/examples/*.c' \) | sort)
+          if [ "$smoke_count" -lt 1 ]; then
+            echo "ERROR: expected >= 1 C99 FFI smoke .c file under crates/empqp-ffi/{tests,examples}" >&2
+            exit 1
+          fi
+
+      - name: C++17 empqp-ffi consumer smoke test (macOS clang++ -std=c++17 -Wall -Wextra -Werror)
+        if: matrix.is_macos
+        shell: bash
+        run: |
+          set -euo pipefail
+          hdr=$(find crates/empqp-ffi -maxdepth 3 -name '*.h' | sort | awk 'NR==1{print}')
+          if [ -z "$hdr" ]; then
+            echo "ERROR: crates/empqp-ffi C99 header (*.h) not found" >&2
+            exit 1
+          fi
+          hdr_dir=$(dirname "$hdr")
+          static_lib="$PWD/target/release/libempqp_ffi.a"
+
+          cpp_count=0
+          while IFS= read -r src; do
+            cpp_count=$((cpp_count + 1))
+            echo "Compiling & running macOS clang++ C++17 FFI smoke test (dynamic): $src"
+            clang++ -std=c++17 -Wall -Wextra -Werror -I "$hdr_dir" "$src" \
+              -L "$PWD/target/release" -lempqp_ffi -Wl,-rpath,"$PWD/target/release" -lm -lpthread \
+              -o /tmp/empqp_ffi_cpp_smoke_dyn
+            DYLD_LIBRARY_PATH="$PWD/target/release" /tmp/empqp_ffi_cpp_smoke_dyn
+
+            echo "Compiling & running macOS clang++ C++17 FFI smoke test (static): $src"
+            clang++ -std=c++17 -Wall -Wextra -Werror -I "$hdr_dir" "$src" \
+              "$static_lib" -lm -lpthread \
+              -o /tmp/empqp_ffi_cpp_smoke_static
+            /tmp/empqp_ffi_cpp_smoke_static
+          done < <(find crates/empqp-ffi \( -path '*/tests/*.cpp' -o -path '*/examples/*.cpp' \) | sort)
+          if [ "$cpp_count" -lt 1 ]; then
+            echo "ERROR: expected >= 1 C++17 FFI smoke .cpp file under crates/empqp-ffi/{tests,examples}" >&2
+            exit 1
+          fi
+
+      - name: Python bindings/python test suite & strict C99 codegen check (macOS clang)
+        if: matrix.is_macos
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip "setuptools>=77" wheel
+          python3 -m pip install -e "bindings/python[dev]"
+          export EMPQP_LIB_DIR="$PWD/target/release"
+          export EMPQP_LIB_PATH="$PWD/target/release/libempqp_ffi.dylib"
+          export EMPQP_CUDA_LIB="$PWD/target/release/libempqp_cuda.dylib"
+          export DYLD_LIBRARY_PATH="$PWD/target/release:${DYLD_LIBRARY_PATH:-}"
+          pytest -v bindings/python
+
+          STRICT_CFLAGS="-std=c99 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow"
+          EMPQP_CC=clang EMPQP_C99_FLAGS="$STRICT_CFLAGS" cargo test --locked --release -p empqp-codegen-c
+
+          out_dir=$(mktemp -d)
+          trap 'rm -rf "$out_dir"' EXIT
+          python3 - "$out_dir/smoke.empqpsol" <<'PY'
+          import sys, numpy as np, empqp
+          with empqp.Problem.from_dense(
+              H=np.array([[2.0, 0.3], [0.3, 1.8]], dtype=np.float64),
+              c=np.array([0.1, -0.1], dtype=np.float64),
+              F=np.array([[-1.5, 0.2], [-0.2, -1.4]], dtype=np.float64),
+              A=np.array([[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]], dtype=np.float64),
+              b=np.array([0.5, 0.5, 0.4, 0.4], dtype=np.float64),
+              lb_th=np.array([-1.0, -1.0], dtype=np.float64),
+              ub_th=np.array([1.0, 1.0], dtype=np.float64),
+          ) as prob:
+              sol, stats = prob.solve(threads=2, verify=True)
+              assert sol is not None and stats.verify_passed
+              with sol:
+                  sol.save(sys.argv[1])
+          PY
+
+          ./target/release/empqp-cli codegen-c "$out_dir/smoke.empqpsol" --out-dir "$out_dir" --prefix ci_bvh --index bvh --scalar f64
+          ./target/release/empqp-cli codegen-c "$out_dir/smoke.empqpsol" --out-dir "$out_dir" --prefix ci_ohdd --index tondel --scalar f32
+
+          cg_count=0
+          while IFS= read -r src; do
+            cg_count=$((cg_count + 1))
+            echo "Strict macOS clang C99 compile check: $src"
+            clang $STRICT_CFLAGS -I "$out_dir" -c "$src" -o "${src}.o"
+          done < <(find "$out_dir" -name '*.c' | sort)
+          if [ "$cg_count" -lt 2 ]; then
+            echo "ERROR: expected >= 2 generated C99 codegen .c files, got $cg_count" >&2
+            exit 1
+          fi
+
+      - name: Python wheel packaging & isolated venv verification (macOS)
+        if: matrix.is_macos
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/empqp_wheels_macos /tmp/empqp_wheel_venv_macos /tmp/empqp_wheel_tests_macos
+          mkdir -p /tmp/empqp_wheels_macos /tmp/empqp_wheel_tests_macos
+          python3 bindings/python/scripts/build_wheel.py --no-build --out-dir /tmp/empqp_wheels_macos
+          ls -la /tmp/empqp_wheels_macos
+
+          whl=$(find /tmp/empqp_wheels_macos -maxdepth 1 -name 'empqp-*.whl' | sort | head -n 1)
+          if [ -z "$whl" ]; then
+            echo "ERROR: built macOS wheel not found in /tmp/empqp_wheels_macos" >&2
+            exit 1
+          fi
+
+          python3 -m venv /tmp/empqp_wheel_venv_macos
+          /tmp/empqp_wheel_venv_macos/bin/python -m pip install --upgrade pip
+          /tmp/empqp_wheel_venv_macos/bin/python -m pip install "${whl}[dev]"
+
+          cp -r bindings/python/tests /tmp/empqp_wheel_tests_macos/tests
+          cp -r bindings/python/scripts /tmp/empqp_wheel_tests_macos/scripts
+
+          (
+            cd /tmp
+            env -u EMPQP_LIB_DIR -u EMPQP_LIB_PATH -u EMPQP_FFI_LIB -u EMPQP_CUDA_LIB -u DYLD_LIBRARY_PATH -u PYTHONPATH \
+              /tmp/empqp_wheel_venv_macos/bin/python - <<'PY'
+          import pathlib
+          import empqp
+
+          pkg_file = pathlib.Path(empqp.__file__).resolve()
+          print("Resolved empqp package (macOS):", pkg_file)
+          assert "/tmp/empqp_wheel_venv_macos/" in str(pkg_file), f"Expected venv site-packages import, got {pkg_file}"
+          bundled = pkg_file.parent / "_libs" / "libempqp_ffi.dylib"
+          assert bundled.is_file(), f"Expected bundled native library at {bundled}"
+          print("Verified bundled library:", bundled, "ABI:", hex(empqp.abi_version()))
+          PY
+
+            env -u EMPQP_LIB_DIR -u EMPQP_LIB_PATH -u EMPQP_FFI_LIB -u EMPQP_CUDA_LIB -u DYLD_LIBRARY_PATH -u PYTHONPATH \
+              /tmp/empqp_wheel_venv_macos/bin/pytest -v /tmp/empqp_wheel_tests_macos/tests
+
+            env -u EMPQP_LIB_DIR -u EMPQP_LIB_PATH -u EMPQP_FFI_LIB -u EMPQP_CUDA_LIB -u DYLD_LIBRARY_PATH -u PYTHONPATH \
+              /tmp/empqp_wheel_venv_macos/bin/python "$GITHUB_WORKSPACE/examples/python/01_quickstart.py"
+          )

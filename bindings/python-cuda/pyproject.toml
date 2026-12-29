@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "empqp-cuda"
+version = "1.0.0"
+description = "Prebuilt NVIDIA CUDA runtime library for the empqp Python package."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "LicenseRef-MITNC-1.0 AND LicenseRef-NVIDIA-CUDA-EULA"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+keywords = ["mpqp", "mplp", "mpc", "cuda", "gpu", "optimization"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/lixc21/empqp"
+Repository = "https://github.com/lixc21/empqp"
+Documentation = "https://lixc21.github.io/empqp/"
+Issues = "https://github.com/lixc21/empqp/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["empqp_cuda*"]
+
+[tool.setuptools.package-data]
+empqp_cuda = ["_libs/*", "py.typed"]

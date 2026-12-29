@@ -1,0 +1,32 @@
+[package]
+name = "empqp-online"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "LICENSE"
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/empqp-online"
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Explicit point-location index, Top-K hybrid evaluator, and online QP/LP solver for empQP."
+exclude = [
+    "target/",
+    "target_*/",
+    "docs/",
+    "private/",
+    "tmp/",
+    "*.empqpsol",
+    "*.empsol",
+    "*.mpqpbin",
+    "*.jsonl",
+    "*.profraw",
+    "*.profdata",
+]
+
+[dependencies]
+empqp-core = { version = "1.0.0", path = "../empqp-core" }
+
+[lints]
+workspace = true

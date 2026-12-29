@@ -1,0 +1,40 @@
+[package]
+name = "empqp-offline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "LICENSE"
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/empqp-offline"
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Explicit mpQP and mpLP critical-region enumeration engine with double-double refinement and runtime SIMD."
+exclude = [
+    "target/",
+    "target_*/",
+    "docs/",
+    "private/",
+    "tmp/",
+    "*.empqpsol",
+    "*.empsol",
+    "*.mpqpbin",
+    "*.jsonl",
+    "*.profraw",
+    "*.profdata",
+]
+
+[features]
+default = []
+prof = []
+
+[dependencies]
+empqp-core = { version = "1.0.0", path = "../empqp-core" }
+empqp-online = { version = "1.0.0", path = "../empqp-online" }
+
+[dev-dependencies]
+empqp-verify = { version = "1.0.0", path = "../empqp-verify" }
+
+[lints]
+workspace = true

@@ -1,0 +1,274 @@
+name: empQP Embedded Bare-Metal MCU Cross-Compile
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  arm-cortex-m-baremetal:
+    name: ARM Cortex-M4F / Cortex-M7 / Cortex-M3 Freestanding C99 Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ARM bare-metal toolchain (gcc-arm-none-eabi)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            gcc-arm-none-eabi binutils-arm-none-eabi
+          arm-none-eabi-gcc --version
+          arm-none-eabi-size --version
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts (embedded-baremetal)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: embedded-baremetal-linux
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build empqp-cli & empqp-ffi (Release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p empqp-cli -p empqp-ffi
+
+      - name: Generate 4 static C99 controllers (tondel/bvh x f32/f64) & audit bare-metal Cortex-M4F / M7 / M3
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_dir=$(mktemp -d)
+          trap 'rm -rf "$out_dir"' EXIT
+
+          # 1. Solve a self-contained dense 2-var, 2-param strictly convex mpQP (11 regions)
+          #    using pure-stdlib Python ctypes bindings (zero external pip deps) and save .empqpsol.
+          PYTHONPATH="$PWD/bindings/python" EMPQP_LIB_DIR="$PWD/target/release" \
+            LD_LIBRARY_PATH="$PWD/target/release:${LD_LIBRARY_PATH:-}" \
+            python3 - "$out_dir/mcu_smoke.empqpsol" <<'PY'
+          import sys
+          import empqp
+
+          with empqp.Problem.from_dense(
+              H=[[2.0, 0.3], [0.3, 1.8]],
+              c=[0.1, -0.1],
+              F=[[-1.5, 0.2], [-0.2, -1.4]],
+              A=[[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0], [1.0, 1.0]],
+              b=[0.5, 0.5, 0.4, 0.4, 0.65],
+              S=[[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.1, 0.0]],
+              lb_th=[-1.0, -1.0],
+              ub_th=[1.0, 1.0],
+          ) as prob:
+              sol, stats = prob.solve(threads=2, verify=True)
+              assert sol is not None and stats.verify_passed
+              with sol:
+                  sol.save(sys.argv[1])
+                  print(
+                      f"Generated verified .empqpsol: regions={sol.num_regions}, "
+                      f"verify_kkt={stats.max_kkt_residual:.3e}"
+                  )
+          PY
+
+          # 2. Emit all 4 C99 controller combinations via empqp-cli codegen-c.
+          ./target/release/empqp-cli codegen-c "$out_dir/mcu_smoke.empqpsol" \
+            --out-dir "$out_dir" --prefix mcu_tondel_f32 --index tondel --scalar f32
+          ./target/release/empqp-cli codegen-c "$out_dir/mcu_smoke.empqpsol" \
+            --out-dir "$out_dir" --prefix mcu_tondel_f64 --index tondel --scalar f64
+          ./target/release/empqp-cli codegen-c "$out_dir/mcu_smoke.empqpsol" \
+            --out-dir "$out_dir" --prefix mcu_bvh_f32 --index bvh --scalar f32
+          ./target/release/empqp-cli codegen-c "$out_dir/mcu_smoke.empqpsol" \
+            --out-dir "$out_dir" --prefix mcu_bvh_f64 --index bvh --scalar f64
+
+          ls -lh "$out_dir"
+
+          # 3. Cross-compile freestanding C99 objects and run strict RAM/Flash/symbol audits.
+          python3 - "$out_dir" <<'PY'
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          out_dir = pathlib.Path(sys.argv[1])
+
+          COMMON_FLAGS = [
+              "-std=c99",
+              "-Wall",
+              "-Wextra",
+              "-Werror",
+              "-pedantic",
+              "-Wconversion",
+              "-Wshadow",
+              "-Wstrict-prototypes",
+              "-ffreestanding",
+              "-fno-builtin",
+              "-fno-tree-loop-distribute-patterns",
+              "-Os",
+              "-c",
+          ]
+
+          FORBIDDEN_LIB_SYMS = {
+              "malloc", "free", "calloc", "realloc",
+              "memset", "memcpy", "memmove", "memcmp",
+              "printf", "fprintf", "sprintf", "snprintf", "puts", "putchar",
+              "abort", "exit", "_exit", "__assert_fail",
+              "fma", "fmaf", "fmal",
+              "sqrt", "sqrtf", "pow", "powf",
+              "sin", "sinf", "cos", "cosf", "fabs", "fabsf",
+              "floor", "floorf", "ceil", "ceilf", "round", "roundf",
+          }
+
+          ALLOWED_SOFT_AEABI_PREFIXES = (
+              "__aeabi_f",
+              "__aeabi_d",
+              "__aeabi_cf",
+              "__aeabi_cd",
+          )
+
+          # (label, src_prefix, target_flags, allow_aeabi_soft_helpers)
+          MATRIX = [
+              (
+                  "Cortex-M4F (hard f32) / tondel",
+                  "mcu_tondel_f32",
+                  ["-mcpu=cortex-m4", "-mthumb", "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard", "-Wdouble-promotion"],
+                  False,
+              ),
+              (
+                  "Cortex-M4F (hard f32) / bvh",
+                  "mcu_bvh_f32",
+                  ["-mcpu=cortex-m4", "-mthumb", "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard", "-Wdouble-promotion"],
+                  False,
+              ),
+              (
+                  "Cortex-M7 (hard f64) / tondel",
+                  "mcu_tondel_f64",
+                  ["-mcpu=cortex-m7", "-mthumb", "-mfpu=fpv5-d16", "-mfloat-abi=hard"],
+                  False,
+              ),
+              (
+                  "Cortex-M7 (hard f64) / bvh",
+                  "mcu_bvh_f64",
+                  ["-mcpu=cortex-m7", "-mthumb", "-mfpu=fpv5-d16", "-mfloat-abi=hard"],
+                  False,
+              ),
+              (
+                  "Cortex-M3 (soft f32) / tondel",
+                  "mcu_tondel_f32",
+                  ["-mcpu=cortex-m3", "-mthumb", "-mfloat-abi=soft", "-Wdouble-promotion"],
+                  True,
+              ),
+              (
+                  "Cortex-M3 (soft f64) / bvh",
+                  "mcu_bvh_f64",
+                  ["-mcpu=cortex-m3", "-mthumb", "-mfloat-abi=soft"],
+                  True,
+              ),
+          ]
+
+          def parse_size_sysv(text: str) -> dict[str, int]:
+              sections: dict[str, int] = {}
+              for line in text.splitlines():
+                  m = re.match(r"^\s*(\.[A-Za-z0-9_.-]+)\s+(\d+)\s+\d+\s*$", line)
+                  if m:
+                      sections[m.group(1)] = int(m.group(2))
+              return sections
+
+          def parse_size_berkeley(text: str) -> tuple[int, int, int]:
+              lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+              if len(lines) < 2:
+                  raise RuntimeError(f"Unexpected arm-none-eabi-size -B output:\n{text}")
+              cols = lines[1].split()
+              return int(cols[0]), int(cols[1]), int(cols[2])
+
+          errors: list[str] = []
+          rows: list[str] = []
+
+          for idx, (label, prefix, arch_flags, allow_aeabi) in enumerate(MATRIX):
+              src = out_dir / f"{prefix}.c"
+              obj = out_dir / f"obj_{idx}_{prefix}.o"
+              if not src.is_file():
+                  errors.append(f"{label}: missing generated source {src}")
+                  continue
+
+              cmd = ["arm-none-eabi-gcc", *arch_flags, *COMMON_FLAGS, "-I", str(out_dir), str(src), "-o", str(obj)]
+              print(f"=== [{idx + 1}/{len(MATRIX)}] {label} ===")
+              print("CMD:", " ".join(cmd))
+              subprocess.run(cmd, check=True)
+
+              sz_b = subprocess.run(
+                  ["arm-none-eabi-size", "-B", str(obj)], check=True, capture_output=True, text=True
+              ).stdout
+              sz_a = subprocess.run(
+                  ["arm-none-eabi-size", "-A", str(obj)], check=True, capture_output=True, text=True
+              ).stdout
+              flash_b, data_b, bss_b = parse_size_berkeley(sz_b)
+              sec = parse_size_sysv(sz_a)
+              text_sz = sec.get(".text", 0)
+              rodata_sz = sum(v for k, v in sec.items() if k == ".rodata" or k.startswith(".rodata."))
+              data_sz = sum(v for k, v in sec.items() if k == ".data" or k.startswith(".data."))
+              bss_sz = sum(v for k, v in sec.items() if k == ".bss" or k.startswith(".bss."))
+
+              if data_b != 0 or bss_b != 0 or data_sz != 0 or bss_sz != 0:
+                  errors.append(
+                      f"{label}: non-zero static mutable RAM detected! "
+                      f"Berkeley(data={data_b}, bss={bss_b}) SysV(.data={data_sz}, .bss={bss_sz})"
+                  )
+              if flash_b == 0 or text_sz == 0 or rodata_sz == 0:
+                  errors.append(
+                      f"{label}: sanity check failed (flash={flash_b}, .text={text_sz}, .rodata={rodata_sz})"
+                  )
+
+              nm_out = subprocess.run(
+                  ["arm-none-eabi-nm", "-u", str(obj)], check=True, capture_output=True, text=True
+              ).stdout
+              undef_syms = [ln.strip().split()[-1] for ln in nm_out.splitlines() if ln.strip()]
+
+              for sym in undef_syms:
+                  if sym in FORBIDDEN_LIB_SYMS:
+                      errors.append(f"{label}: forbidden libc/libm symbol imported: {sym}")
+                  elif allow_aeabi:
+                      if not sym.startswith(ALLOWED_SOFT_AEABI_PREFIXES):
+                          errors.append(
+                              f"{label}: unexpected non-soft-FP undefined symbol in soft-float object: {sym} "
+                              f"(allowed prefixes: {ALLOWED_SOFT_AEABI_PREFIXES})"
+                          )
+                  else:
+                      errors.append(f"{label}: unexpected undefined external symbol in hard-FPU object: {sym}")
+
+              rows.append(
+                  f"  {label:<32} | .text={text_sz:5d} B | .rodata={rodata_sz:5d} B | "
+                  f"Flash={flash_b:5d} B | .data={data_b} B | .bss={bss_b} B | undef={len(undef_syms)} {undef_syms}"
+              )
+
+          print("\n=== ARM CORTEX-M BARE-METAL AUDIT SUMMARY ===")
+          for r in rows:
+              print(r)
+
+          if errors:
+              print("\nEMBEDDED BARE-METAL AUDIT FAILED:", file=sys.stderr)
+              for e in errors:
+                  print(f"  - {e}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"\nEMBEDDED BARE-METAL AUDIT PASSED: all {len(MATRIX)} Cortex-M4F/M7/M3 builds clean (0 .data, 0 .bss, 0 libc/libm).")
+          PY

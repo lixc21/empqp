@@ -1,0 +1,31 @@
+[package]
+name = "empqp-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "LICENSE"
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/empqp-core"
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Core numerical linear algebra, double-double arithmetic, Chebyshev LP, and portable SIMD kernels for empQP."
+exclude = [
+    "target/",
+    "target_*/",
+    "docs/",
+    "private/",
+    "tmp/",
+    "*.empqpsol",
+    "*.empsol",
+    "*.mpqpbin",
+    "*.jsonl",
+    "*.profraw",
+    "*.profdata",
+]
+
+[dependencies]
+
+[lints]
+workspace = true

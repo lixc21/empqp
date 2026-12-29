@@ -1,0 +1,1485 @@
+name: empQP Release Pipeline
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build & verify all artifacts without publishing to GitHub Releases, PyPI, or crates.io"
+        type: boolean
+        default: true
+      tag:
+        description: "Optional version tag override for workflow_dispatch (defaults to v<Cargo.toml version>)"
+        type: string
+        default: ""
+      pypi_target:
+        description: "PyPI publish target for workflow_dispatch (ignored when dry_run=true)"
+        type: choice
+        default: "none"
+        options:
+          - "none"
+          - "testpypi"
+          - "pypi"
+      publish_crates:
+        description: "Publish workspace crates to crates.io in topological order (ignored when dry_run=true)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  prepare:
+    name: Validate Release Metadata & Tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+    steps:
+      - name: Checkout repository (target tag if manually specified)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.sha }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve and validate version consistency
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          COMMIT_SHA=$(git rev-parse HEAD)
+          python3 - "$COMMIT_SHA" <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          commit_sha = sys.argv[1]
+          root = pathlib.Path(".")
+          cargo_toml = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+          cargo_ver = cargo_toml["workspace"]["package"]["version"]
+
+          py_toml = tomllib.loads((root / "bindings/python/pyproject.toml").read_text(encoding="utf-8"))
+          py_ver = py_toml["project"]["version"]
+          cuda_py_toml = tomllib.loads((root / "bindings/python-cuda/pyproject.toml").read_text(encoding="utf-8"))
+          cuda_py_ver = cuda_py_toml["project"]["version"]
+
+          # Normalize SemVer pre-release (e.g. 1.0.0-rc.1) to PEP 440 (1.0.0rc1)
+          expected_py_ver = re.sub(r"-(alpha|a)\.?(\d+)$", r"a\2", cargo_ver)
+          expected_py_ver = re.sub(r"-(beta|b)\.?(\d+)$", r"b\2", expected_py_ver)
+          expected_py_ver = re.sub(r"-rc\.?(\d+)$", r"rc\1", expected_py_ver)
+          if py_ver != expected_py_ver:
+              print(
+                  f"ERROR: bindings/python/pyproject.toml version {py_ver!r} "
+                  f"does not match PEP 440 normalization {expected_py_ver!r} of Cargo.toml {cargo_ver!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if cuda_py_ver != expected_py_ver:
+              print(
+                  f"ERROR: bindings/python-cuda/pyproject.toml version {cuda_py_ver!r} "
+                  f"does not match PEP 440 normalization {expected_py_ver!r} of Cargo.toml {cargo_ver!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          cuda_extra = py_toml["project"].get("optional-dependencies", {}).get("cuda", [])
+          expected_pin = f"empqp-cuda=={expected_py_ver}"
+          if not any(dep.split(";", 1)[0].strip() == expected_pin for dep in cuda_extra):
+              print(
+                  f"ERROR: bindings/python/pyproject.toml [project.optional-dependencies].cuda "
+                  f"must pin {expected_pin!r}, got {cuda_extra!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          tag_re = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$")
+          event = os.environ["EVENT_NAME"]
+          if event == "push":
+              tag = os.environ["REF_NAME"]
+              should_publish = "true"
+          else:
+              tag = os.environ.get("INPUT_TAG", "").strip() or f"v{cargo_ver}"
+              if not tag.startswith("v"):
+                  tag = f"v{tag}"
+              should_publish = "false" if os.environ.get("INPUT_DRY_RUN", "true").lower() == "true" else "true"
+
+          if not tag_re.match(tag):
+              print(
+                  f"ERROR: release tag {tag!r} does not match required SemVer tag pattern "
+                  r"'^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          if should_publish == "true" and tag[1:] != cargo_ver:
+              print(
+                  f"ERROR: publish tag {tag!r} (version {tag[1:]!r}) does not match "
+                  f"Cargo.toml [workspace.package].version {cargo_ver!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          is_prerelease = "true" if ("-" in tag) else "false"
+          out_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          with out_path.open("a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"version={cargo_ver}\n")
+              fh.write(f"is_prerelease={is_prerelease}\n")
+              fh.write(f"should_publish={should_publish}\n")
+              fh.write(f"checkout_ref={commit_sha}\n")
+
+          print(
+              f"Prepared release: tag={tag}, version={cargo_ver}, sha={commit_sha}, "
+              f"prerelease={is_prerelease}, publish={should_publish}"
+          )
+          PY
+
+  build-linux-x86_64:
+    name: Build Linux x86_64 (manylinux_2_28 wheel + CLI + FFI)
+    needs: prepare
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Install Rust stable toolchain via rustup
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build CLI & FFI (dynamic + static), audit DT_SONAME & 0-FMA ELF imports
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo build --locked --release -p empqp-cli -p empqp-ffi
+
+          readelf -d target/release/libempqp_ffi.so | grep -qE '\(SONAME\).*\[libempqp_ffi\.so\]'
+          echo "ELF DT_SONAME PASS: target/release/libempqp_ffi.so"
+
+          for bin in target/release/empqp-cli target/release/libempqp_ffi.so; do
+            test -f "$bin"
+            bad=$(nm -D -u "$bin" | awk '{s=$NF; sub(/@.*/, "", s); if (s=="fma" || s=="fmaf" || s=="fmal") print}')
+            if [ -n "$bad" ]; then
+              echo "ERROR: $bin imports forbidden FMA symbols: $bad" >&2
+              exit 1
+            fi
+            echo "ELF 0-FMA PASS: $bin"
+          done
+
+      - name: Build manylinux_2_28_x86_64 wheel, auditwheel check, & isolated venv pytest
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=/opt/python/cp312-cp312/bin/python
+          "$PY" -m pip install --upgrade pip "setuptools>=77" wheel
+          mkdir -p dist/wheels
+          "$PY" bindings/python/scripts/build_wheel.py \
+            --no-build \
+            --plat-name manylinux_2_28_x86_64 \
+            --check-manylinux \
+            --auditwheel \
+            --out-dir dist/wheels
+
+          whl=$(find dist/wheels -maxdepth 1 -name 'empqp-*-py3-none-manylinux_2_28_x86_64.whl' | head -n 1)
+          if [ -z "$whl" ]; then
+            echo "ERROR: expected manylinux_2_28_x86_64 wheel missing in dist/wheels" >&2
+            ls -la dist/wheels >&2
+            exit 1
+          fi
+
+          # Isolated venv smoke + pytest without EMPQP_* or LD_LIBRARY_PATH
+          rm -rf /tmp/verify_wheel_venv /tmp/verify_wheel_tests
+          "$PY" -m venv /tmp/verify_wheel_venv
+          /tmp/verify_wheel_venv/bin/python -m pip install --upgrade pip
+          /tmp/verify_wheel_venv/bin/python -m pip install "${whl}[dev]"
+          mkdir -p /tmp/verify_wheel_tests
+          cp -r bindings/python/tests /tmp/verify_wheel_tests/tests
+          cp -r bindings/python/scripts /tmp/verify_wheel_tests/scripts
+          (
+            cd /tmp
+            env -u EMPQP_LIB_DIR -u EMPQP_LIB_PATH -u EMPQP_FFI_LIB -u EMPQP_CUDA_LIB -u LD_LIBRARY_PATH -u PYTHONPATH \
+              /tmp/verify_wheel_venv/bin/python - <<'PY'
+          import pathlib
+          import numpy as np
+          import empqp
+
+          pkg_file = pathlib.Path(empqp.__file__).resolve()
+          assert "/tmp/verify_wheel_venv/" in str(pkg_file), f"Expected venv import, got {pkg_file}"
+          bundled = pkg_file.parent / "_libs" / "libempqp_ffi.so"
+          assert bundled.is_file(), f"Missing bundled library: {bundled}"
+
+          with empqp.Problem.from_dense(
+              H=np.array([[2.0]]),
+              c=np.array([0.0]),
+              F=np.array([[-2.0]]),
+              A=np.array([[1.0], [-1.0]]),
+              b=np.array([0.5, 0.5]),
+              lb_th=np.array([-1.0]),
+              ub_th=np.array([1.0]),
+          ) as prob:
+              sol, stats = prob.solve(threads=2, verify=True)
+              assert sol is not None and stats.verify_passed
+              with sol, sol.evaluator() as ev:
+                  res = ev.eval_batch(np.array([[-0.8], [0.0], [0.8]]))
+                  assert res.z.shape == (3, 1)
+          print("manylinux_2_28_x86_64 wheel smoke PASS; ABI:", hex(empqp.abi_version()))
+          PY
+
+            env -u EMPQP_LIB_DIR -u EMPQP_LIB_PATH -u EMPQP_FFI_LIB -u EMPQP_CUDA_LIB -u LD_LIBRARY_PATH -u PYTHONPATH \
+              /tmp/verify_wheel_venv/bin/pytest -v /tmp/verify_wheel_tests/tests
+          )
+
+      - name: Package Linux x86_64 CLI + FFI bundle
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          pkg="empqp-${RELEASE_TAG}-x86_64-unknown-linux-gnu"
+          stage="/tmp/${pkg}"
+          rm -rf "$stage"
+          mkdir -p "$stage/bin" "$stage/lib/pkgconfig" "$stage/include" dist/bundles
+
+          cp target/release/empqp-cli "$stage/bin/"
+          cp target/release/libempqp_ffi.so "$stage/lib/"
+          cp target/release/libempqp_ffi.a "$stage/lib/"
+          cp crates/empqp-ffi/include/empqp.h "$stage/include/"
+          cp LICENSE README.md CHANGELOG.md CITATION.cff "$stage/"
+
+          /opt/python/cp312-cp312/bin/python - "$stage/lib/pkgconfig/empqp.pc" "$RELEASE_VERSION" <<'PY'
+          import pathlib, re, sys
+
+          out_path = pathlib.Path(sys.argv[1])
+          ver = sys.argv[2]
+          pc_in = pathlib.Path("crates/empqp-ffi/empqp.pc.in")
+          fallback = (
+              "prefix=/usr/local\n"
+              "exec_prefix=${prefix}\n"
+              "libdir=${exec_prefix}/lib\n"
+              "includedir=${prefix}/include\n\n"
+              "Name: empqp\n"
+              "Description: Multi-parametric QP/LP (mpQP/mpLP) solver and evaluator (C99 ABI)\n"
+              f"Version: {ver}\n"
+              "Libs: -L${libdir} -lempqp_ffi\n"
+              "Libs.private: -lpthread -ldl -lm\n"
+              "Cflags: -I${includedir}\n"
+          )
+          if pc_in.is_file():
+              text = pc_in.read_text(encoding="utf-8")
+              repls = {
+                  "@CMAKE_INSTALL_PREFIX@": "/usr/local",
+                  "@PREFIX@": "/usr/local",
+                  "@CMAKE_INSTALL_LIBDIR@": "lib",
+                  "@CMAKE_INSTALL_FULL_LIBDIR@": "${exec_prefix}/lib",
+                  "@EMPQP_PC_LIBDIR@": "${exec_prefix}/lib",
+                  "@LIBDIR@": "${exec_prefix}/lib",
+                  "@CMAKE_INSTALL_INCLUDEDIR@": "include",
+                  "@CMAKE_INSTALL_FULL_INCLUDEDIR@": "${prefix}/include",
+                  "@EMPQP_PC_INCLUDEDIR@": "${prefix}/include",
+                  "@INCLUDEDIR@": "${prefix}/include",
+                  "@PROJECT_VERSION@": ver,
+                  "@EMPQP_PC_VERSION@": ver,
+                  "@EMPQP_VERSION@": ver,
+                  "@VERSION@": ver,
+                  "@EMPQP_PC_LIBS_PRIVATE@": "-lpthread -ldl -lm",
+                  "@EMPQP_LIBS_PRIVATE@": "-lpthread -ldl -lm",
+                  "@LIBS_PRIVATE@": "-lpthread -ldl -lm",
+              }
+              for k, v in repls.items():
+                  text = text.replace(k, v)
+              out_path.write_text(text if not re.search(r"@[A-Za-z0-9_]+@", text) else fallback, encoding="utf-8")
+          else:
+              out_path.write_text(fallback, encoding="utf-8")
+          PY
+
+          tar -C /tmp -czf "dist/bundles/${pkg}.tar.gz" "$pkg"
+          ls -lh dist/bundles dist/wheels
+
+      - name: Upload Linux x86_64 release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: |
+            dist/wheels/*.whl
+            dist/bundles/*.tar.gz
+
+  build-linux-aarch64:
+    name: Build Linux aarch64 (manylinux_2_28 wheel + CLI + FFI)
+    needs: prepare
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: quay.io/pypa/manylinux_2_28_aarch64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Install Rust stable toolchain via rustup
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build CLI & FFI (dynamic + static), audit DT_SONAME & 0-FMA ELF imports (aarch64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo build --locked --release -p empqp-cli -p empqp-ffi
+
+          readelf -h target/release/libempqp_ffi.so | grep -qi 'AArch64'
+          readelf -d target/release/libempqp_ffi.so | grep -qE '\(SONAME\).*\[libempqp_ffi\.so\]'
+          echo "ELF AArch64 + DT_SONAME PASS: target/release/libempqp_ffi.so"
+
+          for bin in target/release/empqp-cli target/release/libempqp_ffi.so; do
+            test -f "$bin"
+            bad_nm=$(nm -D -u "$bin" | awk '{s=$NF; sub(/@.*/, "", s); if (s=="fma" || s=="fmaf" || s=="fmal") print}')
+            bad_obj=$(objdump -T "$bin" | awk '/\*UND\*/ {s=$NF; sub(/@.*/, "", s); if (s=="fma" || s=="fmaf" || s=="fmal") print}')
+            if [ -n "$bad_nm" ] || [ -n "$bad_obj" ]; then
+              echo "ERROR: $bin imports forbidden FMA symbols: nm=[$bad_nm] objdump=[$bad_obj]" >&2
+              exit 1
+            fi
+            echo "ELF AArch64 0-FMA PASS: $bin"
+          done
+
+      - name: Build manylinux_2_28_aarch64 wheel, auditwheel check, & isolated venv pytest
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=/opt/python/cp312-cp312/bin/python
+          "$PY" -m pip install --upgrade pip "setuptools>=77" wheel
+          mkdir -p dist/wheels
+          "$PY" bindings/python/scripts/build_wheel.py \
+            --no-build \
+            --plat-name manylinux_2_28_aarch64 \
+            --check-manylinux \
+            --auditwheel \
+            --out-dir dist/wheels
+
+          whl=$(find dist/wheels -maxdepth 1 -name 'empqp-*-py3-none-manylinux_2_28_aarch64.whl' | head -n 1)
+          if [ -z "$whl" ]; then
+            echo "ERROR: expected manylinux_2_28_aarch64 wheel missing in dist/wheels" >&2
+            ls -la dist/wheels >&2
+            exit 1
+          fi
+
+          # Isolated venv smoke + pytest without EMPQP_* or LD_LIBRARY_PATH
+          rm -rf /tmp/verify_wheel_venv /tmp/verify_wheel_tests
+          "$PY" -m venv /tmp/verify_wheel_venv
+          /tmp/verify_wheel_venv/bin/python -m pip install --upgrade pip
+          /tmp/verify_wheel_venv/bin/python -m pip install "${whl}[dev]"
+          mkdir -p /tmp/verify_wheel_tests
+          cp -r bindings/python/tests /tmp/verify_wheel_tests/tests
+          cp -r bindings/python/scripts /tmp/verify_wheel_tests/scripts
+          (
+            cd /tmp
+            env -u EMPQP_LIB_DIR -u EMPQP_LIB_PATH -u EMPQP_FFI_LIB -u EMPQP_CUDA_LIB -u LD_LIBRARY_PATH -u PYTHONPATH \
+              /tmp/verify_wheel_venv/bin/python - <<'PY'
+          import pathlib
+          import numpy as np
+          import empqp
+
+          pkg_file = pathlib.Path(empqp.__file__).resolve()
+          assert "/tmp/verify_wheel_venv/" in str(pkg_file), f"Expected venv import, got {pkg_file}"
+          bundled = pkg_file.parent / "_libs" / "libempqp_ffi.so"
+          assert bundled.is_file(), f"Missing bundled library: {bundled}"
+
+          with empqp.Problem.from_dense(
+              H=np.array([[2.0]]),
+              c=np.array([0.0]),
+              F=np.array([[-2.0]]),
+              A=np.array([[1.0], [-1.0]]),
+              b=np.array([0.5, 0.5]),
+              lb_th=np.array([-1.0]),
+              ub_th=np.array([1.0]),
+          ) as prob:
+              sol, stats = prob.solve(threads=2, verify=True)
+              assert sol is not None and stats.verify_passed
+              with sol, sol.evaluator() as ev:
+                  res = ev.eval_batch(np.array([[-0.8], [0.0], [0.8]]))
+                  assert res.z.shape == (3, 1)
+          print("manylinux_2_28_aarch64 wheel smoke PASS; ABI:", hex(empqp.abi_version()))
+          PY
+
+            env -u EMPQP_LIB_DIR -u EMPQP_LIB_PATH -u EMPQP_FFI_LIB -u EMPQP_CUDA_LIB -u LD_LIBRARY_PATH -u PYTHONPATH \
+              /tmp/verify_wheel_venv/bin/pytest -v /tmp/verify_wheel_tests/tests
+          )
+
+      - name: Package Linux aarch64 CLI + FFI bundle
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          pkg="empqp-${RELEASE_TAG}-aarch64-unknown-linux-gnu"
+          stage="/tmp/${pkg}"
+          rm -rf "$stage"
+          mkdir -p "$stage/bin" "$stage/lib/pkgconfig" "$stage/include" dist/bundles
+
+          cp target/release/empqp-cli "$stage/bin/"
+          cp target/release/libempqp_ffi.so "$stage/lib/"
+          cp target/release/libempqp_ffi.a "$stage/lib/"
+          cp crates/empqp-ffi/include/empqp.h "$stage/include/"
+          cp LICENSE README.md CHANGELOG.md CITATION.cff "$stage/"
+
+          /opt/python/cp312-cp312/bin/python - "$stage/lib/pkgconfig/empqp.pc" "$RELEASE_VERSION" <<'PY'
+          import pathlib, re, sys
+
+          out_path = pathlib.Path(sys.argv[1])
+          ver = sys.argv[2]
+          pc_in = pathlib.Path("crates/empqp-ffi/empqp.pc.in")
+          fallback = (
+              "prefix=/usr/local\n"
+              "exec_prefix=${prefix}\n"
+              "libdir=${exec_prefix}/lib\n"
+              "includedir=${prefix}/include\n\n"
+              "Name: empqp\n"
+              "Description: Multi-parametric QP/LP (mpQP/mpLP) solver and evaluator (C99 ABI)\n"
+              f"Version: {ver}\n"
+              "Libs: -L${libdir} -lempqp_ffi\n"
+              "Libs.private: -lpthread -ldl -lm\n"
+              "Cflags: -I${includedir}\n"
+          )
+          if pc_in.is_file():
+              text = pc_in.read_text(encoding="utf-8")
+              repls = {
+                  "@CMAKE_INSTALL_PREFIX@": "/usr/local",
+                  "@PREFIX@": "/usr/local",
+                  "@CMAKE_INSTALL_LIBDIR@": "lib",
+                  "@CMAKE_INSTALL_FULL_LIBDIR@": "${exec_prefix}/lib",
+                  "@EMPQP_PC_LIBDIR@": "${exec_prefix}/lib",
+                  "@LIBDIR@": "${exec_prefix}/lib",
+                  "@CMAKE_INSTALL_INCLUDEDIR@": "include",
+                  "@CMAKE_INSTALL_FULL_INCLUDEDIR@": "${prefix}/include",
+                  "@EMPQP_PC_INCLUDEDIR@": "${prefix}/include",
+                  "@INCLUDEDIR@": "${prefix}/include",
+                  "@PROJECT_VERSION@": ver,
+                  "@EMPQP_PC_VERSION@": ver,
+                  "@EMPQP_VERSION@": ver,
+                  "@VERSION@": ver,
+                  "@EMPQP_PC_LIBS_PRIVATE@": "-lpthread -ldl -lm",
+                  "@EMPQP_LIBS_PRIVATE@": "-lpthread -ldl -lm",
+                  "@LIBS_PRIVATE@": "-lpthread -ldl -lm",
+              }
+              for k, v in repls.items():
+                  text = text.replace(k, v)
+              out_path.write_text(text if not re.search(r"@[A-Za-z0-9_]+@", text) else fallback, encoding="utf-8")
+          else:
+              out_path.write_text(fallback, encoding="utf-8")
+          PY
+
+          tar -C /tmp -czf "dist/bundles/${pkg}.tar.gz" "$pkg"
+          ls -lh dist/bundles dist/wheels
+
+      - name: Upload Linux aarch64 release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-aarch64
+          path: |
+            dist/wheels/*.whl
+            dist/bundles/*.tar.gz
+
+  build-macos-arm64:
+    name: Build macOS arm64 (wheel + CLI + FFI)
+    needs: prepare
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build CLI & FFI (dynamic + static) & audit 0-FMA Mach-O imports
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo build --locked --release -p empqp-cli -p empqp-ffi
+
+          for bin in target/release/empqp-cli target/release/libempqp_ffi.dylib; do
+            test -f "$bin"
+            bad=$(nm -u "$bin" | awk '{s=$NF; if (s=="_fma" || s=="_fmaf" || s=="_fmal" || s=="fma" || s=="fmaf" || s=="fmal") print}')
+            if [ -n "$bad" ]; then
+              echo "ERROR: $bin imports forbidden Mach-O FMA symbols: $bad" >&2
+              exit 1
+            fi
+            echo "MACH-O 0-FMA PASS: $bin"
+          done
+
+      - name: Build macOS arm64 wheel & isolated venv smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip "setuptools>=77" wheel
+          mkdir -p dist/wheels
+          python3 bindings/python/scripts/build_wheel.py \
+            --no-build \
+            --plat-name macosx_11_0_arm64 \
+            --out-dir dist/wheels
+
+          whl=$(find dist/wheels -maxdepth 1 -name 'empqp-*-py3-none-macosx_11_0_arm64.whl' | head -n 1)
+          test -n "$whl"
+
+          rm -rf /tmp/verify_wheel_venv
+          python3 -m venv /tmp/verify_wheel_venv
+          /tmp/verify_wheel_venv/bin/python -m pip install --upgrade pip
+          /tmp/verify_wheel_venv/bin/python -m pip install "$whl" numpy
+          (
+            cd /tmp
+            env -u EMPQP_LIB_DIR -u EMPQP_LIB_PATH -u EMPQP_CUDA_LIB -u DYLD_LIBRARY_PATH -u PYTHONPATH \
+              /tmp/verify_wheel_venv/bin/python - <<'PY'
+          import numpy as np
+          import empqp
+
+          with empqp.Problem.from_dense(
+              H=np.array([[2.0]]),
+              c=np.array([0.0]),
+              F=np.array([[-2.0]]),
+              A=np.array([[1.0], [-1.0]]),
+              b=np.array([0.5, 0.5]),
+              lb_th=np.array([-1.0]),
+              ub_th=np.array([1.0]),
+          ) as prob:
+              sol, stats = prob.solve(threads=2, verify=True)
+              assert sol is not None and stats.verify_passed
+          print("macOS arm64 wheel smoke PASS; ABI:", hex(empqp.abi_version()))
+          PY
+          )
+
+      - name: Package macOS arm64 CLI + FFI bundle
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          pkg="empqp-${RELEASE_TAG}-aarch64-apple-darwin"
+          stage="/tmp/${pkg}"
+          rm -rf "$stage"
+          mkdir -p "$stage/bin" "$stage/lib/pkgconfig" "$stage/include" dist/bundles
+
+          cp target/release/empqp-cli "$stage/bin/"
+          cp target/release/libempqp_ffi.dylib "$stage/lib/"
+          cp target/release/libempqp_ffi.a "$stage/lib/"
+          cp crates/empqp-ffi/include/empqp.h "$stage/include/"
+          cp LICENSE README.md CHANGELOG.md CITATION.cff "$stage/"
+
+          python3 - "$stage/lib/pkgconfig/empqp.pc" "$RELEASE_VERSION" <<'PY'
+          import pathlib, re, sys
+
+          out_path = pathlib.Path(sys.argv[1])
+          ver = sys.argv[2]
+          pc_in = pathlib.Path("crates/empqp-ffi/empqp.pc.in")
+          fallback = (
+              "prefix=/usr/local\n"
+              "exec_prefix=${prefix}\n"
+              "libdir=${exec_prefix}/lib\n"
+              "includedir=${prefix}/include\n\n"
+              "Name: empqp\n"
+              "Description: Multi-parametric QP/LP (mpQP/mpLP) solver and evaluator (C99 ABI)\n"
+              f"Version: {ver}\n"
+              "Libs: -L${libdir} -lempqp_ffi\n"
+              "Libs.private: -lpthread -lm\n"
+              "Cflags: -I${includedir}\n"
+          )
+          if pc_in.is_file():
+              text = pc_in.read_text(encoding="utf-8")
+              repls = {
+                  "@CMAKE_INSTALL_PREFIX@": "/usr/local",
+                  "@PREFIX@": "/usr/local",
+                  "@CMAKE_INSTALL_LIBDIR@": "lib",
+                  "@CMAKE_INSTALL_FULL_LIBDIR@": "${exec_prefix}/lib",
+                  "@EMPQP_PC_LIBDIR@": "${exec_prefix}/lib",
+                  "@LIBDIR@": "${exec_prefix}/lib",
+                  "@CMAKE_INSTALL_INCLUDEDIR@": "include",
+                  "@CMAKE_INSTALL_FULL_INCLUDEDIR@": "${prefix}/include",
+                  "@EMPQP_PC_INCLUDEDIR@": "${prefix}/include",
+                  "@INCLUDEDIR@": "${prefix}/include",
+                  "@PROJECT_VERSION@": ver,
+                  "@EMPQP_PC_VERSION@": ver,
+                  "@EMPQP_VERSION@": ver,
+                  "@VERSION@": ver,
+                  "@EMPQP_PC_LIBS_PRIVATE@": "-lpthread -lm",
+                  "@EMPQP_LIBS_PRIVATE@": "-lpthread -lm",
+                  "@LIBS_PRIVATE@": "-lpthread -lm",
+              }
+              for k, v in repls.items():
+                  text = text.replace(k, v)
+              out_path.write_text(text if not re.search(r"@[A-Za-z0-9_]+@", text) else fallback, encoding="utf-8")
+          else:
+              out_path.write_text(fallback, encoding="utf-8")
+          PY
+
+          tar -C /tmp -czf "dist/bundles/${pkg}.tar.gz" "$pkg"
+          ls -lh dist/bundles dist/wheels
+
+      - name: Upload macOS arm64 release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: |
+            dist/wheels/*.whl
+            dist/bundles/*.tar.gz
+
+  build-windows-x86_64:
+    name: Build Windows x86_64 (wheel + CLI + FFI)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build CLI & FFI (dynamic + static) & audit 0-FMA PE imports
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc --version
+          cargo build --locked --release -p empqp-cli -p empqp-ffi
+
+          @'
+          import pathlib, struct, sys
+
+          FORBIDDEN = {"fma", "fmaf", "fmal", "_fma", "_fmaf", "_fmal"}
+
+          def read_cstr(buf: bytes, off: int) -> str:
+              end = buf.find(b"\x00", off)
+              return buf[off:end].decode("ascii", errors="replace")
+
+          def audit_pe(path: pathlib.Path) -> None:
+              data = path.read_bytes()
+              pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+              num_sec = struct.unpack_from("<H", data, pe_off + 6)[0]
+              opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
+              opt_off = pe_off + 24
+              magic = struct.unpack_from("<H", data, opt_off)[0]
+              is64 = magic == 0x20B
+              dd_off = opt_off + (112 if is64 else 96)
+              sec_off = opt_off + opt_sz
+              secs = [
+                  (vaddr, max(vsize, rsize), rptr)
+                  for vsize, vaddr, rsize, rptr in (
+                      struct.unpack_from("<IIII", data, sec_off + i * 40 + 8) for i in range(num_sec)
+                  )
+              ]
+              def rva(addr: int) -> int:
+                  for va, sp, rp in secs:
+                      if va <= addr < va + sp:
+                          return rp + (addr - va)
+                  raise ValueError(f"Unmapped RVA {addr:#x}")
+
+              fmt, step, ord_flag = ("<Q", 8, 1 << 63) if is64 else ("<I", 4, 1 << 31)
+              hits = []
+              imp_rva, imp_sz = struct.unpack_from("<II", data, dd_off + 8)
+              if imp_rva and imp_sz:
+                  off = rva(imp_rva)
+                  while True:
+                      oft, _ts, _fwd, name_rva, ft = struct.unpack_from("<IIIII", data, off)
+                      if oft == 0 and name_rva == 0 and ft == 0:
+                          break
+                      dll = read_cstr(data, rva(name_rva))
+                      toff = rva(oft if oft else ft)
+                      while True:
+                          e = struct.unpack_from(fmt, data, toff)[0]
+                          if e == 0:
+                              break
+                          if not (e & ord_flag):
+                              fn = read_cstr(data, rva(e & 0x7FFFFFFF) + 2)
+                              if fn.split("@", 1)[0].lower() in FORBIDDEN:
+                                  hits.append(f"{dll}!{fn}")
+                          toff += step
+                      off += 20
+              if hits:
+                  raise RuntimeError(f"{path}: forbidden PE FMA imports: {hits}")
+              print(f"PE 0-FMA PASS: {path}")
+
+          for target in (pathlib.Path("target/release/empqp-cli.exe"), pathlib.Path("target/release/empqp_ffi.dll")):
+              audit_pe(target)
+          '@ | python -
+
+      - name: Build Windows x86_64 wheel & isolated venv smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --upgrade pip "setuptools>=77" wheel
+          New-Item -ItemType Directory -Force -Path dist\wheels | Out-Null
+          python bindings\python\scripts\build_wheel.py --no-build --plat-name win_amd64 --out-dir dist\wheels
+
+          $whl = Get-ChildItem -Path dist\wheels -Filter "empqp-*-py3-none-win_amd64.whl" | Select-Object -First 1
+          if (-not $whl) { throw "Expected win_amd64 wheel missing in dist\wheels" }
+
+          $venv = Join-Path $env:TEMP "verify_wheel_venv"
+          if (Test-Path $venv) { Remove-Item -Recurse -Force $venv }
+          python -m venv $venv
+          $vpy = Join-Path $venv "Scripts\python.exe"
+          & $vpy -m pip install --upgrade pip
+          & $vpy -m pip install $whl.FullName numpy
+
+          Push-Location $env:TEMP
+          try {
+            Remove-Item Env:EMPQP_LIB_DIR -ErrorAction SilentlyContinue
+            Remove-Item Env:EMPQP_LIB_PATH -ErrorAction SilentlyContinue
+            Remove-Item Env:EMPQP_CUDA_LIB -ErrorAction SilentlyContinue
+            Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+            @'
+          import numpy as np
+          import empqp
+
+          with empqp.Problem.from_dense(
+              H=np.array([[2.0]]),
+              c=np.array([0.0]),
+              F=np.array([[-2.0]]),
+              A=np.array([[1.0], [-1.0]]),
+              b=np.array([0.5, 0.5]),
+              lb_th=np.array([-1.0]),
+              ub_th=np.array([1.0]),
+          ) as prob:
+              sol, stats = prob.solve(threads=2, verify=True)
+              assert sol is not None and stats.verify_passed
+          print("Windows win_amd64 wheel smoke PASS; ABI:", hex(empqp.abi_version()))
+          '@ | & $vpy -
+          } finally {
+            Pop-Location
+          }
+
+      - name: Package Windows x86_64 CLI + FFI bundle
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $pkg = "empqp-$env:RELEASE_TAG-x86_64-pc-windows-msvc"
+          $stage = Join-Path $env:TEMP $pkg
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\lib\pkgconfig", "$stage\include", "dist\bundles" | Out-Null
+
+          Copy-Item "target\release\empqp-cli.exe" "$stage\bin\"
+          Copy-Item "target\release\empqp_ffi.dll" "$stage\bin\"
+          Copy-Item "target\release\empqp_ffi.dll.lib" "$stage\lib\"
+          Copy-Item "target\release\empqp_ffi.lib" "$stage\lib\"
+          Copy-Item "crates\empqp-ffi\include\empqp.h" "$stage\include\"
+          Copy-Item "LICENSE", "README.md", "CHANGELOG.md", "CITATION.cff" "$stage\"
+
+          @'
+          import pathlib, re, sys
+
+          out_path = pathlib.Path(sys.argv[1])
+          ver = sys.argv[2]
+          pc_in = pathlib.Path("crates/empqp-ffi/empqp.pc.in")
+          fallback = (
+              "prefix=/usr/local\n"
+              "exec_prefix=${prefix}\n"
+              "libdir=${exec_prefix}/lib\n"
+              "includedir=${prefix}/include\n\n"
+              "Name: empqp\n"
+              "Description: Multi-parametric QP/LP (mpQP/mpLP) solver and evaluator (C99 ABI)\n"
+              f"Version: {ver}\n"
+              "Libs: -L${libdir} -lempqp_ffi\n"
+              "Libs.private: -lws2_32 -lbcrypt -luserenv -lntdll -ladvapi32\n"
+              "Cflags: -I${includedir}\n"
+          )
+          if pc_in.is_file():
+              text = pc_in.read_text(encoding="utf-8")
+              repls = {
+                  "@CMAKE_INSTALL_PREFIX@": "/usr/local",
+                  "@PREFIX@": "/usr/local",
+                  "@CMAKE_INSTALL_LIBDIR@": "lib",
+                  "@CMAKE_INSTALL_FULL_LIBDIR@": "${exec_prefix}/lib",
+                  "@EMPQP_PC_LIBDIR@": "${exec_prefix}/lib",
+                  "@LIBDIR@": "${exec_prefix}/lib",
+                  "@CMAKE_INSTALL_INCLUDEDIR@": "include",
+                  "@CMAKE_INSTALL_FULL_INCLUDEDIR@": "${prefix}/include",
+                  "@EMPQP_PC_INCLUDEDIR@": "${prefix}/include",
+                  "@INCLUDEDIR@": "${prefix}/include",
+                  "@PROJECT_VERSION@": ver,
+                  "@EMPQP_PC_VERSION@": ver,
+                  "@EMPQP_VERSION@": ver,
+                  "@VERSION@": ver,
+                  "@EMPQP_PC_LIBS_PRIVATE@": "-lws2_32 -lbcrypt -luserenv -lntdll -ladvapi32",
+                  "@EMPQP_LIBS_PRIVATE@": "-lws2_32 -lbcrypt -luserenv -lntdll -ladvapi32",
+                  "@LIBS_PRIVATE@": "-lws2_32 -lbcrypt -luserenv -lntdll -ladvapi32",
+              }
+              for k, v in repls.items():
+                  text = text.replace(k, v)
+              out_path.write_text(text if not re.search(r"@[A-Za-z0-9_]+@", text) else fallback, encoding="utf-8")
+          else:
+              out_path.write_text(fallback, encoding="utf-8")
+          '@ | python - "$stage\lib\pkgconfig\empqp.pc" "$env:RELEASE_VERSION"
+
+          Compress-Archive -Path $stage -DestinationPath "dist\bundles\$pkg.zip" -Force
+          Get-ChildItem dist\bundles, dist\wheels
+
+      - name: Upload Windows x86_64 release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: |
+            dist/wheels/*.whl
+            dist/bundles/*.zip
+
+  build-cuda-linux-x86_64:
+    name: Build CUDA Linux x86_64 (empqp-cuda manylinux_2_28 wheel)
+    needs: prepare
+    runs-on: ubuntu-latest
+    container:
+      image: nvidia/cuda:12.6.3-devel-rockylinux8
+    steps:
+      - name: Install build prerequisites (Rocky Linux 8 / glibc 2.28)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dnf install -y git curl gcc gcc-c++ binutils python3.12 python3.12-pip || \
+            dnf install -y git curl gcc gcc-c++ binutils python3.11 python3.11-pip
+          dnf clean all
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Install Rust stable toolchain via rustup
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build empqp-cuda (static cudart) & empqp-cuda manylinux_2_28_x86_64 wheel
+        shell: bash
+        env:
+          EMPQP_CUDA_STATIC_CUDART: "1"
+          EMPQP_NVCC_THREADS: "4"
+        run: |
+          set -euo pipefail
+          rustc --version
+          nvcc --version
+          cargo build --locked --release -p empqp-cuda --features cuda
+
+          PY=$(command -v python3.12 || command -v python3.11)
+          "$PY" -m pip install --upgrade pip "setuptools>=77" wheel
+          mkdir -p dist/wheels
+          "$PY" bindings/python-cuda/scripts/build_cuda_wheel.py \
+            --no-build \
+            --plat-name manylinux_2_28_x86_64 \
+            --check-manylinux \
+            --out-dir dist/wheels
+          ls -lh dist/wheels
+
+          # Isolated venv import + library_path + ELF/ldd smoke audit (no GPU required)
+          whl=$(find dist/wheels -maxdepth 1 -name 'empqp_cuda-*-py3-none-manylinux_2_28_x86_64.whl' | head -n 1)
+          test -n "$whl"
+          rm -rf /tmp/verify_cuda_venv
+          "$PY" -m venv /tmp/verify_cuda_venv
+          /tmp/verify_cuda_venv/bin/python -m pip install --upgrade pip
+          /tmp/verify_cuda_venv/bin/python -m pip install "$whl"
+          (
+            cd /tmp
+            so_path=$(/tmp/verify_cuda_venv/bin/python - <<'PY'
+          import empqp_cuda
+          p = empqp_cuda.library_path()
+          assert p is not None and p.is_file(), f"Missing bundled CUDA library: {p}"
+          assert empqp_cuda.__version__, "Missing empqp_cuda.__version__"
+          print(p)
+          PY
+            )
+            echo "Verified empqp-cuda bundled library: $so_path"
+            dyn_out=$(readelf -d "$so_path")
+            if echo "$dyn_out" | grep -qi 'libcudart'; then
+              echo "ERROR: $so_path dynamically links libcudart!" >&2
+              exit 1
+            fi
+            if echo "$dyn_out" | grep -qiE '\((RPATH|RUNPATH)\)'; then
+              echo "ERROR: $so_path embeds RPATH/RUNPATH!" >&2
+              exit 1
+            fi
+            ldd_out=$(ldd "$so_path")
+            echo "$ldd_out"
+            if echo "$ldd_out" | grep -qi 'not found'; then
+              echo "ERROR: $so_path has unresolved ldd dependency!" >&2
+              exit 1
+            fi
+          )
+
+      - name: Upload Linux x86_64 CUDA wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-cuda-linux-x86_64
+          path: dist/wheels/empqp_cuda-*.whl
+
+  build-cuda-windows-x86_64:
+    name: Build CUDA Windows x86_64 (empqp-cuda win_amd64 wheel)
+    needs: prepare
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install CUDA 12.6 Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: "12.6.3"
+          method: "network"
+          sub-packages: '["nvcc", "cudart", "thrust"]'
+
+      - name: Build empqp-cuda (static cudart) & empqp-cuda win_amd64 wheel
+        shell: pwsh
+        env:
+          EMPQP_CUDA_STATIC_CUDART: "1"
+          EMPQP_NVCC_THREADS: "4"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc --version
+          nvcc --version
+          cargo build --locked --release -p empqp-cuda --features cuda
+
+          python -m pip install --upgrade pip "setuptools>=77" wheel
+          New-Item -ItemType Directory -Force -Path dist\wheels | Out-Null
+          python bindings\python-cuda\scripts\build_cuda_wheel.py `
+            --no-build `
+            --plat-name win_amd64 `
+            --out-dir dist\wheels
+          Get-ChildItem dist\wheels
+
+          # Isolated venv import + library_path smoke check (no GPU required)
+          $whl = Get-ChildItem -Path dist\wheels -Filter "empqp_cuda-*-py3-none-win_amd64.whl" | Select-Object -First 1
+          if (-not $whl) { throw "Expected win_amd64 CUDA wheel missing in dist\wheels" }
+          $venv = Join-Path $env:TEMP "verify_cuda_venv"
+          if (Test-Path $venv) { Remove-Item -Recurse -Force $venv }
+          python -m venv $venv
+          $vpy = Join-Path $venv "Scripts\python.exe"
+          & $vpy -m pip install --upgrade pip
+          & $vpy -m pip install $whl.FullName
+          Push-Location $env:TEMP
+          try {
+            @'
+          import empqp_cuda
+          p = empqp_cuda.library_path()
+          assert p is not None and p.is_file(), f"Missing bundled CUDA DLL: {p}"
+          assert empqp_cuda.__version__, "Missing empqp_cuda.__version__"
+          print("Verified Windows empqp-cuda wheel:", p, "version:", empqp_cuda.__version__)
+          '@ | & $vpy -
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Upload Windows x86_64 CUDA wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-cuda-windows-x86_64
+          path: dist/wheels/empqp_cuda-*.whl
+
+  build-source-archive:
+    name: Build Clean Source Tarball
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Create & audit public-whitelist clean source archive
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/src
+          src_name="empqp-${RELEASE_TAG}-src"
+          stage="/tmp/${src_name}"
+          tarball="dist/src/${src_name}.tar.gz"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+
+          # Explicit public-only allowlist staging (never archive '.' blindly)
+          PUBLIC_DIRS=(crates bindings examples notebooks guide scripts .github)
+          PUBLIC_FILES=(
+            Cargo.toml
+            Cargo.lock
+            CMakeLists.txt
+            CITATION.cff
+            CHANGELOG.md
+            CODE_OF_CONDUCT.md
+            CONTRIBUTING.md
+            LICENSE
+            README.md
+            SECURITY.md
+            mkdocs.yml
+          )
+          OPTIONAL_FILES=(rustfmt.toml .gitignore .gitattributes)
+
+          for d in "${PUBLIC_DIRS[@]}"; do
+            test -d "$d"
+            cp -a "$d" "$stage/$d"
+          done
+          for f in "${PUBLIC_FILES[@]}"; do
+            test -f "$f"
+            cp -a "$f" "$stage/$f"
+          done
+          for f in "${OPTIONAL_FILES[@]}"; do
+            if [ -f "$f" ]; then
+              cp -a "$f" "$stage/$f"
+            fi
+          done
+
+          # Strip any stray bytecode / local build caches inside staged dirs
+          find "$stage" \( -name '__pycache__' -o -name '.pytest_cache' -o -name 'target' -o -name 'build' -o -name 'dist' \) -prune -exec rm -rf {} +
+          find "$stage" -type f \( -name '*.pyc' -o -name '*.pyo' -o -name '*.whl' -o -name '*.empqpsol' -o -name '*.empsol' -o -name '*.jsonl' \) -delete
+
+          tar --sort=name \
+              --owner=0 --group=0 --numeric-owner \
+              -C /tmp \
+              -czf "$tarball" "$src_name"
+
+          # Strict allowlist member audit on the final archive
+          python3 - "$tarball" "$src_name" <<'PY'
+          import pathlib, sys, tarfile
+
+          tarball = pathlib.Path(sys.argv[1])
+          prefix = sys.argv[2]
+          allowed_top = {
+              "crates", "bindings", "examples", "notebooks", "guide", "scripts", ".github",
+              "Cargo.toml", "Cargo.lock", "CMakeLists.txt", "CITATION.cff", "CHANGELOG.md",
+              "CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "LICENSE", "README.md", "SECURITY.md",
+              "mkdocs.yml", "rustfmt.toml", ".gitignore", ".gitattributes",
+          }
+          forbidden_parts = {".git", "docs", "private", "private_eval", "target", "__pycache__", ".pytest_cache"}
+          forbidden_suffixes = {".pyc", ".pyo", ".whl", ".empqpsol", ".empsol", ".jsonl"}
+
+          with tarfile.open(tarball, "r:gz") as tf:
+              members = tf.getmembers()
+              for m in members:
+                  parts = pathlib.PurePosixPath(m.name).parts
+                  if not parts or parts[0] != prefix:
+                      raise SystemExit(f"ERROR: unexpected archive root in {m.name!r}")
+                  rel = parts[1:]
+                  if not rel:
+                      continue
+                  if rel[0] not in allowed_top:
+                      raise SystemExit(f"ERROR: non-whitelisted top-level entry in source tarball: {m.name!r}")
+                  for seg in rel:
+                      if seg in forbidden_parts or seg.startswith("target_"):
+                          raise SystemExit(f"ERROR: forbidden path segment in source tarball: {m.name!r}")
+                  if pathlib.PurePosixPath(m.name).suffix.lower() in forbidden_suffixes:
+                      raise SystemExit(f"ERROR: forbidden artifact suffix in source tarball: {m.name!r}")
+          print(f"Whitelist source archive verified: {tarball} ({len(members)} entries, 0 non-public paths)")
+          PY
+
+      - name: Upload clean source tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-source
+          path: dist/src/*.tar.gz
+
+  verify-and-stage:
+    name: Verify Wheels (twine check --strict) & Compute SHA256SUMS
+    needs:
+      - prepare
+      - build-linux-x86_64
+      - build-linux-aarch64
+      - build-macos-arm64
+      - build-windows-x86_64
+      - build-cuda-linux-x86_64
+      - build-cuda-windows-x86_64
+      - build-source-archive
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: raw-assets
+
+      - name: Assemble release assets, run twine check --strict, & compute SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip twine
+          mkdir -p release-assets
+          find raw-assets -type f \( -name '*.whl' -o -name '*.tar.gz' -o -name '*.zip' \) -exec cp -v {} release-assets/ \;
+
+          (
+            cd release-assets
+            for pat in \
+              'empqp-*-py3-none-manylinux_2_28_x86_64.whl' \
+              'empqp-*-py3-none-manylinux_2_28_aarch64.whl' \
+              'empqp-*-py3-none-macosx_11_0_arm64.whl' \
+              'empqp-*-py3-none-win_amd64.whl' \
+              'empqp_cuda-*-py3-none-manylinux_2_28_x86_64.whl' \
+              'empqp_cuda-*-py3-none-win_amd64.whl' \
+              'empqp-*-x86_64-unknown-linux-gnu.tar.gz' \
+              'empqp-*-aarch64-unknown-linux-gnu.tar.gz' \
+              'empqp-*-aarch64-apple-darwin.tar.gz' \
+              'empqp-*-x86_64-pc-windows-msvc.zip' \
+              'empqp-*-src.tar.gz'
+            do
+              if ! compgen -G "$pat" >/dev/null; then
+                echo "ERROR: expected release asset matching '$pat' is missing!" >&2
+                ls -la >&2
+                exit 1
+              fi
+            done
+
+            twine check --strict ./*.whl
+
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+              | LC_ALL=C sort \
+              | xargs -r sha256sum > ../SHA256SUMS.txt
+            mv ../SHA256SUMS.txt SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload verified release bundle (including dry-runs)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ needs.prepare.outputs.tag }}
+          path: release-assets/*
+
+  github-release:
+    name: Publish GitHub Release
+    needs:
+      - prepare
+      - verify-and-stage
+    if: >-
+      needs.prepare.outputs.should_publish == 'true' &&
+      !(github.event_name == 'workflow_dispatch' && inputs.pypi_target == 'testpypi')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-${{ needs.prepare.outputs.tag }}
+          path: release-assets
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ needs.prepare.outputs.checkout_ref }}
+          name: empQP ${{ needs.prepare.outputs.tag }}
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: release-assets/*
+
+  publish-testpypi:
+    name: Publish empqp Wheels to TestPyPI (OIDC Trusted Publishing)
+    needs:
+      - prepare
+      - verify-and-stage
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.dry_run == false &&
+      inputs.pypi_target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/empqp
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-${{ needs.prepare.outputs.tag }}
+          path: all-assets
+
+      - name: Stage empqp wheels only
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p pypi-dist
+          find all-assets -maxdepth 1 -type f -name 'empqp-*.whl' -exec cp -v {} pypi-dist/ \;
+          whl_count=$(find pypi-dist -maxdepth 1 -type f -name 'empqp-*.whl' | wc -l)
+          if [ "$whl_count" -lt 4 ]; then
+            echo "ERROR: expected >= 4 empqp wheels, found $whl_count" >&2
+            exit 1
+          fi
+          ls -lh pypi-dist
+
+      - name: Publish empqp wheels to TestPyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: pypi-dist/
+          skip-existing: true
+
+  publish-testpypi-cuda:
+    name: Publish empqp-cuda Wheels to TestPyPI (OIDC Trusted Publishing)
+    needs:
+      - prepare
+      - verify-and-stage
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.dry_run == false &&
+      inputs.pypi_target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi-cuda
+      url: https://test.pypi.org/p/empqp-cuda
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-${{ needs.prepare.outputs.tag }}
+          path: all-assets
+
+      - name: Stage empqp-cuda wheels only
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p pypi-cuda-dist
+          find all-assets -maxdepth 1 -type f -name 'empqp_cuda-*.whl' -exec cp -v {} pypi-cuda-dist/ \;
+          whl_count=$(find pypi-cuda-dist -maxdepth 1 -type f -name 'empqp_cuda-*.whl' | wc -l)
+          if [ "$whl_count" -lt 2 ]; then
+            echo "ERROR: expected >= 2 empqp-cuda wheels, found $whl_count" >&2
+            exit 1
+          fi
+          ls -lh pypi-cuda-dist
+
+      - name: Publish empqp-cuda wheels to TestPyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: pypi-cuda-dist/
+          skip-existing: true
+
+  publish-pypi:
+    name: Publish empqp Wheels to PyPI (OIDC Trusted Publishing)
+    needs:
+      - prepare
+      - verify-and-stage
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.pypi_target == 'pypi')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/empqp
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-${{ needs.prepare.outputs.tag }}
+          path: all-assets
+
+      - name: Stage empqp wheels only (exclude sdist / non-wheel files)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p pypi-dist
+          find all-assets -maxdepth 1 -type f -name 'empqp-*.whl' -exec cp -v {} pypi-dist/ \;
+
+          non_wheels=$(find pypi-dist -type f ! -name 'empqp-*.whl')
+          if [ -n "$non_wheels" ]; then
+            echo "ERROR: unexpected files staged for empqp PyPI upload: $non_wheels" >&2
+            exit 1
+          fi
+          whl_count=$(find pypi-dist -maxdepth 1 -type f -name 'empqp-*.whl' | wc -l)
+          if [ "$whl_count" -lt 4 ]; then
+            echo "ERROR: expected >= 4 empqp wheels, found $whl_count" >&2
+            exit 1
+          fi
+          ls -lh pypi-dist
+
+      - name: Publish empqp wheels to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: pypi-dist/
+
+  publish-pypi-cuda:
+    name: Publish empqp-cuda Wheels to PyPI (OIDC Trusted Publishing)
+    needs:
+      - prepare
+      - verify-and-stage
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.pypi_target == 'pypi')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi-cuda
+      url: https://pypi.org/p/empqp-cuda
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-${{ needs.prepare.outputs.tag }}
+          path: all-assets
+
+      - name: Stage empqp-cuda wheels only (exclude sdist / non-wheel files)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p pypi-cuda-dist
+          find all-assets -maxdepth 1 -type f -name 'empqp_cuda-*.whl' -exec cp -v {} pypi-cuda-dist/ \;
+
+          non_wheels=$(find pypi-cuda-dist -type f ! -name 'empqp_cuda-*.whl')
+          if [ -n "$non_wheels" ]; then
+            echo "ERROR: unexpected files staged for empqp-cuda PyPI upload: $non_wheels" >&2
+            exit 1
+          fi
+          whl_count=$(find pypi-cuda-dist -maxdepth 1 -type f -name 'empqp_cuda-*.whl' | wc -l)
+          if [ "$whl_count" -lt 2 ]; then
+            echo "ERROR: expected >= 2 empqp-cuda wheels, found $whl_count" >&2
+            exit 1
+          fi
+          ls -lh pypi-cuda-dist
+
+      - name: Publish empqp-cuda wheels to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: pypi-cuda-dist/
+
+  publish-crates:
+    name: Publish Workspace Crates to crates.io (Topological Order)
+    needs:
+      - prepare
+      - verify-and-stage
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.publish_crates == true)
+    runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Publish 8 crates in acyclic topological order
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "ERROR: CARGO_REGISTRY_TOKEN secret is not configured in the crates-io environment" >&2
+            exit 1
+          fi
+
+          TOPO_CRATES=(
+            empqp-core
+            empqp-online
+            empqp-verify
+            empqp-offline
+            empqp-codegen-c
+            empqp-cuda
+            empqp-ffi
+            empqp-cli
+          )
+
+          for idx in "${!TOPO_CRATES[@]}"; do
+            crate="${TOPO_CRATES[$idx]}"
+            echo "=== Publishing ${crate} v${RELEASE_VERSION} ($((idx + 1))/${#TOPO_CRATES[@]}) ==="
+            if cargo info "${crate}@${RELEASE_VERSION}" >/dev/null 2>&1; then
+              echo "Skipping ${crate}@${RELEASE_VERSION}: already present on crates.io"
+              continue
+            fi
+            cargo publish --locked -p "${crate}"
+            if [ "$((idx + 1))" -lt "${#TOPO_CRATES[@]}" ]; then
+              echo "Waiting 25s for crates.io index propagation..."
+              sleep 25
+            fi
+          done

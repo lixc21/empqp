@@ -1,0 +1,12 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=@EMPQP_PC_LIBDIR@
+includedir=@EMPQP_PC_INCLUDEDIR@
+
+Name: empqp
+Description: Certified, zero-dependency C99 ABI for the empQP explicit mpQP/mpLP engine
+URL: https://github.com/lixc21/empqp
+Version: @EMPQP_PC_VERSION@
+Libs: -L${libdir} -lempqp_ffi
+Libs.private: @EMPQP_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}

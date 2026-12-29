@@ -1,0 +1,36 @@
+[package]
+name = "empqp-codegen-c"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "LICENSE"
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/empqp-codegen-c"
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Freestanding zero-heap C99 code generator for explicit mpQP/MPC controllers."
+exclude = [
+    "target/",
+    "target_*/",
+    "docs/",
+    "private/",
+    "tmp/",
+    "*.empqpsol",
+    "*.empsol",
+    "*.mpqpbin",
+    "*.jsonl",
+    "*.profraw",
+    "*.profdata",
+]
+
+[dependencies]
+empqp-core = { version = "1.0.0", path = "../empqp-core" }
+empqp-online = { version = "1.0.0", path = "../empqp-online" }
+
+[dev-dependencies]
+empqp-offline = { version = "1.0.0", path = "../empqp-offline" }
+
+[lints]
+workspace = true

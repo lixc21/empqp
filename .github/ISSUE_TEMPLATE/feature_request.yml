@@ -1,0 +1,46 @@
+name: Feature Request
+description: Propose a new capability, API improvement, or optimization for empQP
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Target Component
+      options:
+        - empqp-core
+        - empqp-offline
+        - empqp-online
+        - empqp-verify
+        - empqp-codegen-c
+        - empqp-ffi (C99 / CMake)
+        - empqp-cuda
+        - empqp-cli
+        - bindings/python
+        - Documentation / Examples
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Problem & Motivation
+      description: What use case or limitation does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design or API
+      description: Sketch the expected interface, mathematical semantics, or CLI flags.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: contracts
+    attributes:
+      label: Engineering Contract Alignment
+      options:
+        - label: Compatible with empQP's zero external runtime dependency contract (Rust stdlib + workspace crates only)
+        - label: Compatible with portable SIMD / zero-FMA import and independent `empqp-verify` certification contracts

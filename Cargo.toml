@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/empqp-core",
+    "crates/empqp-online",
+    "crates/empqp-offline",
+    "crates/empqp-verify",
+    "crates/empqp-cli",
+    "crates/empqp-codegen-c",
+    "crates/empqp-cuda",
+    "crates/empqp-ffi",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.89"
+# Each crate sets `license-file = "LICENSE"` pointing to its crate-root MITNC-1.0 LICENSE copy.
+repository = "https://github.com/lixc21/empqp"
+homepage = "https://lixc21.github.io/empqp/"
+readme = "README.md"
+keywords = ["mpqp", "mplp", "mpc", "optimization", "quadratic-programming"]
+categories = ["mathematics", "science", "algorithms", "embedded"]
+
+[workspace.lints.clippy]
+# Numerical/SIMD kernels intentionally use explicit index loops, fail-closed `!(x <= tol)` NaN
+# comparisons, zero-allocation workspace parameter slices, inline error/result variants, and
+# zero-cost unit profiler guards when `--features prof` is disabled.
+needless_range_loop = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+large_enum_variant = "allow"
+result_large_err = "allow"
+let_unit_value = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

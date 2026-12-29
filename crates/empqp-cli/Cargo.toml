@@ -1,0 +1,42 @@
+[package]
+name = "empqp-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "LICENSE"
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/empqp-cli"
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Command-line interface for explicit mpQP/mpLP solving, verification, benchmarking, C99 codegen, and CUDA evaluation."
+exclude = [
+    "target/",
+    "target_*/",
+    "docs/",
+    "private/",
+    "tmp/",
+    "*.empqpsol",
+    "*.empsol",
+    "*.mpqpbin",
+    "*.jsonl",
+    "*.profraw",
+    "*.profdata",
+]
+
+[features]
+default = []
+prof = ["empqp-offline/prof"]
+cuda = ["empqp-cuda/cuda"]
+
+[dependencies]
+empqp-core = { version = "1.0.0", path = "../empqp-core" }
+empqp-online = { version = "1.0.0", path = "../empqp-online" }
+empqp-offline = { version = "1.0.0", path = "../empqp-offline" }
+empqp-verify = { version = "1.0.0", path = "../empqp-verify" }
+empqp-codegen-c = { version = "1.0.0", path = "../empqp-codegen-c" }
+empqp-cuda = { version = "1.0.0", path = "../empqp-cuda" }
+
+[lints]
+workspace = true

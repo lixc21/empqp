@@ -1,0 +1,73 @@
+# Private docs & local secrets (never publish)
+docs/
+private/
+
+# Rust / Cargo build outputs
+/target/
+/target_*/
+target_prof/
+**/*.rs.bk
+*.pdb
+
+# Python / Packaging / Tests
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+wheels/
+*.whl
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv*/
+venv/
+bindings/python/empqp/_libs/*.so
+bindings/python/empqp/_libs/*.dylib
+bindings/python/empqp/_libs/*.dll
+bindings/python/empqp/_libs/*.lib
+bindings/python/empqp/_libs/*.a
+
+# C / C++ / CMake / CUDA build artifacts
+CMakeFiles/
+cmake-build-*/
+CMakeCache.txt
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.lib
+*.exe
+*.out
+*.exp
+*.ilk
+*.cubin
+*.ptx
+*.fatbin
+
+# Benchmark & temporary outputs
+*.empqpsol
+*.empsol
+*.jsonl
+*.profraw
+*.profdata
+tmp/
+site/
+stage/
+
+# IDE & Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini

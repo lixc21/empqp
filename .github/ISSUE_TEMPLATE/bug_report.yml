@@ -1,0 +1,68 @@
+name: Bug Report
+description: Report a numerical issue, crash, build failure, or contract violation in empQP
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - empqp-core
+        - empqp-offline
+        - empqp-online
+        - empqp-verify
+        - empqp-codegen-c
+        - empqp-ffi (C99 / CMake)
+        - empqp-cuda
+        - empqp-cli
+        - bindings/python
+        - CI / Packaging
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version or Commit SHA
+      placeholder: "e.g., v1.0.0 or 7-char git SHA"
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Platform & Toolchain
+      description: OS, CPU architecture, compiler/runtime versions, and GPU/CUDA details (if applicable).
+      placeholder: |
+        - OS / Arch: Ubuntu 24.04 x86_64
+        - Rust: rustc 1.89.0
+        - C/C++ compiler (if FFI/codegen): gcc 13.3
+        - Python / NumPy / PyTorch (if applicable): Python 3.12, NumPy 2.x
+        - CUDA / GPU (if applicable): CUDA 12.6, sm_89
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description
+      description: Clear summary of expected vs. actual behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Minimal Reproducer
+      description: Self-contained Rust/C/Python snippet, CLI command, or problem dimensions (`n`, `m`, `p`, `n_eq`, `k_th`).
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics & Parity Check
+      description: Include `empqp-verify` output, `empqp_last_error()`, error trace, and whether `EMPQP_FORCE_SCALAR=1` changes the behavior.
+      render: text

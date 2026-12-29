@@ -1,0 +1,90 @@
+site_name: empQP Documentation
+site_description: Zero-dependency Rust engine for multi-parametric QP/LP, explicit MPC, exact verification, CPU/GPU evaluation, and embedded C99 code generation.
+site_url: https://lixc21.github.io/empqp/
+repo_name: lixc21/empqp
+repo_url: https://github.com/lixc21/empqp
+edit_uri: edit/main/guide/
+docs_dir: guide
+
+theme:
+  name: material
+  language: en
+  palette:
+    - media: "(prefers-color-scheme)"
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to system preference
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+nav:
+  - Home: index.md
+  - Getting Started: getting-started.md
+  - User Guide:
+      - Problem Formulation & MPC: formulation.md
+      - Solving, Deployment & Verification: deployment.md
+      - Visualization Gallery: visualization.md
+  - Benchmarks: benchmarks.md
+  - Reference:
+      - Python & PyTorch API: reference/python-api.md
+      - C99 FFI API: reference/c-api.md
+      - CLI Reference: reference/cli.md
+      - Binary Formats: reference/binary-formats.md
+  - 中文指南:
+      - 首页与快速开始: zh/index.md
+      - 建模、部署与排错: zh/guide.md
+      - 矢量画廊与性能基准: zh/gallery-and-benchmarks.md

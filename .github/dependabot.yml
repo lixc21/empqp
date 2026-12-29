@@ -1,0 +1,20 @@
+# Note: The `cargo` ecosystem is intentionally omitted because the empQP Rust workspace
+# enforces a strict zero external crate dependency contract across all 8 workspace crates.
+
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    labels:
+      - "dependencies"
+      - "ci"
+
+  - package-ecosystem: "pip"
+    directory: "/bindings/python"
+    schedule:
+      interval: "monthly"
+    labels:
+      - "dependencies"
+      - "python"
