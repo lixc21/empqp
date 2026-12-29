@@ -12,8 +12,8 @@
 |---|---:|---:|---:|---:|---|
 | **`empQP` (`16T, 30 s, --sink count`)** | **173 / 192** | **90.1%** | **0.81 s** | `0 / 0` | — *(count-only, 16T)* |
 | **`empQP` (`1T, 30 s, --sink full`)** | **158 / 192** | **82.3%** | **1.79 s** | `0 / 0` | baseline (`1.0×`) |
-| `ParametricDAQP 0.7.0` (`1T, 30 s`) | 88 / 192 | 45.8% | 8.60 s | `5 / 5` | **`12.4×`** (`88` shared; **`14.7×`** on $n_{\text{CR}} \ge 100$) |
-| `PPOPT 1.6.12` (`1T, 30 s`) | 28 / 192 | 14.6% | 21.00 s | `0 / 0` *(1 err)* | **`256.6×`** (`28` shared; **`483.3×`** on $n_{\text{CR}} \ge 100$) |
+| `ParametricDAQP 0.7.0` (`1T, 30 s`) | 88 / 192 | 45.8% | 8.60 s | `5 / 5` | **`12.4×`** (`88` shared; **`14.7×`** on `n_cr >= 100`) |
+| `PPOPT 1.6.12` (`1T, 30 s`) | 28 / 192 | 14.6% | 21.00 s | `0 / 0` *(1 err)* | **`256.6×`** (`28` shared; **`483.3×`** on `n_cr >= 100`) |
 
 *(SGM = shifted geometric mean, shift `1 s`; `n_cr` = critical region count.)*
 
@@ -56,7 +56,7 @@ Checked with `--verify-cpu 2000 --verify-kkt` (`0` violations at tolerances `1e-
 | `mpc_microgrid_bess_N08` | `(3, 16, 157)` | `legacy` (flat) / `pareto-slim` | `f32` / `f64` | **964.7 M/s** / **549.4 M/s** | 0.06 / 0.21 MiB | `1.64e-7` / `0.0` |
 | `dcopf_microgrid_n30_p08` | `(8, 30, 1,434)` | `legacy` (flat) / `pareto-slim` | `f32` / `f64` | **138.5 M/s** / **88.7 M/s** | 2.46 / 4.52 MiB | `1.16e-6` / `0.0` |
 | `mpc_powernet_2area_N05` | `(8, 10, 4,699)` | `pareto-slim` / `legacy` (flat) | `f64` / `f64` | **10.7 M/s** / **37.6 M/s** | 7.69 / 9.66 MiB | `1.47e-8` / `1.72e-15` |
-| `dcopf_grid60_n36_p10` | `(10, 36, 12,546)` | `legacy` (flat, $n > 32$) | `f32` / `f64` | **7.48 M/s** / **1.98 M/s** | 30.8 / 61.5 MiB | `6.11e-7` / `9.33e-15` |
+| `dcopf_grid60_n36_p10` | `(10, 36, 12,546)` | `legacy` (flat, `n > 32`) | `f32` / `f64` | **7.48 M/s** / **1.98 M/s** | 30.8 / 61.5 MiB | `6.11e-7` / `9.33e-15` |
 | `hd_dcopf_p12_bus30_poly` | `(12, 20, 18,597)` | `pareto-slim` | `f32` I/O / `f64` | **29.8 M/s** / **29.4 M/s** | 31.38 MiB | `1.19e-7` / `1.50e-14` |
 
 ## 3. Frontier Track (`14` Problems, `32T × 30 min`, `r_cut = 1e-6`)

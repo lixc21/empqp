@@ -5,6 +5,9 @@ window.MathJax = {
     processEscapes: true,
     processEnvironments: true
   },
+  svg: {
+    fontCache: "global"
+  },
   options: {
     ignoreHtmlClass: ".*|",
     processHtmlClass: "arithmatex"
@@ -13,6 +16,15 @@ window.MathJax = {
 
 document$.subscribe(() => {
   if (typeof MathJax !== "undefined" && MathJax.typesetPromise) {
+    if (MathJax.startup && MathJax.startup.output && MathJax.startup.output.clearCache) {
+      MathJax.startup.output.clearCache();
+    }
+    if (MathJax.typesetClear) {
+      MathJax.typesetClear();
+    }
+    if (MathJax.texReset) {
+      MathJax.texReset();
+    }
     MathJax.typesetPromise();
   }
 });

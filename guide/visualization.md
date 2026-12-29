@@ -40,7 +40,7 @@ empqp.plot_regions(
 )
 ```
 
-## 4. Piecewise-Quadratic Value Function $V^*(\theta)$
+## 4. Piecewise-Quadratic Value Function
 
 Enable `compute_value_fn=True` during solving to plot the 3D value surface and its switching seams.
 
@@ -51,7 +51,7 @@ sol, stats = prob.solve(threads=4, verify=True, compute_value_fn=True)
 fig, ax = empqp.plot_value_surface_3d(sol, color_by="value", cmap="YlGnBu", show_seams=True)
 ```
 
-## 5. Pure Multi-Parametric LP ($H = 0$)
+## 5. Pure Multi-Parametric LP (`H = 0`)
 
 Pass `H=None` for pure mpLP; matching `cmap` aligns 2D region colors 1-to-1 with the 3D control surface.
 
