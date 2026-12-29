@@ -992,7 +992,7 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
 
       - name: Install CUDA 12.6 Toolkit
-        uses: Jimver/cuda-toolkit@v0.2.21
+        uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: "12.6.3"
           method: "network"
