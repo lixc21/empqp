@@ -44,7 +44,11 @@ pub use eft::{
     exact_collinear_normals, f64_dyadic_parts, quick_two_sum, scaled_linear_residual,
     solve_kkt_eft_ir, two_prod, two_sum, EftIrResult, EFT_IR_ACCEPT, EFT_IR_EARLY_EXIT,
 };
-pub use io::{crc32_ieee, EMPSOL10_HEADER_SIZE, EMPSOL10_MAGIC, EMPSOL10_VERSION, FLAG_ROW_MAJOR};
+pub use io::{
+    crc32_ieee, EMPSOL10_HEADER_SIZE, EMPSOL10_MAGIC, EMPSOL10_VERSION, FLAG_HAS_EQ,
+    FLAG_HAS_POLYHEDRAL_THETA, FLAG_POINT_SYMMETRIC, FLAG_ROW_MAJOR, FLAG_STRICT_CONVEX,
+    MPQPBIN_KNOWN_FLAGS_MASK,
+};
 pub use linalg::{
     cert_below_from_y_f64, cert_below_from_y_f64_ws, cholesky_lower, cholesky_solve,
     cholesky_solve_in_place, estimate_cond2_from_chol, estimate_cond2_l, inv_l_fro2, jacobi_svd,

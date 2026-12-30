@@ -68,7 +68,7 @@ def _require_matplotlib() -> Tuple[Any, Any]:
         from matplotlib.collections import PolyCollection  # type: ignore[import-not-found]
     except ImportError as exc:
         raise ImportError(
-            "empqp.viz plotting functions require Matplotlib; install with `pip install matplotlib`."
+            'empqp.viz plotting functions require Matplotlib; install with `pip install "empqp[viz]"`.'
         ) from exc
     return plt, PolyCollection
 
@@ -1259,7 +1259,7 @@ def apply_publication_style(ax: Optional[Any] = None, *, is_3d: bool = False) ->
         "axes.edgecolor": "#475569",
         "axes.linewidth": 0.8,
         "axes.titlesize": 11.5,
-        "axes.titleweight": "semibold",
+        "axes.titleweight": "bold",
         "axes.titlepad": 10.0,
         "axes.labelsize": 10.0,
         "axes.labelcolor": "#1E293B",
@@ -1284,7 +1284,7 @@ def apply_publication_style(ax: Optional[Any] = None, *, is_3d: bool = False) ->
         ax.yaxis.label.set_color("#1E293B")
         ax.zaxis.label.set_color("#1E293B")
         ax.title.set_color("#0F172A")
-        ax.title.set_fontweight("semibold")
+        ax.title.set_fontweight("bold")
     else:
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
@@ -1295,7 +1295,7 @@ def apply_publication_style(ax: Optional[Any] = None, *, is_3d: bool = False) ->
         ax.xaxis.label.set_color("#1E293B")
         ax.yaxis.label.set_color("#1E293B")
         ax.title.set_color("#0F172A")
-        ax.title.set_fontweight("semibold")
+        ax.title.set_fontweight("bold")
     return rc
 
 

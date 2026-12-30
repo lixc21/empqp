@@ -368,7 +368,7 @@ class TestEmpqpBindings(unittest.TestCase):
             self.assertEqual(ctx.exception.code, ErrorCode.NULL)
 
     def test_online_fallback_jacobian_nearest_region_and_output_map(self) -> None:
-        self.assertEqual(empqp.__version__, "1.0.1")
+        self.assertEqual(empqp.__version__, "1.0.2")
         with _make_dense_problem(with_output_map=False) as prob:
             # Attach and verify dynamic output map setter.
             self.assertEqual(prob.ny, 0)

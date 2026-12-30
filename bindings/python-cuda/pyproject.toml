@@ -4,8 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "empqp-cuda"
-version = "1.0.1"
+version = "1.0.2"
 description = "Prebuilt NVIDIA CUDA runtime library for the empqp Python package."
+authors = [{ name = "empQP Contributors" }]
 readme = "README.md"
 requires-python = ">=3.10"
 license = "LicenseRef-MITNC-1.0 AND LicenseRef-NVIDIA-CUDA-EULA"

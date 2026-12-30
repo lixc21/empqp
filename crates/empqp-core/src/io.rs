@@ -25,7 +25,16 @@ use crate::types::{
     SolveStatus, R_MIN_FLOOR,
 };
 
-pub const FLAG_ROW_MAJOR: u32 = 0x01;
+pub const FLAG_ROW_MAJOR: u32 = 1 << 0;
+pub const FLAG_STRICT_CONVEX: u32 = 1 << 1;
+pub const FLAG_POINT_SYMMETRIC: u32 = 1 << 2;
+pub const FLAG_HAS_POLYHEDRAL_THETA: u32 = 1 << 3;
+pub const FLAG_HAS_EQ: u32 = 1 << 4;
+pub const MPQPBIN_KNOWN_FLAGS_MASK: u32 = FLAG_ROW_MAJOR
+    | FLAG_STRICT_CONVEX
+    | FLAG_POINT_SYMMETRIC
+    | FLAG_HAS_POLYHEDRAL_THETA
+    | FLAG_HAS_EQ;
 
 /// Official `EMPQPSOL 1.0` magic bytes (`8` bytes).
 pub const EMPSOL10_MAGIC: &[u8; 8] = b"EMPSOL10";
@@ -111,7 +120,7 @@ impl MpqpRaw {
                 "{label}: FLAG_ROW_MAJOR bit 0 not set (flags={flags:#x})"
             ));
         }
-        if (flags & !FLAG_ROW_MAJOR) != 0 {
+        if (flags & !MPQPBIN_KNOWN_FLAGS_MASK) != 0 {
             return Err(format!(
                 "{label}: unsupported MPQPBIN flags bits set (flags={flags:#x})"
             ));
@@ -342,8 +351,13 @@ impl MpqpRaw {
         out.resize(64 + payload_bytes, 0u8);
         out.extend_from_slice(meta_bytes);
 
-        let crc = crc32_ieee(&out[64..]);
         let flags = self.flags | FLAG_ROW_MAJOR;
+        if (flags & !MPQPBIN_KNOWN_FLAGS_MASK) != 0 {
+            return Err(format!(
+                "unsupported MPQPBIN flags bits set (flags={flags:#x})"
+            ));
+        }
+        let crc = crc32_ieee(&out[64..]);
         out[0..8].copy_from_slice(b"MPQPBIN\0");
         out[8..12].copy_from_slice(&1u32.to_le_bytes());
         out[12..16].copy_from_slice(&flags.to_le_bytes());
@@ -1137,16 +1151,30 @@ mod io_format_validation_tests {
                 "non-zero reserved byte {idx} must be rejected"
             );
         }
-        let bad_flags = {
+        // All official empqp-bench v1.0 informational flag bits (bits 1..4) must be accepted.
+        for extra in [
+            FLAG_STRICT_CONVEX,
+            FLAG_POINT_SYMMETRIC,
+            FLAG_HAS_POLYHEDRAL_THETA,
+            FLAG_HAS_EQ,
+            MPQPBIN_KNOWN_FLAGS_MASK,
+        ] {
             let mut b = minimal_valid_mpqpbin([0u8; 8]);
-            let f: u32 = FLAG_ROW_MAJOR | 0x8000_0000;
+            let f: u32 = FLAG_ROW_MAJOR | extra;
             b[12..16].copy_from_slice(&f.to_le_bytes());
-            b
-        };
-        assert!(
-            MpqpRaw::from_mpqpbin_bytes(&bad_flags, "bad_flags").is_err(),
-            "unknown MPQPBIN flags bits must be rejected"
-        );
+            let parsed = MpqpRaw::from_mpqpbin_bytes(&b, "known_flags")
+                .expect("known MPQPBIN informational flag bits 1..4 must be accepted");
+            assert_eq!(parsed.flags, f);
+        }
+        for unknown in [1u32 << 5, 0x8000_0000] {
+            let mut b = minimal_valid_mpqpbin([0u8; 8]);
+            let f: u32 = FLAG_ROW_MAJOR | unknown;
+            b[12..16].copy_from_slice(&f.to_le_bytes());
+            assert!(
+                MpqpRaw::from_mpqpbin_bytes(&b, "bad_flags").is_err(),
+                "unknown MPQPBIN flags bit {unknown:#x} must be rejected"
+            );
+        }
     }
 
     #[test]

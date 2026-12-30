@@ -2,7 +2,7 @@
 
 empQP uses two compact, little-endian IEEE-754 binary formats with IEEE 802.3 CRC32 checksums:
 
-- **`.mpqpbin`** stores an mpQP/mpLP problem (identical to the [`empqp-bench v1.0`](https://github.com/lixc21/empqp-bench) benchmark format).
+- **`.mpqpbin`** stores an mpQP/mpLP problem (identical to the [`empqp-bench v1.0`](https://github.com/lixc21/empqp-bench) benchmark format; optional runtime `output_map` projections are not part of `.mpqpbin` v1 and live in `.empqpsol`).
 - **`.empqpsol`** stores an explicit critical-region partition.
 
 Both formats are read and written across Rust, C99, Python, CLI, embedded C99 codegen, and CUDA. Loaders validate headers, bounds, monotonicity, finiteness, and IEEE 802.3 CRC32 (when stored `crc32 != 0`) before solving.
@@ -19,7 +19,7 @@ All integers are little-endian unsigned; all floats are little-endian IEEE-754 `
 |---:|---:|---|---|---|
 | `0` | 8 | `[u8; 8]` | `magic` | `b"MPQPBIN\0"` |
 | `8` | 4 | `u32` | `version` | `1` |
-| `12` | 4 | `u32` | `flags` | Bit `0` (`0x01`, row-major) required |
+| `12` | 4 | `u32` | `flags` | Bit `0` (`0x01`, row-major) required; bits `1..4` (`0x02` strict convex, `0x04` point-symmetric, `0x08` polyhedral $\Theta$, `0x10` equalities) optional; bits `5..31` must be zero |
 | `16` | 4 | `u32` | `n` | Decision variables ($n \ge 1$) |
 | `20` | 4 | `u32` | `m` | Total constraints ($m_{\text{ineq}} + m_{\text{eq}}$) |
 | `24` | 4 | `u32` | `p` | Parameters ($p \ge 1$) |
@@ -62,7 +62,7 @@ Stores an `ExplicitSolution` in Structure-of-Arrays + Compressed Sparse Row (CSR
 | `32` | 4 | `u32` | `ny` | Output projection dimension (`0` if `bit 3` unset) |
 | `36` | 8 | `u64` | `n_regions` | Number of critical regions |
 | `44` | 8 | `u64` | `n_halfspaces` | Total stored halfspaces |
-| `52` | 8 | `f64` | `min_norm_radius` | Normalized Chebyshev cutoff radius ($\ge 10^{-7}$) |
+| `52` | 8 | `f64` | `min_norm_radius` | Normalized Chebyshev cutoff radius ($\ge 10^{-10}$; default $10^{-7}$) |
 | `60` | 8 | `u64` | `payload_len` | Payload byte length starting at byte `80` |
 | `68` | 4 | `u32` | `crc32` | IEEE 802.3 CRC32 over `[0..68] + [72..80] + [80..EOF]` |
 | `72` | 8 | `[u8; 8]` | `reserved` | Zero bytes |

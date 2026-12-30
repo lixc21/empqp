@@ -2907,7 +2907,13 @@ class Problem(_HandleBase):
         return cls(int(out_prob.value), lib)
 
     def save(self, path: PathLike) -> None:
-        """Save this problem to disk in ``.mpqpbin`` v1 binary format (with CRC32)."""
+        """Save this problem to disk in ``.mpqpbin`` v1 binary format (with CRC32).
+
+        Note: ``.mpqpbin`` v1 stores the mathematical problem only (``H, c, F, A, b, S``,
+        equalities, and box/polyhedral parameter domain); optional ``output_map`` projections
+        are not part of ``.mpqpbin`` v1 (re-apply :meth:`set_output_map` after load, or save
+        the solved table via :meth:`Solution.save` as ``.empqpsol``).
+        """
         with self._borrow_ptr() as ptr:
             rc = self._lib.empqp_problem_save_file(ptr, _encode_path(path))
         _check_rc(self._lib, rc)
@@ -4090,7 +4096,9 @@ class Solution(_HandleBase):
         Parameters
         ----------
         prefix:
-            C symbol namespace matching ``[A-Za-z][A-Za-z0-9_]*`` (default ``"empqp_ctrl"``).
+            C symbol namespace matching ``[A-Za-z][A-Za-z0-9_]*`` (default ``"empqp_ctrl"``),
+            excluding ISO C99 §7.26 reserved library prefixes (e.g. ``is*``, ``to*``, ``str*``,
+            ``mem*``, ``wcs*``, ``sig*``, ``E[A-Z0-9]*``).
         index:
             Point-location backend: ``"fast_bst"`` / ``CodegenIndexMode.FAST_BST`` (default),
             ``"tondel"`` / ``CodegenIndexMode.TONDEL_OHDD``, or ``"bvh"`` / ``CodegenIndexMode.BVH``.
@@ -4123,6 +4131,10 @@ class Solution(_HandleBase):
         out_dir:
             Optional output directory; when given, writes ``<out_dir>/<prefix>.h`` and
             ``<out_dir>/<prefix>.c`` automatically.
+        ohdd_enable_dag:
+            For ``index="tondel"``: ``False`` (default) keeps Stage-4 LP path-cut clipping
+            plus exact bottom-up subtree DAG compaction (usually smallest Flash); ``True``
+            switches to top-down Zobrist subset DAG merging.
         """
         if not isinstance(prefix, str) or not prefix:
             raise ValueError("`prefix` must be a non-empty string")

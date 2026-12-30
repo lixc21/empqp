@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use empQP in academic or industrial work, please cite it using this metadata."
 type: software
 title: "empQP: Multi-Parametric Quadratic and Linear Programming Engine"
-version: "1.0.1"
+version: "1.0.2"
 date-released: "2026-12-30"
 license-url: "https://github.com/lixc21/empqp/blob/main/LICENSE"
 repository-code: "https://github.com/lixc21/empqp"

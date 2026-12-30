@@ -1,6 +1,13 @@
 # empQP
 
-**empQP** turns parametric quadratic and linear programs (such as linear MPC) into fast, exact lookup tables offline—so you can evaluate optimal actions in nanoseconds on a CPU, kilobytes of Flash on a microcontroller, or up to ~1B QPs/s on an NVIDIA GPU.
+**empQP** is a zero-dependency Rust engine for **multi-parametric QP / LP and explicit MPC**—turning parametric optimization problems into certified exact lookup tables offline (**11×–249× faster** offline than ParametricDAQP / PPOPT, **5.8× faster** in generated C99 with **0 B** static RAM, **160 ns** CPU lookup, and up to **965M QPs/s** on an NVIDIA GPU).
+
+| Metric | Measured Result ([`empqp-bench v1.0`](https://github.com/lixc21/empqp-bench)) |
+|---|---|
+| **Offline speed (`1T`, 192 problems)** | **11.3× faster** than ParametricDAQP (`0.21 s` vs. `30 s`), **249× faster** than PPOPT (`4.5 ms` vs. `30 s`) |
+| **Coverage (30 s)** | **81.2%** (`1T`) / **90.1%** (`16T`), **100%** on PSD-QP & pure mpLP (`16T`) |
+| **Embedded C99 (`-O3`, `f32`, `u0*`)** | **3.7–11.4 ns** on 27–107 regions (**2.0×–11.7× faster** than ParametricDAQP), **0 B** static RAM |
+| **Extreme scale & online** | **3.10B** exact regions (streaming), **160 ns** CPU (`7.0M/s`), **965M QPs/s** RTX 4090, differentiable `QpLayer` |
 
 ## Installation
 

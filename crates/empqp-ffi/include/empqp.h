@@ -271,7 +271,7 @@ typedef struct EmpqpCodegenOptions {
     uint32_t ohdd_max_leaf;       /* 0 => default (4) */
     uint32_t ohdd_max_depth;      /* 0 => auto */
     uint32_t ohdd_max_nodes;      /* 0 => default (500000) */
-    uint32_t ohdd_enable_dag;     /* 0 = off (default), 1 = on */
+    uint32_t ohdd_enable_dag;     /* 0 = path-cut clipping + bottom-up DAG (default), 1 = top-down Zobrist subset DAG */
     uint32_t ohdd_max_dual;       /* 0 => strict zero-backtrack (default) */
     uint32_t reserved_flags;      /* reserved for future flags; must be 0 */
 } EmpqpCodegenOptions;
@@ -522,7 +522,7 @@ typedef struct EmpqpCodegenOptionsEx {
     uint32_t ohdd_max_leaf;        /* 0 => default 4 */
     uint32_t ohdd_max_depth;       /* 0 => auto */
     uint32_t ohdd_max_nodes;       /* 0 => default 500000 */
-    uint32_t ohdd_enable_dag;      /* 0 = off (default), 1 = on */
+    uint32_t ohdd_enable_dag;      /* 0 = path-cut clipping + bottom-up DAG (default), 1 = top-down Zobrist subset DAG */
     uint32_t ohdd_max_dual;        /* 0 => strict zero-backtrack (default) */
     uint32_t reserved_flags;       /* must be 0 */
 } EmpqpCodegenOptionsEx;
@@ -615,6 +615,12 @@ int32_t empqp_problem_load_file(
 );
 
 /* Save problem to .mpqpbin v1 file (does NOT persist optional output_map). */
+/*
+ * Save a problem to disk in `.mpqpbin` v1 format (with IEEE CRC32).
+ * Note: `.mpqpbin` v1 stores the mathematical problem only (H, c, F, A, b, S,
+ * equalities, box/polyhedral domain); optional `output_map` (C_out, d_out) is
+ * not part of `.mpqpbin` v1 (re-apply after load, or save a `.empqpsol`).
+ */
 int32_t empqp_problem_save_file(
     const EmpqpProblem *prob,
     const char *path_utf8

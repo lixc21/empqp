@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 from typing import Optional
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 
 def lib_dir() -> Path:

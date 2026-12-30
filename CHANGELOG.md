@@ -2,6 +2,15 @@
 
 All notable changes to **empQP** are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-30
+
+### Fixed
+- **`.mpqpbin` v1 compatibility with `empqp-bench v1.0`:** Restored support for informational header flag bits `1..4` (`FLAG_STRICT_CONVEX`, `FLAG_POINT_SYMMETRIC`, `FLAG_HAS_POLYHEDRAL_THETA`, `FLAG_HAS_EQ`, mask `0x1F`) in `empqp-core::io::MpqpRaw` while continuing to reject unknown bits `>= bit 5`. Fixes a `v1.0.1` regression that rejected 188/206 official `empqp-bench v1.0` problem files.
+- **Python packaging & visualization polish:** Added `authors` metadata to `empqp` and `empqp-cuda` `pyproject.toml`; updated `empqp.viz` Matplotlib install hint to `pip install "empqp[viz]"` and switched title weight from `"semibold"` to `"bold"` to eliminate Matplotlib 3.11 font-weight fallback warnings on Linux; clarified `Problem.save()` `.mpqpbin` scope (`output_map` stored in `.empqpsol`), `ohdd_enable_dag`, and ISO C99 §7.26 reserved prefix rules in Python/C docstrings.
+
+### Documentation & Benchmarks
+- **Upgraded `README.md`, Docs Home, and Bilingual Benchmarks:** Added 192-problem strict `1T` survival curve (`0.21 s` vs. `30 s` against ParametricDAQP; `4.5 ms` vs. `30 s` against PPOPT), Dolan–Moré performance profile, problem-class coverage breakdown, and head-to-head embedded C99 `-O3` (`FastBst` vs. `ParametricDAQP`, `5.8×` geom-mean faster, `0 B` static RAM) benchmark tables and vector figures.
+
 ## [1.0.1] - 2026-12-30
 
 ### Added
@@ -40,5 +49,6 @@ Initial public release of **empQP**, licensed under the MIT + NO CLAUDE License 
   - Thread-safe C99 ABI (`include/empqp.h`) with CMake and `pkg-config` integration, standalone `empqp-cli`, bilingual documentation, runnable examples, and executed interactive notebooks.
   - Companion benchmark suite [`empqp-bench v1.0`](https://github.com/lixc21/empqp-bench) (206 problems: 192 Core including 15 Online + 14 Frontier).
 
+[1.0.2]: https://github.com/lixc21/empqp/releases/tag/v1.0.2
 [1.0.1]: https://github.com/lixc21/empqp/releases/tag/v1.0.1
 [1.0.0]: https://github.com/lixc21/empqp/releases/tag/v1.0.0

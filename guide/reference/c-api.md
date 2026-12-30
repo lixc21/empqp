@@ -1,6 +1,6 @@
 # C99 FFI API Reference (`empqp.h`)
 
-The canonical header is [`crates/empqp-ffi/include/empqp.h`](https://github.com/lixc21/empqp/blob/main/crates/empqp-ffi/include/empqp.h) (package release `1.0.1`, C ABI `v1.1` / `0x00010001` — 100% binary backward compatible with `v1.0` / `0x00010000`; package and ABI version numbers evolve independently). Every function catches Rust panics internally and returns `EMPQP_OK (0)` on success or a negative `int32_t` error code.
+The canonical header is [`crates/empqp-ffi/include/empqp.h`](https://github.com/lixc21/empqp/blob/main/crates/empqp-ffi/include/empqp.h) (package release `1.0.2`, C ABI `v1.1` / `0x00010001` — 100% binary backward compatible with `v1.0` / `0x00010000`; package and ABI version numbers evolve independently). Every function catches Rust panics internally and returns `EMPQP_OK (0)` on success or a negative `int32_t` error code.
 
 ---
 

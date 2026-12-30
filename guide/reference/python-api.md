@@ -5,7 +5,7 @@ The `empqp` Python package wraps `libempqp_ffi` (and optional `empqp-cuda`) via 
 ```python
 import empqp
 
-empqp.__version__          # "1.0.1" (package release version)
+empqp.__version__          # "1.0.2" (package release version)
 empqp.abi_version()        # 0x00010001 (C ABI v1.1; versioned independently of package)
 empqp.is_cuda_available()  # True when empqp-cuda and a CUDA GPU are present
 empqp.REGION_NONE          # 0xFFFFFFFF (sentinel when no explicit region matched)
@@ -152,7 +152,7 @@ resB = sol.eval(thetas_2d, threads=4, return_jacobian=True)  # BatchEvalResult(z
 
 ```python
 gen = sol.generate_c99(
-    prefix="empqp_ctrl",        # valid C99 identifier
+    prefix="empqp_ctrl",        # valid C99 identifier (excludes ISO C99 §7.26 prefixes: is*, to*, str*, mem*, ...)
     index="fast_bst",           # "fast_bst" (default), "tondel", or "bvh"
     scalar="f64",               # compute precision: "f64" or "f32"
     boundary="auto",            # "auto", "strict", "extrapolate", or "clamp_domain"
