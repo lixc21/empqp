@@ -14111,16 +14111,20 @@ fn test_zero_region_solution_has_consistent_empty_aux() {
         vec![-1.0],
         vec![1.0],
     );
-    let mut settings = SolveSettings::default();
-    settings.min_norm_radius = 1.0;
-    settings.output.compute_primal_laws = true;
-    settings.output.compute_duals = true;
-    settings.output.compute_value_fn = true;
-    settings.output.output_map = Some(empqp_core::types::OutputMap {
-        ny: 1,
-        c: vec![1.0],
-        d: vec![0.0],
-    });
+    let settings = SolveSettings {
+        min_norm_radius: 1.0,
+        output: empqp_core::types::OutputOptions {
+            compute_primal_laws: true,
+            compute_duals: true,
+            compute_value_fn: true,
+            output_map: Some(empqp_core::types::OutputMap {
+                ny: 1,
+                c: vec![1.0],
+                d: vec![0.0],
+            }),
+        },
+        ..SolveSettings::default()
+    };
     let sol = solve_with_settings(&raw, &settings);
     assert_eq!(sol.status, SolveStatus::Solved);
     assert_eq!(sol.n_regions, 0);
