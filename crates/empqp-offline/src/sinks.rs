@@ -694,9 +694,10 @@ impl RegionSink for LipschitzSink {
             let resolved_idx = worst_region_idx.map(|local_i| prev_n.saturating_add(local_i));
             let strictly_better =
                 max_spectral_norm.is_nan() || max_spectral_norm > self.max_spectral_norm;
+            let tie_eps = 1e-12 * (1.0 + self.max_spectral_norm.abs());
             let tie_fills = !strictly_better
                 && self.worst_region_idx.is_none()
-                && max_spectral_norm >= self.max_spectral_norm;
+                && max_spectral_norm + tie_eps >= self.max_spectral_norm;
             if strictly_better {
                 self.max_spectral_norm =
                     max_propagate_nan(self.max_spectral_norm, max_spectral_norm);
@@ -725,8 +726,13 @@ impl RegionSink for LipschitzSink {
                 .map(|local_i| prev_n.saturating_add(local_i));
             let strictly_better = summary.max_spectral_norm.is_nan()
                 || summary.max_spectral_norm > self.max_spectral_norm;
+            let tie_eps = 1e-12 * (1.0 + self.max_spectral_norm.abs());
+            let same_observed_witness = self.worst_region_idx.is_none()
+                && !self.worst_active_set.is_empty()
+                && summary.worst_active_set == self.worst_active_set;
             let tie_fills_witness = !strictly_better
-                && summary.max_spectral_norm >= self.max_spectral_norm
+                && (summary.max_spectral_norm + tie_eps >= self.max_spectral_norm
+                    || same_observed_witness)
                 && (self.worst_region_idx.is_none()
                     || (self.worst_cheb_center_orig.is_empty()
                         && !summary.worst_cheb_center_orig.is_empty()));
