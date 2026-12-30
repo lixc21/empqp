@@ -926,14 +926,10 @@ def make_psd_mplp_showcase(svg_dir: Path, png_dir: Path | None, dpi: int) -> dic
 
 
 # ---------------------------------------------------------------------------
-# Figure 6 & 7: Verified empqp-bench v1.0 Benchmark Visuals (1T Survival + C99 + Deep Dive)
+# Figures 6-9: Standalone Benchmark Charts (empqp-bench v1.0, no subtitles)
 # ---------------------------------------------------------------------------
 
-# Exact 1T wall-clock solve times (seconds, <= 30 s) on empqp-bench v1.0 Core Track (192 problems,
-# r_cut = 1e-7, pinned single-core Xeon Platinum 8368Q, Ubuntu 22.04):
-#   - empQP v1.0.2 (1T, --sink full): 156/192 (81.2%), SGM 1.92 s
-#   - ParametricDAQP 0.7.0 (1T):       88/192 (45.8%), SGM 8.24 s (11.3x slower on 88 shared)
-#   - PPOPT 1.6.12 (1T, GLPK+quadprog):28/192 (14.6%), SGM 20.59 s (249x slower on 28 shared)
+# Exact 1-core solve times (seconds, <= 30 s) on empqp-bench v1.0 (192 problems, Xeon Platinum 8368Q).
 _SURVIVAL_1T_EMPQP_S: list[float] = [
     0.000292, 0.000356, 0.000359, 0.000366, 0.000578, 0.000581, 0.000607, 0.000648, 0.000876, 0.001022,
     0.001333, 0.001474, 0.001715, 0.002394, 0.002591, 0.002653, 0.002657, 0.002741, 0.002746, 0.002909,
@@ -971,44 +967,6 @@ _SURVIVAL_1T_PPOPT_S: list[float] = [
     4.2692, 5.0297, 5.074, 6.7091, 10.205, 10.403, 11.534, 11.645,
 ]
 
-# Exact Dolan-More performance ratios tau = max(1e-4, t_s) / t_best across the same 192 Core problems.
-_DM_RATIO_1T_EMPQP: list[float] = [
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1.3299, 1.4488, 1.8776, 1.913,
-]
-
-_DM_RATIO_1T_PDAQP: list[float] = [
-    1, 1, 1, 1, 1.2554, 1.2636, 1.3742, 1.6531, 1.6989, 1.8744,
-    1.9246, 2.1642, 2.4824, 2.6187, 2.6913, 2.8748, 2.9355, 3.1025, 3.153, 3.2371,
-    3.3155, 3.5331, 4.0734, 4.3809, 4.5592, 5.4906, 5.6153, 5.8822, 5.9373, 5.952,
-    6.0038, 6.3697, 6.9108, 7.1597, 7.2313, 7.614, 7.772, 7.9845, 8.0617, 8.378,
-    8.3874, 8.7049, 8.8536, 8.9982, 9.0974, 9.2346, 9.3428, 10.929, 11.167, 11.355,
-    11.45, 11.618, 11.655, 13.474, 13.937, 15.43, 15.959, 15.991, 16.151, 16.559,
-    17.86, 18.442, 20.773, 20.994, 21.952, 22.467, 22.876, 26.894, 27.974, 30.651,
-    36.363, 38.273, 42.637, 51.218, 62.792, 69.109, 78.357, 87.18, 111.66, 122.94,
-    139.07, 198.16, 236.83, 248.55, 252.69, 303.43, 499.22, 715.28,
-]
-
-_DM_RATIO_1T_PPOPT: list[float] = [
-    30.276, 37.252, 42.554, 61.569, 64.387, 92.349, 98.809, 102.51, 123.15, 127.86,
-    147.24, 163.98, 172.54, 181.47, 193.86, 198.57, 221.74, 308.32, 323.07, 360.52,
-    511.41, 684.82, 1151.8, 1192.5, 3235.7, 3938.8, 4382.7, 5033.1,
-]
-
 
 def _build_step_curve(
     values: list[float],
@@ -1038,265 +996,187 @@ def _style_bench_ax(ax: plt.Axes) -> None:
     apply_publication_style(ax, is_3d=False)
     for sp in ("left", "bottom"):
         ax.spines[sp].set_color("#CBD5E1")
-        ax.spines[sp].set_linewidth(0.85)
+        ax.spines[sp].set_linewidth(0.95)
     ax.set_facecolor("#FFFFFF")
 
 
-def make_benchmark_overview(svg_dir: Path, png_dir: Path | None, dpi: int) -> dict[str, object]:
-    """Flagship 1x2 diptych: (A) 192-problem 1T offline survival curve, (B) C99 -O3 latency vs ParametricDAQP."""
+def make_bench_survival_1t(svg_dir: Path, png_dir: Path | None, dpi: int) -> dict[str, object]:
+    """Standalone hero chart: 192-problem single-core offline survival curve."""
     from matplotlib.ticker import FixedLocator, NullFormatter
 
     t0 = time.perf_counter()
-    fig = plt.figure(figsize=(13.8, 4.9), facecolor="#FFFFFF")
-    gs = fig.add_gridspec(1, 2, width_ratios=[1.12, 1.04], wspace=0.38)
-    fig.subplots_adjust(left=0.055, right=0.98, bottom=0.14, top=0.815)
+    fig, ax = plt.subplots(figsize=(8.6, 4.9), facecolor="#FFFFFF")
+    fig.subplots_adjust(left=0.095, right=0.96, bottom=0.14, top=0.89)
+    _style_bench_ax(ax)
 
-    # --- Panel A: Offline 1T Survival Curve ---
-    ax1 = fig.add_subplot(gs[0, 0])
-    _style_bench_ax(ax1)
+    x_eq, y_eq = _build_step_curve(_SURVIVAL_1T_EMPQP_S)
+    x_pd, y_pd = _build_step_curve(_SURVIVAL_1T_PDAQP_S)
+    x_pp, y_pp = _build_step_curve(_SURVIVAL_1T_PPOPT_S)
 
-    x_eq, y_eq = _build_step_curve(_SURVIVAL_1T_EMPQP_S, n_total=192, x_min=1e-3, x_max=30.0)
-    x_pd, y_pd = _build_step_curve(_SURVIVAL_1T_PDAQP_S, n_total=192, x_min=1e-3, x_max=30.0)
-    x_pp, y_pp = _build_step_curve(_SURVIVAL_1T_PPOPT_S, n_total=192, x_min=1e-3, x_max=30.0)
+    ax.axhline(90.10, color="#312E81", linestyle=":", linewidth=1.3, alpha=0.6, zorder=1.5)
+    ax.text(1.3e-3, 92.2, "empQP (16 cores): 90%", fontsize=10.2, fontweight="bold", color="#312E81", va="bottom", ha="left")
 
-    ax1.axhline(90.10, color="#312E81", linestyle=":", linewidth=1.15, alpha=0.65, zorder=1.5)
-    ax1.text(
-        1.18e-3,
-        92.2,
-        "empQP 16T (30 s, count): 90.1% (173 / 192)",
-        fontsize=8.3,
-        fontweight="bold",
-        color="#312E81",
-        va="bottom",
-        ha="left",
-    )
+    ax.fill_between(x_eq, 0, y_eq, color="#1D4ED8", alpha=0.08, zorder=1.2)
+    ax.plot(x_eq, y_eq, color="#1D4ED8", linewidth=3.0, zorder=4.0)
+    ax.plot(x_pd, y_pd, color="#64748B", linewidth=2.3, zorder=3.2)
+    ax.plot(x_pp, y_pp, color="#94A3B8", linewidth=2.1, linestyle="--", zorder=3.0)
 
-    ax1.fill_between(x_eq, 0, y_eq, color="#1D4ED8", alpha=0.075, zorder=1.2)
-    ax1.plot(x_eq, y_eq, color="#1D4ED8", linewidth=2.6, zorder=4.0)
-    ax1.plot(x_pd, y_pd, color="#64748B", linewidth=2.0, zorder=3.2)
-    ax1.plot(x_pp, y_pp, color="#94A3B8", linewidth=1.8, linestyle="--", zorder=3.0)
+    ax.scatter([30.0], [81.25], color="#1D4ED8", s=48, zorder=5.0)
+    ax.scatter([30.0], [45.83], color="#64748B", s=40, zorder=5.0)
+    ax.scatter([30.0], [14.58], color="#94A3B8", s=38, zorder=5.0)
 
-    ax1.scatter([30.0], [100.0 * 156 / 192], color="#1D4ED8", s=34, zorder=5.0)
-    ax1.scatter([30.0], [100.0 * 88 / 192], color="#64748B", s=28, zorder=5.0)
-    ax1.scatter([30.0], [100.0 * 28 / 192], color="#94A3B8", s=26, zorder=5.0)
-
-    t_cross_pd = _SURVIVAL_1T_EMPQP_S[87]   # 0.2054 s (88th solved)
-    t_cross_pp = _SURVIVAL_1T_EMPQP_S[27]   # 0.00449 s (28th solved)
+    t_pd = _SURVIVAL_1T_EMPQP_S[87]
+    t_pp = _SURVIVAL_1T_EMPQP_S[27]
     y_pd_end = 100.0 * 88 / 192.0
     y_pp_end = 100.0 * 28 / 192.0
 
-    ax1.scatter([t_cross_pd], [y_pd_end], color="#1D4ED8", edgecolor="#FFFFFF", linewidth=1.2, s=48, zorder=6.0)
-    ax1.annotate(
+    ax.scatter([t_pd], [y_pd_end], color="#1D4ED8", edgecolor="#FFFFFF", linewidth=1.4, s=64, zorder=6.0)
+    ax.annotate(
         "",
-        xy=(t_cross_pd * 1.15, y_pd_end),
-        xytext=(27.0, y_pd_end),
-        arrowprops=dict(arrowstyle="<->", color="#1D4ED8", lw=1.25, ls="--", shrinkA=0, shrinkB=0),
+        xy=(t_pd * 1.16, y_pd_end),
+        xytext=(26.5, y_pd_end),
+        arrowprops=dict(arrowstyle="<->", color="#1D4ED8", lw=1.45, ls="--", shrinkA=0, shrinkB=0),
         zorder=4.5,
     )
-    ax1.text(
-        2.35,
-        y_pd_end + 4.0,
-        "0.21 s vs 30 s  ·  11.3× faster (1T)",
-        fontsize=8.1,
+    ax.text(
+        2.3,
+        y_pd_end + 4.2,
+        "0.21 s vs 30 s  (11× faster)",
+        fontsize=10.3,
         fontweight="bold",
         color="#1D4ED8",
         ha="center",
         va="bottom",
-        bbox=dict(boxstyle="round,pad=0.27", facecolor="#EFF6FF", edgecolor="#93C5FD", lw=0.8),
+        bbox=dict(boxstyle="round,pad=0.34", facecolor="#EFF6FF", edgecolor="#93C5FD", lw=0.9),
         zorder=6.5,
     )
 
-    ax1.scatter([t_cross_pp], [y_pp_end], color="#1D4ED8", edgecolor="#FFFFFF", linewidth=1.2, s=48, zorder=6.0)
-    ax1.annotate(
+    ax.scatter([t_pp], [y_pp_end], color="#1D4ED8", edgecolor="#FFFFFF", linewidth=1.4, s=64, zorder=6.0)
+    ax.annotate(
         "",
-        xy=(t_cross_pp * 1.25, y_pp_end),
-        xytext=(27.0, y_pp_end),
-        arrowprops=dict(arrowstyle="<->", color="#475569", lw=1.1, ls=":", shrinkA=0, shrinkB=0),
+        xy=(t_pp * 1.25, y_pp_end),
+        xytext=(26.5, y_pp_end),
+        arrowprops=dict(arrowstyle="<->", color="#475569", lw=1.25, ls=":", shrinkA=0, shrinkB=0),
         zorder=4.5,
     )
-    ax1.text(
-        2.35,
-        y_pp_end + 3.6,
-        "4.5 ms vs 30 s  ·  249× faster (1T)",
-        fontsize=7.9,
+    ax.text(
+        2.3,
+        y_pp_end + 3.8,
+        "4.5 ms vs 30 s  (249× faster)",
+        fontsize=9.9,
         fontweight="bold",
         color="#334155",
         ha="center",
         va="bottom",
-        bbox=dict(boxstyle="round,pad=0.25", facecolor="#F8FAFC", edgecolor="#CBD5E1", lw=0.8),
+        bbox=dict(boxstyle="round,pad=0.30", facecolor="#F8FAFC", edgecolor="#CBD5E1", lw=0.9),
         zorder=6.5,
     )
 
-    ax1.set_xscale("log")
-    ax1.set_xlim(1e-3, 195.0)
-    ax1.set_ylim(0.0, 102.0)
-    ax1.set_xticks([1e-3, 1e-2, 1e-1, 1.0, 10.0, 30.0])
-    ax1.set_xticklabels(["1 ms", "10 ms", "0.1 s", "1 s", "10 s", "30 s"], fontsize=8.6, color="#475569")
-    ax1.xaxis.set_minor_locator(
+    ax.set_xscale("log")
+    ax.set_xlim(1e-3, 195.0)
+    ax.set_ylim(0.0, 103.0)
+    ax.set_xticks([1e-3, 1e-2, 1e-1, 1.0, 10.0, 30.0])
+    ax.set_xticklabels(["1 ms", "10 ms", "0.1 s", "1 s", "10 s", "30 s"], fontsize=10.4, color="#475569")
+    ax.xaxis.set_minor_locator(
         FixedLocator([m * d for d in (1e-3, 1e-2, 1e-1, 1, 10) for m in range(2, 10) if m * d < 30])
     )
-    ax1.xaxis.set_minor_formatter(NullFormatter())
-    ax1.set_yticks([0, 20, 40, 60, 80, 100])
-    ax1.set_yticklabels(["0%", "20%", "40%", "60%", "80%", "100%"], fontsize=8.6, color="#475569")
-    ax1.grid(axis="both", which="major", color="#E2E8F0", linewidth=0.65, zorder=0)
-    ax1.axvline(30.0, color="#CBD5E1", linewidth=0.9, linestyle="-", zorder=1.0)
+    ax.xaxis.set_minor_formatter(NullFormatter())
+    ax.set_yticks([0, 20, 40, 60, 80, 100])
+    ax.set_yticklabels(["0%", "20%", "40%", "60%", "80%", "100%"], fontsize=10.4, color="#475569")
+    ax.grid(axis="both", which="major", color="#E2E8F0", linewidth=0.75, zorder=0)
+    ax.axvline(30.0, color="#CBD5E1", linewidth=1.0, zorder=1.0)
 
-    ax1.text(35.0, 81.25, "empQP (1T)\n81.2% (156)", fontsize=8.7, fontweight="bold", color="#1D4ED8", va="center", ha="left")
-    ax1.text(35.0, 45.83, "ParametricDAQP\n45.8% (88)", fontsize=8.3, fontweight="bold", color="#475569", va="center", ha="left")
-    ax1.text(35.0, 14.58, "PPOPT\n14.6% (28)", fontsize=8.3, fontweight="bold", color="#64748B", va="center", ha="left")
+    ax.text(35.0, 81.25, "empQP\n81%", fontsize=10.8, fontweight="bold", color="#1D4ED8", va="center", ha="left")
+    ax.text(35.0, 45.83, "ParametricDAQP\n46%", fontsize=10.2, fontweight="bold", color="#475569", va="center", ha="left")
+    ax.text(35.0, 14.58, "PPOPT\n15%", fontsize=10.2, fontweight="bold", color="#64748B", va="center", ha="left")
 
-    ax1.set_xlabel("Wall-Clock Time (log scale, 30 s limit)", fontsize=9.2, color="#334155", labelpad=7)
-    ax1.set_ylabel("Problems Solved (%)", fontsize=9.2, color="#334155", labelpad=6)
-    ax1.set_title("Offline Solve Speed (192 Problems, Strict 1T)", loc="left", fontsize=11.3, fontweight="bold", color="#0F172A", pad=26)
-    ax1.text(
-        0.0,
-        1.04,
-        "empQP matches ParametricDAQP's 30 s count in 0.21 s and PPOPT's in 4.5 ms",
-        transform=ax1.transAxes,
-        fontsize=8.3,
-        color="#64748B",
-        ha="left",
-        va="bottom",
-    )
+    ax.set_xlabel("Solve Time (log scale)", fontsize=11.0, color="#334155", labelpad=8)
+    ax.set_ylabel("Problems Solved", fontsize=11.0, color="#334155", labelpad=8)
+    ax.set_title("Offline Solve Speed (192 Problems, 1 Core)", loc="left", fontsize=13.5, fontweight="bold", color="#0F172A", pad=14)
 
-    # --- Panel B: Embedded C99 Latency (-O3, f32, u0*) ---
-    ax2 = fig.add_subplot(gs[0, 1])
-    _style_bench_ax(ax2)
+    svg_p, png_p = _save_both(fig, "bench_survival_1t", svg_dir, png_dir, dpi)
+    return {"name": "bench_survival_1t", "elapsed_s": time.perf_counter() - t0, "svg": svg_p, "png": png_p}
 
-    short_names = [
-        "Double Integrator\n(2D, 27 CR)",
-        "Bemporad Ex.2\n(2D, 33 CR)",
-        "Cessna Aircraft\n(4D, 77 CR)",
-        "Buck Converter\n(3D, 107 CR)",
-        "2-Mass Spring\n(4D, 459 CR)",
+
+def make_bench_c99_speed(svg_dir: Path, png_dir: Path | None, dpi: int) -> dict[str, object]:
+    """Standalone chart: generated C99 controller latency vs ParametricDAQP."""
+    from matplotlib.ticker import FixedLocator, NullFormatter
+
+    t0 = time.perf_counter()
+    fig, ax = plt.subplots(figsize=(8.6, 4.5), facecolor="#FFFFFF")
+    fig.subplots_adjust(left=0.22, right=0.96, bottom=0.15, top=0.86)
+    _style_bench_ax(ax)
+
+    names = [
+        "Double Integrator\n27 regions",
+        "Bemporad Ex. 2\n33 regions",
+        "Cessna Aircraft\n77 regions",
+        "Buck Converter\n107 regions",
+        "2-Mass Spring\n459 regions",
     ]
     fb_ns = [3.74, 7.46, 11.41, 9.23, 129.18]
     pd_ns = [43.55, 27.36, 84.91, 92.21, 263.69]
     spds = [11.66, 3.67, 7.44, 9.99, 2.04]
 
-    y = np.arange(len(short_names))[::-1] * 1.15
-    h = 0.36
-    ax2.barh(y + h / 2, fb_ns, height=h, color="#1D4ED8", edgecolor="none", zorder=3.0, label="empQP FastBst (0 B static RAM)")
-    ax2.barh(y - h / 2, pd_ns, height=h, color="#94A3B8", edgecolor="none", zorder=2.8, label="ParametricDAQP 0.7.0")
+    y = np.arange(len(names))[::-1] * 1.18
+    h = 0.38
+    ax.barh(y + h / 2, fb_ns, height=h, color="#1D4ED8", label="empQP", zorder=3.0)
+    ax.barh(y - h / 2, pd_ns, height=h, color="#94A3B8", label="ParametricDAQP", zorder=2.8)
 
     for yi, f_v, p_v, sp in zip(y, fb_ns, pd_ns, spds):
-        ax2.text(f_v * 1.14, yi + h / 2, f"{f_v:.1f} ns", fontsize=8.3, fontweight="bold", color="#1D4ED8", va="center", ha="left")
-        ax2.text(p_v * 1.14, yi - h / 2, f"{p_v:.1f} ns", fontsize=8.1, color="#475569", va="center", ha="left")
-        ax2.text(
-            2100.0,
+        ax.text(f_v * 1.14, yi + h / 2, f"{f_v:.1f} ns", fontsize=10.2, fontweight="bold", color="#1D4ED8", va="center", ha="left")
+        ax.text(p_v * 1.14, yi - h / 2, f"{p_v:.1f} ns", fontsize=9.9, color="#475569", va="center", ha="left")
+        ax.text(
+            1950.0,
             yi,
             f"{sp:.1f}× faster",
-            fontsize=8.2,
+            fontsize=10.0,
             fontweight="bold",
             color="#0F766E",
             ha="center",
             va="center",
-            bbox=dict(boxstyle="round,pad=0.26", facecolor="#F0FDFA", edgecolor="#99F6E4", lw=0.8),
+            bbox=dict(boxstyle="round,pad=0.30", facecolor="#F0FDFA", edgecolor="#99F6E4", lw=0.9),
             zorder=5.0,
         )
 
-    ax2.set_xscale("log")
-    ax2.set_xlim(1.0, 5200.0)
-    ax2.set_ylim(-0.70, y[0] + 1.05)
-    ax2.set_xticks([1, 10, 100, 1000])
-    ax2.set_xticklabels(["1 ns", "10 ns", "100 ns", "1 µs"], fontsize=8.6, color="#475569")
-    ax2.xaxis.set_minor_locator(FixedLocator([m * d for d in (1, 10, 100) for m in range(2, 10)]))
-    ax2.xaxis.set_minor_formatter(NullFormatter())
-    ax2.set_yticks(y)
-    ax2.set_yticklabels(short_names, fontsize=8.4, color="#1E293B")
-    ax2.tick_params(axis="y", length=0, pad=7)
-    ax2.grid(axis="x", which="major", color="#E2E8F0", linewidth=0.65, zorder=0)
-    ax2.set_xlabel("Median Evaluation Latency — lower is faster (log scale)", fontsize=9.2, color="#334155", labelpad=7)
-    ax2.set_title("Embedded C99 Latency (-O3, f32, u0*)", loc="left", fontsize=11.3, fontweight="bold", color="#0F172A", pad=26)
-    ax2.text(
-        0.0,
-        1.04,
-        "5.8× geom-mean faster than ParametricDAQP · 0 B static RAM",
-        transform=ax2.transAxes,
-        fontsize=8.3,
-        color="#64748B",
-        ha="left",
-        va="bottom",
-    )
-    ax2.legend(loc="upper left", bbox_to_anchor=(0.0, 1.01), ncol=2, frameon=False, fontsize=8.1, handlelength=1.2, columnspacing=1.2)
+    ax.set_xscale("log")
+    ax.set_xlim(1.0, 4800.0)
+    ax.set_ylim(-0.72, y[0] + 1.05)
+    ax.set_xticks([1, 10, 100, 1000])
+    ax.set_xticklabels(["1 ns", "10 ns", "100 ns", "1 µs"], fontsize=10.4, color="#475569")
+    ax.xaxis.set_minor_locator(FixedLocator([m * d for d in (1, 10, 100) for m in range(2, 10)]))
+    ax.xaxis.set_minor_formatter(NullFormatter())
+    ax.set_yticks(y)
+    ax.set_yticklabels(names, fontsize=10.2, color="#1E293B")
+    ax.tick_params(axis="y", length=0, pad=8)
+    ax.grid(axis="x", which="major", color="#E2E8F0", linewidth=0.75, zorder=0)
+    ax.set_xlabel("Time per Query — lower is faster (log scale)", fontsize=11.0, color="#334155", labelpad=8)
+    ax.set_title("Generated C99 Controller Speed", loc="left", fontsize=13.5, fontweight="bold", color="#0F172A", pad=14)
+    ax.legend(loc="upper left", bbox_to_anchor=(0.0, 1.01), ncol=2, frameon=False, fontsize=10.0, handlelength=1.2, columnspacing=1.5)
 
-    svg_p, png_p = _save_both(fig, "benchmark_overview", svg_dir, png_dir, dpi)
-    return {
-        "name": "benchmark_overview",
-        "elapsed_s": time.perf_counter() - t0,
-        "svg": svg_p,
-        "png": png_p,
-    }
+    svg_p, png_p = _save_both(fig, "bench_c99_speed", svg_dir, png_dir, dpi)
+    return {"name": "bench_c99_speed", "elapsed_s": time.perf_counter() - t0, "svg": svg_p, "png": png_p}
 
 
-def make_benchmark_deep_dive(svg_dir: Path, png_dir: Path | None, dpi: int) -> dict[str, object]:
-    """3-panel triptych: (A) Dolan-More profile, (B) Coverage by class & scale, (C) CPU/GPU throughput."""
-    from matplotlib.ticker import FixedLocator, NullFormatter
-
+def make_bench_by_type(svg_dir: Path, png_dir: Path | None, dpi: int) -> dict[str, object]:
+    """Standalone chart: solve rate by problem type (30 s limit)."""
     t0 = time.perf_counter()
-    fig2 = plt.figure(figsize=(15.2, 4.45), facecolor="#FFFFFF")
-    gs2 = fig2.add_gridspec(1, 3, width_ratios=[1.04, 1.18, 1.10], wspace=0.46)
-    fig2.subplots_adjust(left=0.045, right=0.985, bottom=0.16, top=0.815)
+    fig, ax = plt.subplots(figsize=(8.6, 4.4), facecolor="#FFFFFF")
+    fig.subplots_adjust(left=0.09, right=0.97, bottom=0.16, top=0.86)
+    _style_bench_ax(ax)
 
-    # --- Panel A: Dolan-More Performance Profile ---
-    ax_dm = fig2.add_subplot(gs2[0, 0])
-    _style_bench_ax(ax_dm)
+    groups = ["Convex QP\n152 problems", "Semidefinite QP\n20 problems", "Linear Program\n20 problems", "Large-Scale\n23 problems"]
+    eq_16 = [133 / 152 * 100, 100.0, 100.0, 20 / 23 * 100]
+    eq_1 = [119 / 152 * 100, 100.0, 85.0, 13 / 23 * 100]
+    pd_1 = [81 / 152 * 100, 35.0, 0.0, 4 / 23 * 100]
+    pp_1 = [26 / 152 * 100, 10.0, 0.0, 0.0]
 
-    for vals_dm, color, lw, ls, fill in [
-        (_DM_RATIO_1T_EMPQP, "#1D4ED8", 2.5, "-", True),
-        (_DM_RATIO_1T_PDAQP, "#64748B", 1.9, "-", False),
-        (_DM_RATIO_1T_PPOPT, "#94A3B8", 1.8, "--", False),
-    ]:
-        xs, ys = _build_step_curve(vals_dm, n_total=192, x_min=1.0, x_max=10000.0)
-        if fill:
-            ax_dm.fill_between(xs, 0, ys, color="#1D4ED8", alpha=0.07, zorder=1.1)
-        ax_dm.plot(xs, ys, color=color, linewidth=lw, linestyle=ls, zorder=3.5 if fill else 2.5)
-
-    ax_dm.scatter([1.0], [100.0 * sum(1 for r in _DM_RATIO_1T_EMPQP if r <= 1.0) / 192], color="#1D4ED8", s=40, zorder=5.0)
-    ax_dm.annotate(
-        "Fastest on 79.2%\n(97.4% of solvable)",
-        xy=(1.06, 79.2),
-        xytext=(6.0, 62.0),
-        fontsize=8.2,
-        fontweight="bold",
-        color="#1D4ED8",
-        bbox=dict(boxstyle="round,pad=0.28", facecolor="#EFF6FF", edgecolor="#93C5FD", lw=0.8),
-        arrowprops=dict(arrowstyle="->", color="#1D4ED8", lw=1.1, connectionstyle="arc3,rad=0.15"),
-        zorder=6.0,
-    )
-    ax_dm.text(8500.0, 84.5, "empQP (81.2%)", fontsize=8.2, fontweight="bold", color="#1D4ED8", ha="right")
-    ax_dm.text(8500.0, 49.0, "ParametricDAQP (45.8%)", fontsize=8.0, fontweight="bold", color="#475569", ha="right")
-    ax_dm.text(8500.0, 17.8, "PPOPT (14.6%)", fontsize=8.0, fontweight="bold", color="#64748B", ha="right")
-
-    ax_dm.set_xscale("log")
-    ax_dm.set_xlim(1.0, 10000.0)
-    ax_dm.set_ylim(0.0, 100.0)
-    ax_dm.set_xticks([1, 10, 100, 1000, 10000])
-    ax_dm.set_xticklabels(["1×", "10×", "100×", "10³×", "10⁴×"], fontsize=8.4, color="#475569")
-    ax_dm.set_yticks([0, 20, 40, 60, 80, 100])
-    ax_dm.set_yticklabels(["0%", "20%", "40%", "60%", "80%", "100%"], fontsize=8.4, color="#475569")
-    ax_dm.grid(axis="both", which="major", color="#E2E8F0", linewidth=0.65, zorder=0)
-    ax_dm.set_xlabel("Performance Ratio τ = t / t_best (log)", fontsize=8.9, color="#334155", labelpad=6)
-    ax_dm.set_ylabel("Problems Solved ≤ τ × Best (%)", fontsize=8.9, color="#334155", labelpad=5)
-    ax_dm.set_title("Dolan–Moré Profile (192 Problems)", loc="left", fontsize=10.8, fontweight="bold", color="#0F172A", pad=22)
-    ax_dm.text(0.0, 1.035, "Strict 1T · higher & further left is better", transform=ax_dm.transAxes, fontsize=8.0, color="#64748B")
-
-    # --- Panel B: Solve Rate by Problem Class & Scale ---
-    ax_cls = fig2.add_subplot(gs2[0, 1])
-    _style_bench_ax(ax_cls)
-
-    groups = ["Strict mpQP\n(152)", "PSD-QP\n(20)", "Pure mpLP\n(20)", "Large-Scale\n(23)"]
-    eq_16_pct = [133 / 152 * 100, 20 / 20 * 100, 20 / 20 * 100, 20 / 23 * 100]
-    eq_1t_pct = [119 / 152 * 100, 20 / 20 * 100, 17 / 20 * 100, 13 / 23 * 100]
-    pd_pct = [81 / 152 * 100, 7 / 20 * 100, 0 / 20 * 100, 4 / 23 * 100]
-    pp_pct = [26 / 152 * 100, 2 / 20 * 100, 0 / 20 * 100, 0 / 23 * 100]
-
-    x = np.arange(len(groups)) * 1.24
-    w = 0.225
-    b0 = ax_cls.bar(x - 1.5 * w, eq_16_pct, width=w, color="#312E81", label="empQP 16T", zorder=3.0)
-    b1 = ax_cls.bar(x - 0.5 * w, eq_1t_pct, width=w, color="#1D4ED8", label="empQP 1T", zorder=3.0)
-    b2 = ax_cls.bar(x + 0.5 * w, pd_pct, width=w, color="#94A3B8", label="PDAQP 1T", zorder=2.8)
-    b3 = ax_cls.bar(x + 1.5 * w, pp_pct, width=w, color="#CBD5E1", label="PPOPT 1T", zorder=2.8)
+    x = np.arange(4) * 1.25
+    w = 0.22
+    b0 = ax.bar(x - 1.5 * w, eq_16, width=w, color="#312E81", label="empQP (16 cores)", zorder=3.0)
+    b1 = ax.bar(x - 0.5 * w, eq_1, width=w, color="#1D4ED8", label="empQP (1 core)", zorder=3.0)
+    b2 = ax.bar(x + 0.5 * w, pd_1, width=w, color="#94A3B8", label="ParametricDAQP", zorder=2.8)
+    b3 = ax.bar(x + 1.5 * w, pp_1, width=w, color="#CBD5E1", label="PPOPT", zorder=2.8)
 
     for bi, (bars, col, fw) in enumerate(
         [(b0, "#312E81", "bold"), (b1, "#1D4ED8", "bold"), (b2, "#475569", "normal"), (b3, "#64748B", "normal")]
@@ -1304,82 +1184,83 @@ def make_benchmark_deep_dive(svg_dir: Path, png_dir: Path | None, dpi: int) -> d
         for gi, bar in enumerate(bars):
             v = bar.get_height()
             if gi == 1 and bi == 0:
-                mid_x = (b0[1].get_x() + b1[1].get_x() + b1[1].get_width()) / 2.0
-                ax_cls.text(mid_x, 102.0, "100% (both)", ha="center", va="bottom", fontsize=7.0, fontweight="bold", color="#1D4ED8")
+                mid = (b0[1].get_x() + b1[1].get_x() + b1[1].get_width()) / 2.0
+                ax.text(mid, 102.5, "100%", ha="center", va="bottom", fontsize=9.6, fontweight="bold", color="#1D4ED8")
                 continue
             if gi == 1 and bi == 1:
                 continue
             if gi == 2 and bi == 2:
-                mid_x = (b2[2].get_x() + b3[2].get_x() + b3[2].get_width()) / 2.0
-                ax_cls.text(mid_x, 2.0, "0% (both)", ha="center", va="bottom", fontsize=6.9, color="#64748B")
+                mid = (b2[2].get_x() + b3[2].get_x() + b3[2].get_width()) / 2.0
+                ax.text(mid, 2.5, "0%", ha="center", va="bottom", fontsize=9.4, color="#64748B")
                 continue
             if gi == 2 and bi == 3:
                 continue
-            lbl = "0%" if v < 0.5 else f"{v:.0f}%"
-            ax_cls.text(bar.get_x() + bar.get_width() / 2, v + 1.8, lbl, ha="center", va="bottom", fontsize=6.9, fontweight=fw, color=col)
+            ax.text(bar.get_x() + bar.get_width() / 2, v + 2.0, f"{v:.0f}%", ha="center", va="bottom", fontsize=9.4, fontweight=fw, color=col)
 
-    ax_cls.set_xticks(x)
-    ax_cls.set_xticklabels(groups, fontsize=8.3, color="#1E293B")
-    ax_cls.set_ylim(0, 122)
-    ax_cls.set_yticks([0, 25, 50, 75, 100])
-    ax_cls.set_yticklabels(["0%", "25%", "50%", "75%", "100%"], fontsize=8.4, color="#475569")
-    ax_cls.grid(axis="y", color="#E2E8F0", linewidth=0.65, zorder=0)
-    ax_cls.set_ylabel("Solved in 30 s (%)", fontsize=8.9, color="#334155", labelpad=5)
-    ax_cls.set_title("Coverage by Class & Scale (30 s)", loc="left", fontsize=10.8, fontweight="bold", color="#0F172A", pad=22)
-    ax_cls.text(0.0, 1.035, "100% on PSD-QP & mpLP (16T) where baselines drop to 0–35%", transform=ax_cls.transAxes, fontsize=7.9, color="#64748B")
-    ax_cls.legend(loc="upper center", bbox_to_anchor=(0.5, 1.00), ncol=4, frameon=False, fontsize=7.1, handlelength=0.95, columnspacing=0.75)
+    ax.set_xticks(x)
+    ax.set_xticklabels(groups, fontsize=10.2, color="#1E293B")
+    ax.set_ylim(0, 122)
+    ax.set_yticks([0, 25, 50, 75, 100])
+    ax.set_yticklabels(["0%", "25%", "50%", "75%", "100%"], fontsize=10.4, color="#475569")
+    ax.grid(axis="y", color="#E2E8F0", linewidth=0.75, zorder=0)
+    ax.set_ylabel("Solved in 30 s", fontsize=11.0, color="#334155", labelpad=8)
+    ax.set_title("Solve Rate by Problem Type", loc="left", fontsize=13.5, fontweight="bold", color="#0F172A", pad=14)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.01), ncol=4, frameon=False, fontsize=9.5, handlelength=1.1, columnspacing=1.2)
 
-    # --- Panel C: CPU & RTX 4090 GPU Throughput ---
-    ax_onl = fig2.add_subplot(gs2[0, 2])
-    _style_bench_ax(ax_onl)
+    svg_p, png_p = _save_both(fig, "bench_by_type", svg_dir, png_dir, dpi)
+    return {"name": "bench_by_type", "elapsed_s": time.perf_counter() - t0, "svg": svg_p, "png": png_p}
+
+
+def make_bench_online_speed(svg_dir: Path, png_dir: Path | None, dpi: int) -> dict[str, object]:
+    """Standalone chart: CPU and RTX 4090 GPU online lookup speed."""
+    from matplotlib.ticker import FixedLocator, NullFormatter
+
+    t0 = time.perf_counter()
+    fig, ax = plt.subplots(figsize=(8.6, 4.1), facecolor="#FFFFFF")
+    fig.subplots_adjust(left=0.25, right=0.96, bottom=0.17, top=0.88)
+    _style_bench_ax(ax)
 
     onl_names = [
-        "Dense QP\n(29.7k CR)",
-        "Pendulum MPC\n(1.6k CR)",
-        "12D Power Flow\n(18.6k CR)",
-        "Power Grid\n(1.4k CR)",
-        "Microgrid MPC\n(157 CR)",
+        "Dense 5D QP (29.7k regions)",
+        "Pendulum MPC (1.6k regions)",
+        "12D Power Flow (18.6k regions)",
+        "Power Grid (1.4k regions)",
+        "Microgrid MPC (157 regions)",
     ]
     vals = [3.42, 6.99, 29.43, 138.46, 964.67]
     cols = ["#14B8A6", "#0D9488", "#60A5FA", "#2563EB", "#1D4ED8"]
     tags = [
-        ("3.4 M/s", "220 ns · CPU", "#0F766E"),
-        ("7.0 M/s", "160 ns · CPU", "#0F766E"),
-        ("29.4 M/s", "GPU", "#1D4ED8"),
-        ("138 M/s", "GPU", "#1D4ED8"),
-        ("965 M/s", "GPU", "#1D4ED8"),
+        ("3.4M / s  (CPU)", "#0F766E"),
+        ("7.0M / s  (CPU)", "#0F766E"),
+        ("29M / s  (GPU)", "#1D4ED8"),
+        ("138M / s  (GPU)", "#1D4ED8"),
+        ("965M / s  (GPU)", "#1D4ED8"),
     ]
-    yo = np.array([0.0, 1.08, 2.38, 3.46, 4.54])
-    ax_onl.barh(yo, vals, height=0.62, color=cols, edgecolor="none", zorder=3.0)
-    for yi, v, (main_t, sub_t, col) in zip(yo, vals, tags):
-        ax_onl.text(v * 1.18, yi, f"{main_t}  ({sub_t})", fontsize=8.0, fontweight="bold", color=col, va="center", ha="left")
+    yo = np.array([0.0, 1.05, 2.35, 3.40, 4.45])
+    ax.barh(yo, vals, height=0.62, color=cols, zorder=3.0)
+    for yi, v, (txt, col) in zip(yo, vals, tags):
+        ax.text(v * 1.18, yi, txt, fontsize=10.2, fontweight="bold", color=col, va="center", ha="left")
 
-    ax_onl.set_xscale("log")
-    ax_onl.set_xlim(1.0, 28000.0)
-    ax_onl.set_ylim(-0.68, 5.25)
-    ax_onl.set_xticks([1, 10, 100, 1000])
-    ax_onl.set_xticklabels(["1 M/s", "10 M/s", "100 M/s", "1 G/s"], fontsize=8.4, color="#475569")
-    ax_onl.xaxis.set_minor_locator(FixedLocator([m * d for d in (1, 10, 100) for m in range(2, 10)]))
-    ax_onl.xaxis.set_minor_formatter(NullFormatter())
-    ax_onl.set_yticks(yo)
-    ax_onl.set_yticklabels(onl_names, fontsize=8.1, color="#1E293B")
-    ax_onl.tick_params(axis="y", length=0, pad=6)
-    ax_onl.grid(axis="x", which="major", color="#E2E8F0", linewidth=0.65, zorder=0)
-    ax_onl.set_xlabel("Evaluations / s (log scale)", fontsize=8.9, color="#334155", labelpad=6)
-    ax_onl.set_title("CPU & RTX 4090 GPU Throughput", loc="left", fontsize=10.8, fontweight="bold", color="#0F172A", pad=22)
-    ax_onl.text(0.0, 1.035, "All 15 Online problems verified (0 KKT violations)", transform=ax_onl.transAxes, fontsize=8.0, color="#64748B")
+    ax.set_xscale("log")
+    ax.set_xlim(1.0, 16000.0)
+    ax.set_ylim(-0.65, 5.15)
+    ax.set_xticks([1, 10, 100, 1000])
+    ax.set_xticklabels(["1M / s", "10M / s", "100M / s", "1B / s"], fontsize=10.4, color="#475569")
+    ax.xaxis.set_minor_locator(FixedLocator([m * d for d in (1, 10, 100) for m in range(2, 10)]))
+    ax.xaxis.set_minor_formatter(NullFormatter())
+    ax.set_yticks(yo)
+    ax.set_yticklabels(onl_names, fontsize=10.2, color="#1E293B")
+    ax.tick_params(axis="y", length=0, pad=8)
+    ax.grid(axis="x", which="major", color="#E2E8F0", linewidth=0.75, zorder=0)
+    ax.set_xlabel("Queries per Second (log scale)", fontsize=11.0, color="#334155", labelpad=8)
+    ax.set_title("Online Lookup Speed (CPU and RTX 4090 GPU)", loc="left", fontsize=13.5, fontweight="bold", color="#0F172A", pad=14)
 
-    svg_p, png_p = _save_both(fig2, "benchmark_deep_dive", svg_dir, png_dir, dpi)
-    return {
-        "name": "benchmark_deep_dive",
-        "elapsed_s": time.perf_counter() - t0,
-        "svg": svg_p,
-        "png": png_p,
-    }
+    svg_p, png_p = _save_both(fig, "bench_online_speed", svg_dir, png_dir, dpi)
+    return {"name": "bench_online_speed", "elapsed_s": time.perf_counter() - t0, "svg": svg_p, "png": png_p}
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate the 8 flagship empQP vector showcase figures.")
+    parser = argparse.ArgumentParser(description="Generate the 10 empQP vector showcase and benchmark figures.")
     parser.add_argument(
         "--svg-dir",
         type=Path,
@@ -1408,8 +1289,10 @@ def main() -> None:
         ("domain_geometry_showcase", make_domain_geometry_showcase),
         ("value_surface_3d", make_value_surface_3d),
         ("psd_mplp_showcase", make_psd_mplp_showcase),
-        ("benchmark_overview", make_benchmark_overview),
-        ("benchmark_deep_dive", make_benchmark_deep_dive),
+        ("bench_survival_1t", make_bench_survival_1t),
+        ("bench_c99_speed", make_bench_c99_speed),
+        ("bench_by_type", make_bench_by_type),
+        ("bench_online_speed", make_bench_online_speed),
     ]
     selected = set(args.only) if args.only else None
 

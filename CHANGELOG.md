@@ -9,7 +9,7 @@ All notable changes to **empQP** are recorded here. This project follows [Semant
 - **Python packaging & visualization polish:** Added `authors` metadata to `empqp` and `empqp-cuda` `pyproject.toml`; updated `empqp.viz` Matplotlib install hint to `pip install "empqp[viz]"` and switched title weight from `"semibold"` to `"bold"` to eliminate Matplotlib 3.11 font-weight fallback warnings on Linux; clarified `Problem.save()` `.mpqpbin` scope (`output_map` stored in `.empqpsol`), `ohdd_enable_dag`, and ISO C99 §7.26 reserved prefix rules in Python/C docstrings.
 
 ### Documentation & Benchmarks
-- **Upgraded `README.md`, Docs Home, and Bilingual Benchmarks:** Added 192-problem strict `1T` survival curve (`0.21 s` vs. `30 s` against ParametricDAQP; `4.5 ms` vs. `30 s` against PPOPT), Dolan–Moré performance profile, problem-class coverage breakdown, and head-to-head embedded C99 `-O3` (`FastBst` vs. `ParametricDAQP`, `5.8×` geom-mean faster, `0 B` static RAM) benchmark tables and vector figures.
+- **Cleaner README, Home, Deployment Guides, and Benchmarks:** Replaced cramped multi-panel charts with 4 large standalone vector figures (192-problem single-core survival curve, solve rate by problem type, generated C99 speed vs. ParametricDAQP, and CPU/GPU online lookup speed) and simplified English/Chinese guides for readability.
 
 ## [1.0.1] - 2026-12-30
 

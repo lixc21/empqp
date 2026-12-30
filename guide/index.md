@@ -1,30 +1,22 @@
 # empQP
 
-**empQP** is a zero-dependency Rust engine for **multi-parametric QP / LP and explicit MPC**. It turns parametric optimization problems into certified exact lookup tables offline—running **11×–249× faster** offline than existing solvers, **5.8× faster** in generated C99 on microcontrollers, and up to **965M QPs/s** on an NVIDIA GPU.
+**empQP** solves parametric quadratic and linear programs (such as linear MPC) once offline and turns them into exact lookup tables. At runtime, finding the optimal solution is just a fast lookup—nanoseconds on a microcontroller, hundreds of nanoseconds on a CPU, or nearly a billion queries per second on an NVIDIA GPU.
 
-| Offline Speed (`1T`) | Suite Coverage (`30 s`) | Embedded C99 (`-O3`, `f32`) | Scale & Online Speed |
-|---|---|---|---|
-| **11.3× faster** than ParametricDAQP<br>**249× faster** than PPOPT<br>*(matches ParametricDAQP's 30 s count in **0.21 s**)* | **81.2%** (`1T`) / **90.1%** (`16T`)<br>vs. 45.8% (PDAQP) & 14.6% (PPOPT)<br>**100%** on PSD-QP & mpLP (`16T`) | **3.7–11.4 ns** on 27–107 regions<br>**2.0×–11.7× faster** than PDAQP<br>**0 B** static RAM · zero `malloc`/`libm` | **3.10 Billion** exact regions (`0` err)<br>**160 ns** CPU (`7.0M QPs/s`)<br>**965M QPs/s** RTX 4090 · PyTorch layer |
+Offline it runs **11× faster than ParametricDAQP** and **249× faster than PPOPT**, verifies every partition automatically, and generates C99 controllers that run **5.8× faster than ParametricDAQP**.
 
-![empQP vs ParametricDAQP and PPOPT: 192-problem 1T offline survival curve and embedded C99 -O3 latency](assets/figures/benchmark_overview.svg)
+![Offline solve speed on 192 benchmark problems (1 core)](assets/figures/bench_survival_1t.svg)
 
-## Pick Your Workflow
+## Where to Start
 
-| Goal | Start Here | Key API |
-|---|---|---|
-| **Python & linear MPC** | [Getting Started](getting-started.md) · [Formulation & MPC](formulation.md) | `pip install empqp`, `LinearMpc`, `sol.eval(theta)` |
-| **Embedded C99 controllers** | [Solving & Deployment](deployment.md#3-embedded-c99-controllers) | `sol.generate_c99(...)`, `empqp-cli codegen-c` |
-| **GPU batching & PyTorch layers** | [Solving & Deployment](deployment.md#4-nvidia-gpu-and-pytorch) | `pip install "empqp[torch,cuda]"`, `empqp.QpLayer` |
-| **Benchmarks & reproduction** | [Benchmarks](benchmarks.md) · [`empqp-bench v1.0`](https://github.com/lixc21/empqp-bench) | 206 problems: 192 Core (15 in Online) + 14 Frontier |
+| Goal | Guide |
+|---|---|
+| **Install and run your first MPC example** | [Getting Started](getting-started.md) |
+| **Formulate a QP, LP, or linear MPC problem** | [Problem Formulation & MPC](formulation.md) |
+| **Deploy to C99, CPU, GPU, or PyTorch** | [Solving & Deployment](deployment.md) |
+| **Compare speed against other solvers** | [Benchmarks](benchmarks.md) |
+| **See 2D and 3D partition plots** | [Visualization Gallery](visualization.md) |
+| **Read in Chinese** | [中文文档](zh/index.md) |
 
 ![Explicit linear MPC 2D region partition and 3D control surface](assets/figures/hero_mpc_2d_3d.svg)
 
-## Documentation Map
-
-- [Getting Started](getting-started.md) — Install for Python, Rust, C/C++, CLI, and CUDA, with runnable examples.
-- [Problem Formulation & MPC](formulation.md) — Standard math form, matrix conventions, and `empqp.mpc`.
-- [Solving, Deployment & Verification](deployment.md) — Offline solving, verification, CPU, C99, GPU/PyTorch, and streaming modes.
-- [Visualization Gallery](visualization.md) — 2D partitions, 3D control surfaces, value functions, and pure mpLP plots.
-- [Benchmarks](benchmarks.md) — Head-to-head results on [`empqp-bench v1.0`](https://github.com/lixc21/empqp-bench) and reproduction scripts.
-- **API Reference:** [Python & PyTorch](reference/python-api.md) · [C99 FFI](reference/c-api.md) · [CLI](reference/cli.md) · [Binary Formats](reference/binary-formats.md)
-- **中文文档:** [中文指南](zh/index.md)
+Looking for exact function signatures? Jump straight to the API reference: [Python & PyTorch](reference/python-api.md) · [C99 FFI](reference/c-api.md) · [CLI](reference/cli.md) · [Binary Formats](reference/binary-formats.md).

@@ -85,6 +85,6 @@ nav:
       - CLI Reference: reference/cli.md
       - Binary Formats: reference/binary-formats.md
   - 中文指南:
-      - 首页与快速开始: zh/index.md
-      - 建模、部署与排错: zh/guide.md
-      - 矢量画廊与性能基准: zh/gallery-and-benchmarks.md
+      - 首页与上手: zh/index.md
+      - 使用指南: zh/guide.md
+      - 性能测试与绘图: zh/gallery-and-benchmarks.md
