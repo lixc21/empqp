@@ -2,7 +2,7 @@
 
 `empqp-cli` is a standalone binary for solving `.mpqpbin` files, running benchmarks, verifying `.empqpsol` tables, exporting embedded C99 controllers, and evaluating on CPU or NVIDIA GPU.
 
-- **Syntax:** All subcommands emit JSONL on `stdout`, accept both `--flag value` and `--flag=value`, and support `-h`/`--help` and `-V`/`--version` (CLI/package `1.0.2`; C ABI `v1.1` / `0x00010001`).
+- **Syntax:** All subcommands emit JSONL on `stdout`, accept both `--flag value` and `--flag=value`, and support `-h`/`--help` and `-V`/`--version` (CLI/package `1.0.3`; C ABI `v1.1` / `0x00010001`).
 
 ### Exit Codes
 

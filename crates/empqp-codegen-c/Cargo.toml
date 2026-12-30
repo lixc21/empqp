@@ -26,11 +26,11 @@ exclude = [
 ]
 
 [dependencies]
-empqp-core = { version = "1.0.2", path = "../empqp-core" }
-empqp-online = { version = "1.0.2", path = "../empqp-online" }
+empqp-core = { version = "1.0.3", path = "../empqp-core" }
+empqp-online = { version = "1.0.3", path = "../empqp-online" }
 
 [dev-dependencies]
-empqp-offline = { version = "1.0.2", path = "../empqp-offline" }
+empqp-offline = { version = "1.0.3", path = "../empqp-offline" }
 
 [lints]
 workspace = true

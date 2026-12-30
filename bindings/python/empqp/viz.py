@@ -28,6 +28,7 @@ Primary entry points
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 import math
 from pathlib import Path
 import struct
@@ -2058,6 +2059,17 @@ def _shade_rgba_lambert(
     return (r, g, b, base_rgba[3])
 
 
+def _add_collection3d(ax: Any, col: Any) -> Any:
+    """Add a 3D collection while skipping Matplotlib 3.9.1+ ragged-face autolim."""
+    try:
+        params = inspect.signature(ax.add_collection3d).parameters
+    except (AttributeError, TypeError, ValueError):
+        params = {}
+    if "autolim" in params:
+        return ax.add_collection3d(col, autolim=False)
+    return ax.add_collection3d(col)
+
+
 def _add_floor_projection_3d(
     ax: Any,
     polys: Sequence[Tuple[int, Any]],
@@ -2090,8 +2102,9 @@ def _add_floor_projection_3d(
         floor_colors.append((c[0], c[1], c[2], alpha))
 
     ec, lw = _adaptive_edge_style(len(floor_faces), True, None, "#334155" if len(floor_faces) <= 400 else "#FFFFFF")
-    ax.add_collection3d(
-        Poly3DCollection(floor_faces, facecolors=floor_colors, edgecolors=ec, linewidths=min(lw, 0.45), zsort="min")
+    _add_collection3d(
+        ax,
+        Poly3DCollection(floor_faces, facecolors=floor_colors, edgecolors=ec, linewidths=min(lw, 0.45), zsort="min"),
     )
 
     x0, x1 = xb
@@ -2102,8 +2115,9 @@ def _add_floor_projection_3d(
         [(x1, y1, z_floor), (x0, y1, z_floor)],
         [(x0, y1, z_floor), (x0, y0, z_floor)],
     ]
-    ax.add_collection3d(
-        Line3DCollection(frame_segs, colors="#94A3B8", linewidths=0.7, linestyles="--", alpha=0.60)
+    _add_collection3d(
+        ax,
+        Line3DCollection(frame_segs, colors="#94A3B8", linewidths=0.7, linestyles="--", alpha=0.60),
     )
 
 
@@ -2352,24 +2366,27 @@ def plot_control_surface_3d(
                 len(raw_facets), show_edges, linewidth, "#1E293B" if len(raw_facets) <= 400 else "#FFFFFF"
             )
             if color_by == "region":
-                ax.add_collection3d(
+                _add_collection3d(
+                    ax,
                     Poly3DCollection(
                         facets_3d,
                         facecolors=shaded_colors,
                         edgecolors=ec,
                         linewidths=min(lw, 0.62) if linewidth is None else float(linewidth),
                         zsort="average",
-                    )
+                    ),
                 )
             else:
-                ax.add_collection3d(
-                    Poly3DCollection(facets_3d, facecolors=shaded_colors, edgecolors=shaded_colors, linewidths=0.32, zsort="average")
+                _add_collection3d(
+                    ax,
+                    Poly3DCollection(facets_3d, facecolors=shaded_colors, edgecolors=shaded_colors, linewidths=0.32, zsort="average"),
                 )
                 if show_edges and ridge_segs:
-                    ax.add_collection3d(
+                    _add_collection3d(
+                        ax,
                         Line3DCollection(
                             ridge_segs, colors=ec, linewidths=min(lw, 0.60) if linewidth is None else float(linewidth), alpha=0.82
-                        )
+                        ),
                     )
 
         _finalize_3d_axes(
@@ -2600,19 +2617,21 @@ def plot_value_surface_3d(
             )
 
         if tri_verts_3d:
-            ax.add_collection3d(
-                Poly3DCollection(tri_verts_3d, facecolors=tri_colors, edgecolors=tri_colors, linewidths=0.35, zsort="average")
+            _add_collection3d(
+                ax,
+                Poly3DCollection(tri_verts_3d, facecolors=tri_colors, edgecolors=tri_colors, linewidths=0.35, zsort="average"),
             )
 
         if show_seams and seam_lines:
             lift = 0.0025 * v_span
-            ax.add_collection3d(
+            _add_collection3d(
+                ax,
                 Line3DCollection(
                     [seg + np.array([0.0, 0.0, lift]) for seg in seam_lines],
                     colors=seam_color,
                     linewidths=seam_linewidth,
                     alpha=0.80,
-                )
+                ),
             )
 
         _finalize_3d_axes(

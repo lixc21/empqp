@@ -30,11 +30,11 @@ default = []
 prof = []
 
 [dependencies]
-empqp-core = { version = "1.0.2", path = "../empqp-core" }
-empqp-online = { version = "1.0.2", path = "../empqp-online" }
+empqp-core = { version = "1.0.3", path = "../empqp-core" }
+empqp-online = { version = "1.0.3", path = "../empqp-online" }
 
 [dev-dependencies]
-empqp-verify = { version = "1.0.2", path = "../empqp-verify" }
+empqp-verify = { version = "1.0.3", path = "../empqp-verify" }
 
 [lints]
 workspace = true

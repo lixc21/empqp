@@ -932,3 +932,80 @@ def test_plot_value_surface_3d_3d_slice_exact_quadratic_reduction() -> None:
             plt.close(fig)
     finally:
         prob.close()
+
+
+@_requires_mpl
+def test_3d_surfaces_no_autolim_runtime_warning() -> None:
+    """Poly3DCollection ragged-face autolim must be disabled so Matplotlib 3.11+ never warns."""
+    import warnings
+
+    plt = _get_plt()
+
+    A = np.array([[1.0, 1.0], [0.0, 1.0]])
+    B = np.array([[0.5], [1.0]])
+    prob = empqp.from_linear_mpc(
+        A,
+        B,
+        np.eye(2),
+        np.array([[0.2]]),
+        N=4,
+        u_min=[-1.0],
+        u_max=[1.0],
+        x_min=[-3.0, -2.0],
+        x_max=[3.0, 2.0],
+        x_domain_min=[-4.0, -3.0],
+        x_domain_max=[4.0, 3.0],
+    ).to_problem()
+    try:
+        sol, _ = prob.solve(threads=1, compute_value_fn=True)
+        assert sol is not None
+        with sol:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", RuntimeWarning)
+                for _ in range(5):
+                    fig1, _ = plot_control_surface_3d(sol, color_by="value", project_regions=True)
+                    fig1.canvas.draw()
+                    plt.close(fig1)
+                    fig2, _ = plot_control_surface_3d(sol, color_by="region", project_regions=True)
+                    fig2.canvas.draw()
+                    plt.close(fig2)
+                    fig3, _ = plot_value_surface_3d(sol, project_regions=True)
+                    fig3.canvas.draw()
+                    plt.close(fig3)
+    finally:
+        prob.close()
+
+
+def test_add_collection3d_signature_compat() -> None:
+    """Verify _add_collection3d works across Matplotlib 3.7–3.9.0, 3.9.1+, and __getattr__ proxies without Matplotlib."""
+    from empqp.viz import _add_collection3d
+
+    calls: list[tuple[Any, dict[str, Any]]] = []
+
+    class _LegacyAxes3D:
+        def add_collection3d(self, col: Any, zs: float = 0, zdir: str = "z") -> str:
+            calls.append((col, {"zs": zs, "zdir": zdir}))
+            return "legacy"
+
+    class _ModernAxes3D:
+        def add_collection3d(
+            self, col: Any, zs: float = 0, zdir: str = "z", autolim: bool = True
+        ) -> str:
+            calls.append((col, {"autolim": autolim}))
+            return "modern"
+
+    class _ProxyAxes3D:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    assert _add_collection3d(_LegacyAxes3D(), "c1") == "legacy"
+    assert _add_collection3d(_ModernAxes3D(), "c2") == "modern"
+    assert _add_collection3d(_ProxyAxes3D(_ModernAxes3D()), "c3") == "modern"
+    assert calls == [
+        ("c1", {"zs": 0, "zdir": "z"}),
+        ("c2", {"autolim": False}),
+        ("c3", {"autolim": False}),
+    ]

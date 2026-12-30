@@ -11,7 +11,7 @@
 //! - [`cert_below_from_y_f64`] & [`verify_kkt_orig_ws`]: Rigorous dual-radius and KKT residual verifiers.
 
 use crate::cpu::fmadd;
-use crate::eft::eft_dot_value;
+use crate::eft::{eft_affine_eval, eft_dot_value};
 use crate::types::{MpqpRaw, MpqpRawView};
 
 /// Neumaier compensated dot product `sum_i a[i] * b[i]`.
@@ -230,7 +230,7 @@ pub fn verify_kkt_orig_view_ws(
 
     let mut rhs_inf = 0.0f64;
     for i in 0..m {
-        let r = raw.b[i] + eft_dot_value(&raw.b_th[i * p..(i + 1) * p], theta);
+        let r = eft_affine_eval(raw.b[i], &raw.b_th[i * p..(i + 1) * p], theta);
         if !r.is_finite() {
             return nonfinite_kkt();
         }
@@ -253,7 +253,7 @@ pub fn verify_kkt_orig_view_ws(
 
     let mut lin_inf = 0.0f64;
     for i in 0..n {
-        let c_i = raw.f[i] + eft_dot_value(&raw.f_th[i * p..(i + 1) * p], theta);
+        let c_i = eft_affine_eval(raw.f[i], &raw.f_th[i * p..(i + 1) * p], theta);
         if !c_i.is_finite() {
             return nonfinite_kkt();
         }

@@ -307,7 +307,7 @@ typedef struct EmpqpCodegenWcet {
 
 /* 72 bytes, 8-byte aligned */
 typedef struct EmpqpSolveConfigEx {
-    double   radius;              /* 0.0 => default R_MIN (1e-7); otherwise >= 1e-7 */
+    double   radius;              /* 0.0 => default R_MIN (1e-7); otherwise >= 1e-10 */
     double   timeout_s;           /* 0.0 => unlimited; > 0.0 => wall-clock seconds */
     uint64_t max_mem_bytes;       /* 0 => unlimited */
     uint64_t max_regions;         /* 0 => unlimited */
@@ -668,8 +668,11 @@ int32_t empqp_solve_offline(
  * Extended offline solve supporting FULL (with optional compute_primal_laws=0), COUNT_ONLY,
  * BOUNDARY, and LIPSCHITZ sinks.
  *
- * - In COUNT_ONLY / BOUNDARY / LIPSCHITZ modes, sol_out is optional; if sol_out != NULL,
+ * - In COUNT_ONLY / LIPSCHITZ modes, sol_out is optional; if sol_out != NULL,
  *   *sol_out is set to NULL and the call returns EMPQP_OK (no EmpqpSolution handle is produced).
+ * - In BOUNDARY mode, sol_out is optional; if sol_out != NULL and the solve succeeds,
+ *   *sol_out receives a geometry-only EmpqpSolution handle (has_primal_laws=0) that the caller
+ *   must release with empqp_solution_free().
  * - In LIPSCHITZ mode:
  *   - Evaluates over regions with normalized Chebyshev radius >= min_norm_radius.
  *   - lip_row_indices_opt / n_lip_rows selects primal rows for ||F_z[rows, :]||; setting both

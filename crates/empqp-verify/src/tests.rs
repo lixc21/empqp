@@ -6664,3 +6664,597 @@ fn sparse_tiny_column_bounded_farkas_ray_and_tight_bound_guard() {
         "bound-row repair must reject fake ray on tight large-bound feasible problem"
     );
 }
+
+#[test]
+fn test_verify_checks_expected_output_map_strictly() {
+    let raw = empqp_core::types::MpqpRaw {
+        n: 2,
+        m: 4,
+        p: 2,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![1.0, 0.0, 0.0, 1.0],
+        f: vec![0.0, 0.0],
+        f_th: vec![-1.0, 0.0, 0.0, -1.0],
+        a: vec![1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0],
+        b: vec![1.0, 1.0, 1.0, 1.0],
+        b_th: vec![0.0; 8],
+        thmin: vec![-2.0, -2.0],
+        thmax: vec![2.0, 2.0],
+        ath: vec![],
+        bth: vec![],
+        eq: vec![],
+        meta_json: String::new(),
+    };
+    let om_true = empqp_core::types::OutputMap {
+        ny: 1,
+        c: vec![1.0, 2.0],
+        d: vec![0.5],
+    };
+    let settings = empqp_core::types::SolveSettings {
+        output: empqp_core::types::OutputOptions {
+            compute_primal_laws: true,
+            compute_duals: true,
+            compute_value_fn: true,
+            output_map: Some(om_true.clone()),
+        },
+        ..empqp_core::types::SolveSettings::default()
+    };
+    let sol = empqp_offline::solve_with_settings(&raw, &settings);
+    assert_eq!(sol.status, empqp_core::types::SolveStatus::Solved);
+
+    // Matching expected_output_map passes.
+    let rep_ok = crate::verify_solution_with_config(
+        &raw,
+        &sol,
+        &crate::VerifyConfig {
+            expected_output_map: Some(om_true),
+            ..crate::VerifyConfig::default()
+        },
+    );
+    assert!(rep_ok.passed, "matching output_map must pass: {rep_ok:?}");
+
+    // None expected_output_map (e.g. .mpqpbin reload) remains accepted.
+    assert!(verify_solution(&raw, &sol).passed);
+
+    // Wrong C, wrong d, and wrong ny must all fail.
+    for (tag, bad_om) in [
+        (
+            "wrong_c",
+            empqp_core::types::OutputMap {
+                ny: 1,
+                c: vec![99.0, -50.0],
+                d: vec![0.5],
+            },
+        ),
+        (
+            "wrong_d",
+            empqp_core::types::OutputMap {
+                ny: 1,
+                c: vec![1.0, 2.0],
+                d: vec![999.0],
+            },
+        ),
+        (
+            "wrong_ny",
+            empqp_core::types::OutputMap {
+                ny: 2,
+                c: vec![1.0, 0.0, 0.0, 1.0],
+                d: vec![0.0, 0.0],
+            },
+        ),
+    ] {
+        let rep_bad = crate::verify_solution_with_config(
+            &raw,
+            &sol,
+            &crate::VerifyConfig {
+                expected_output_map: Some(bad_om),
+                ..crate::VerifyConfig::default()
+            },
+        );
+        assert!(
+            !rep_bad.passed,
+            "mismatched output_map ({tag}) must fail verify, got {rep_bad:?}"
+        );
+    }
+}
+
+#[test]
+fn test_verify_extreme_off_center_domain_aux_duals_and_value_fn() {
+    for offset in [1.0e6_f64, 1.0e6_f64 + 0.3] {
+        let raw = empqp_core::types::MpqpRaw {
+            n: 1,
+            m: 2,
+            p: 1,
+            k_th: 0,
+            n_eq: 0,
+            flags: 0,
+            h: vec![1.0],
+            f: vec![200.0 * offset],
+            f_th: vec![-200.0],
+            a: vec![1.0, -1.0],
+            b: vec![1.0, 1.0],
+            b_th: vec![0.0, 0.0],
+            thmin: vec![offset],
+            thmax: vec![offset + 1.0e-2],
+            ath: vec![],
+            bth: vec![],
+            eq: vec![],
+            meta_json: String::new(),
+        };
+        let om = empqp_core::types::OutputMap {
+            ny: 1,
+            c: vec![3.0],
+            d: vec![-0.25],
+        };
+        let settings = empqp_core::types::SolveSettings {
+            output: empqp_core::types::OutputOptions {
+                compute_primal_laws: true,
+                compute_duals: true,
+                compute_value_fn: true,
+                output_map: Some(om.clone()),
+            },
+            ..empqp_core::types::SolveSettings::default()
+        };
+        let sol = empqp_offline::solve_with_settings(&raw, &settings);
+        assert_eq!(sol.status, empqp_core::types::SolveStatus::Solved);
+        assert_eq!(sol.n_regions, 2);
+        let rep = crate::verify_solution_with_config(
+            &raw,
+            &sol,
+            &crate::VerifyConfig {
+                expected_output_map: Some(om),
+                ..crate::VerifyConfig::default()
+            },
+        );
+        assert!(
+            rep.passed,
+            "off-center domain (offset={offset}) aux duals/value_fn/output_map must verify: {rep:?}"
+        );
+        assert!(rep.max_kkt_err < 1e-11, "max_kkt_err={:.3e}", rep.max_kkt_err);
+    }
+
+    // 2D off-center high-cancellation test (verifies 106-bit EFT `eval_primal` in aux synthesis & verify).
+    let off = 1.0e6_f64 + 0.3;
+    let raw2 = empqp_core::types::MpqpRaw {
+        n: 2,
+        m: 4,
+        p: 2,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![1.0, 0.0, 0.0, 2.0],
+        f: vec![0.0, 0.0],
+        f_th: vec![-500.0, 500.0, 0.0, 0.0],
+        a: vec![1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0],
+        b: vec![1.0, 1.0, 1.0, 1.0],
+        b_th: vec![0.0; 8],
+        thmin: vec![off, off],
+        thmax: vec![off + 1.0e-2, off + 1.0e-2],
+        ath: vec![],
+        bth: vec![],
+        eq: vec![],
+        meta_json: String::new(),
+    };
+    let settings2 = empqp_core::types::SolveSettings {
+        output: empqp_core::types::OutputOptions {
+            compute_primal_laws: true,
+            compute_duals: true,
+            compute_value_fn: true,
+            output_map: Some(empqp_core::types::OutputMap {
+                ny: 1,
+                c: vec![1.0, -0.5],
+                d: vec![0.25],
+            }),
+        },
+        ..empqp_core::types::SolveSettings::default()
+    };
+    let sol2 = empqp_offline::solve_with_settings(&raw2, &settings2);
+    assert_eq!(sol2.status, empqp_core::types::SolveStatus::Solved);
+    let rep2 = crate::verify_solution_with_config(
+        &raw2,
+        &sol2,
+        &crate::VerifyConfig {
+            expected_output_map: settings2.output.output_map.clone(),
+            ..crate::VerifyConfig::default()
+        },
+    );
+    assert!(
+        rep2.passed,
+        "2D off-center 1e7+0.3 aux duals/value_fn/output_map must verify: {rep2:?}"
+    );
+    assert!(rep2.max_kkt_err < 1e-11, "2D max_kkt_err={:.3e}", rep2.max_kkt_err);
+
+    // Fixed-dimension tolerance inflation guard: huge cancelling fixed-dim aux tamper must be rejected.
+    let raw_fix = empqp_core::types::MpqpRaw {
+        n: 1,
+        m: 2,
+        p: 2,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![2.0],
+        f: vec![0.0],
+        f_th: vec![-1.0, 0.0],
+        a: vec![1.0, -1.0],
+        b: vec![0.5, 0.5],
+        b_th: vec![0.0; 4],
+        thmin: vec![-1.0, 1.0],
+        thmax: vec![1.0, 1.0], // dim 1 fixed at 1.0
+        ath: vec![],
+        bth: vec![],
+        eq: vec![],
+        meta_json: String::new(),
+    };
+    let om_fix = empqp_core::types::OutputMap {
+        ny: 1,
+        c: vec![1.0],
+        d: vec![0.0],
+    };
+    let sol_fix = empqp_offline::solve_with_settings(
+        &raw_fix,
+        &empqp_core::types::SolveSettings {
+            output: empqp_core::types::OutputOptions {
+                compute_primal_laws: true,
+                compute_duals: false,
+                compute_value_fn: true,
+                output_map: Some(om_fix.clone()),
+            },
+            ..empqp_core::types::SolveSettings::default()
+        },
+    );
+    assert_eq!(sol_fix.status, empqp_core::types::SolveStatus::Solved);
+    let mut bad_omap_sol = sol_fix.clone();
+    {
+        let aux = bad_omap_sol.aux.as_mut().unwrap();
+        aux.out_f[1] = 1e18; // unchecked fixed dim 1 (1 ULP = 128)
+        aux.out_g[0] = -1e18 + 256.0; // exact +256 offset; would slip past uncapped 4*eps*2e18 ~ 1776
+    }
+    let rep_bad_omap = crate::verify_solution_with_config(
+        &raw_fix,
+        &bad_omap_sol,
+        &crate::VerifyConfig {
+            expected_output_map: Some(om_fix),
+            ..crate::VerifyConfig::default()
+        },
+    );
+    assert!(
+        !rep_bad_omap.passed,
+        "fixed-dim 1e18 cancelling tamper on output_map must be rejected: {rep_bad_omap:?}"
+    );
+    let mut bad_val_sol = sol_fix.clone();
+    {
+        let aux = bad_val_sol.aux.as_mut().unwrap();
+        aux.val_c[1] = 1e18; // unchecked fixed dim 1
+        aux.val_d[0] = -1e18 + 256.0; // exact +256 offset; would slip past uncapped 4*eps*2e18 ~ 1776
+    }
+    let rep_bad_val = crate::verify_solution(&raw_fix, &bad_val_sol);
+    assert!(
+        !rep_bad_val.passed,
+        "fixed-dim 1e18 cancelling tamper on value_fn must be rejected: {rep_bad_val:?}"
+    );
+
+    // Fixed-dim gradient tamper on `val_q[0,1]` + `val_c[0]` must also be rejected!
+    let mut bad_grad_sol = sol_fix;
+    {
+        let aux = bad_grad_sol.aux.as_mut().unwrap();
+        aux.val_q[1] = 1e16;
+        aux.val_q[2] = 1e16;
+        aux.val_c[0] = -1e16 + 100.0;
+    }
+    let rep_bad_grad = crate::verify_solution(&raw_fix, &bad_grad_sol);
+    assert!(
+        !rep_bad_grad.passed,
+        "fixed-dim 1e16 cancelling tamper on value_fn gradient must be rejected: {rep_bad_grad:?}"
+    );
+
+    // Legitimate large fixed-dim parameter (`1e9` / `1e12`) with non-zero `F_th[:, fixed]` must
+    // fold cleanly into constants and pass both `duals` and `value_fn` verification!
+    for big_fixed in [1.0e9_f64, 1.0e12_f64] {
+        let raw_big_fix = empqp_core::types::MpqpRaw {
+            n: 1,
+            m: 2,
+            p: 2,
+            k_th: 0,
+            n_eq: 0,
+            flags: 0,
+            h: vec![2.0],
+            f: vec![-big_fixed - 0.6],
+            f_th: vec![-1.0, 1.0],
+            a: vec![1.0, -1.0],
+            b: vec![0.4, 10.0],
+            b_th: vec![0.0; 4],
+            thmin: vec![-1.0, big_fixed],
+            thmax: vec![1.0, big_fixed],
+            ath: vec![],
+            bth: vec![],
+            eq: vec![],
+            meta_json: String::new(),
+        };
+        let sol_big_fix = empqp_offline::solve_with_settings(
+            &raw_big_fix,
+            &empqp_core::types::SolveSettings {
+                output: empqp_core::types::OutputOptions {
+                    compute_primal_laws: true,
+                    compute_duals: true,
+                    compute_value_fn: true,
+                    output_map: None,
+                },
+                ..empqp_core::types::SolveSettings::default()
+            },
+        );
+        assert_eq!(sol_big_fix.status, empqp_core::types::SolveStatus::Solved);
+        let rep_bf = crate::verify_solution(&raw_big_fix, &sol_big_fix);
+        assert!(
+            rep_bf.passed,
+            "large fixed-dim {big_fixed:e} with duals+value_fn must pass: {rep_bf:?}"
+        );
+    }
+
+    // `r_check` quantization clamp must NEVER collapse a small positive radius to 0 and let a
+    // corrupted slope (`F_z = -1e6`) slip through when `cheb_center` is forged onto a boundary!
+    let raw_small_r = empqp_core::types::MpqpRaw {
+        n: 1,
+        m: 2,
+        p: 1,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![1.0],
+        f: vec![1.0e6],
+        f_th: vec![-1.0],
+        a: vec![1.0, -1.0],
+        b: vec![5.0e-10, 10.0],
+        b_th: vec![0.0, 0.0],
+        thmin: vec![1.0e6],
+        thmax: vec![1.0e6 + 1.0e-2],
+        ath: vec![],
+        bth: vec![],
+        eq: vec![],
+        meta_json: String::new(),
+    };
+    let mut sol_sr = empqp_offline::solve_with_settings(
+        &raw_small_r,
+        &empqp_core::types::SolveSettings {
+            min_norm_radius: 1.0e-8,
+            ..empqp_core::types::SolveSettings::default()
+        },
+    );
+    assert_eq!(sol_sr.status, empqp_core::types::SolveStatus::Solved);
+    assert!(sol_sr.n_regions >= 2);
+    // Find the small region near theta=1e6, move cheb_center onto left wall, and corrupt its slope.
+    let small_idx = (0..sol_sr.n_regions)
+        .min_by(|&a, &b| {
+            sol_sr.cheb_radii_norm[a]
+                .partial_cmp(&sol_sr.cheb_radii_norm[b])
+                .unwrap()
+        })
+        .unwrap();
+    sol_sr.cheb_centers[small_idx] = 1.0e6;
+    sol_sr.f_z[small_idx] = -1.0e6;
+    sol_sr.g_z[small_idx] = 1.0e12;
+    let rep_forged = crate::verify_solution(&raw_small_r, &sol_sr);
+    assert!(
+        !rep_forged.passed,
+        "forged boundary center + corrupted slope must NEVER collapse r_check to 0 and pass: {rep_forged:?}"
+    );
+
+    // `eval_objective` must not swallow `+Inf` in `sum_lo` as `0.0` under exact binary-power H*z cancellation.
+    let big = 2.0_f64.powi(460);
+    let mid = 2.0_f64.powi(130);
+    let zbig = 2.0_f64.powi(530);
+    let raw_inf = empqp_core::types::MpqpRaw {
+        n: 3,
+        m: 0,
+        p: 1,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![
+            big, mid, -big,
+            mid, big, -big,
+            -big, -big, 2.0 * big,
+        ],
+        f: vec![0.0; 3],
+        f_th: vec![0.0; 3],
+        a: vec![],
+        b: vec![],
+        b_th: vec![],
+        thmin: vec![0.0],
+        thmax: vec![1.0],
+        ath: vec![],
+        bth: vec![],
+        eq: vec![],
+        meta_json: String::new(),
+    };
+    let obj_inf = raw_inf.eval_objective(&[zbig, zbig, zbig], &[0.5]);
+    assert!(
+        obj_inf.is_infinite() && obj_inf.is_sign_positive(),
+        "eval_objective must return +Inf (not 0.0), got {obj_inf:e}"
+    );
+
+    // Round 3 security/numerical regressions:
+    // (a) Anti-symmetric `val_q` on free 2D box must NEVER inflate center tolerance to hide `val_d` tamper.
+    let raw_free2 = empqp_core::types::MpqpRaw {
+        n: 2,
+        m: 4,
+        p: 2,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![1.0, 0.0, 0.0, 1.0],
+        f: vec![0.0, 0.0],
+        f_th: vec![-1.0, 0.0, 0.0, -1.0],
+        a: vec![1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0],
+        b: vec![1.0, 1.0, 1.0, 1.0],
+        b_th: vec![0.0; 8],
+        thmin: vec![0.1, 0.1],
+        thmax: vec![2.0, 2.0],
+        ath: vec![],
+        bth: vec![],
+        eq: vec![],
+        meta_json: String::new(),
+    };
+    let mut sol_asym = empqp_offline::solve_with_settings(
+        &raw_free2,
+        &empqp_core::types::SolveSettings {
+            output: empqp_core::types::OutputOptions {
+                compute_primal_laws: true,
+                compute_duals: false,
+                compute_value_fn: true,
+                output_map: None,
+            },
+            ..empqp_core::types::SolveSettings::default()
+        },
+    );
+    assert_eq!(sol_asym.status, empqp_core::types::SolveStatus::Solved);
+    {
+        let aux = sol_asym.aux.as_mut().unwrap();
+        let big_m = 2.0_f64.powi(100);
+        aux.val_q[1] += big_m;
+        aux.val_q[2] -= big_m;
+        aux.val_d[0] += 1.0e10;
+    }
+    let rep_asym = crate::verify_solution(&raw_free2, &sol_asym);
+    assert!(
+        !rep_asym.passed,
+        "anti-symmetric val_q + val_d tamper must be rejected: {rep_asym:?}"
+    );
+
+    // (b) Coordinated symmetric `val_q[free, fixed]` + `val_c[free]` must NEVER inflate center tolerance.
+    let raw_coord_fix = empqp_core::types::MpqpRaw {
+        n: 1,
+        m: 2,
+        p: 2,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![2.0],
+        f: vec![0.0],
+        f_th: vec![-1.0, 0.0],
+        a: vec![1.0, -1.0],
+        b: vec![0.5, 0.5],
+        b_th: vec![0.0; 4],
+        thmin: vec![0.0, 1.0],
+        thmax: vec![2.0, 1.0],
+        ath: vec![],
+        bth: vec![],
+        eq: vec![],
+        meta_json: String::new(),
+    };
+    let mut sol_cf = empqp_offline::solve_with_settings(
+        &raw_coord_fix,
+        &empqp_core::types::SolveSettings {
+            output: empqp_core::types::OutputOptions {
+                compute_primal_laws: true,
+                compute_duals: false,
+                compute_value_fn: true,
+                output_map: None,
+            },
+            ..empqp_core::types::SolveSettings::default()
+        },
+    );
+    assert_eq!(sol_cf.status, empqp_core::types::SolveStatus::Solved);
+    {
+        let aux = sol_cf.aux.as_mut().unwrap();
+        let big_m = 2.0_f64.powi(80);
+        aux.val_q[1] += big_m;
+        aux.val_q[2] += big_m;
+        aux.val_c[0] -= big_m;
+        aux.val_d[0] += 50_000.0;
+    }
+    let rep_cf = crate::verify_solution(&raw_coord_fix, &sol_cf);
+    assert!(
+        !rep_cf.passed,
+        "coordinated symmetric val_q[free,fixed] + val_c[free] + val_d tamper must be rejected: {rep_cf:?}"
+    );
+
+    // (c) High-gain small-box `F = -1e154, th in [-1e-100, 1e-100]`: genuine Q=-1e308 passes,
+    //     zeroed `val_q = 0.0` must be rejected (no `+Inf` `q_tol` bypass).
+    let raw_huge_f = empqp_core::types::MpqpRaw {
+        n: 1,
+        m: 2,
+        p: 1,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![1.0],
+        f: vec![0.0],
+        f_th: vec![-1.0e154],
+        a: vec![1.0, -1.0],
+        b: vec![1.0e100, 1.0e100],
+        b_th: vec![0.0, 0.0],
+        thmin: vec![-1.0e-100],
+        thmax: vec![1.0e-100],
+        ath: vec![],
+        bth: vec![],
+        eq: vec![],
+        meta_json: String::new(),
+    };
+    let mut sol_hf = empqp_offline::solve_with_settings(
+        &raw_huge_f,
+        &empqp_core::types::SolveSettings {
+            output: empqp_core::types::OutputOptions {
+                compute_primal_laws: true,
+                compute_duals: false,
+                compute_value_fn: true,
+                output_map: None,
+            },
+            ..empqp_core::types::SolveSettings::default()
+        },
+    );
+    assert_eq!(sol_hf.status, empqp_core::types::SolveStatus::Solved);
+    assert!(
+        crate::verify_solution(&raw_huge_f, &sol_hf).passed,
+        "legitimate huge-F small-box value_fn must pass"
+    );
+    sol_hf.aux.as_mut().unwrap().val_q[0] = 0.0;
+    let rep_hf_bad = crate::verify_solution(&raw_huge_f, &sol_hf);
+    assert!(
+        !rep_hf_bad.passed,
+        "zeroed val_q on huge-F problem must be rejected: {rep_hf_bad:?}"
+    );
+
+    // (d) High-cancellation Hessian `H = [[1e11+0.3, 1e11+0.3], [1e11+0.3, 1e11+1.3]]` must pass
+    //     `verify` with `compute_value_fn=true` (106-bit EFT `g_z_c`/`hf`/`grad_ref`/`q_ref`).
+    let hb = 1.0e11_f64 + 0.3;
+    let raw_hc = empqp_core::types::MpqpRaw {
+        n: 2,
+        m: 4,
+        p: 1,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![hb, hb, hb, hb + 1.0],
+        f: vec![0.0, 1.3],
+        f_th: vec![0.0, 1.0],
+        a: vec![1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0],
+        b: vec![5.0; 4],
+        b_th: vec![0.0; 4],
+        thmin: vec![-0.5],
+        thmax: vec![0.5],
+        ath: vec![],
+        bth: vec![],
+        eq: vec![],
+        meta_json: String::new(),
+    };
+    let sol_hc = empqp_offline::solve_with_settings(
+        &raw_hc,
+        &empqp_core::types::SolveSettings {
+            output: empqp_core::types::OutputOptions {
+                compute_primal_laws: true,
+                compute_duals: true,
+                compute_value_fn: true,
+                output_map: None,
+            },
+            ..empqp_core::types::SolveSettings::default()
+        },
+    );
+    assert_eq!(sol_hc.status, empqp_core::types::SolveStatus::Solved);
+    let rep_hc = crate::verify_solution(&raw_hc, &sol_hc);
+    assert!(
+        rep_hc.passed,
+        "high-cancellation Hessian 1e11+0.3 with duals+value_fn must pass verify: {rep_hc:?}"
+    );
+}

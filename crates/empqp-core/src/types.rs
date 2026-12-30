@@ -17,6 +17,7 @@
 use std::fmt;
 
 use crate::cpu::fmadd;
+use crate::eft::{eft_affine_eval, eft_dot, two_prod, two_sum};
 
 /// Default normalized Chebyshev radius cutoff (`R_MIN = 1e-7`).
 pub const R_MIN: f64 = 1e-7;
@@ -476,7 +477,8 @@ pub struct ExplicitAuxData {
 }
 
 impl ExplicitAuxData {
-    /// Evaluate `V*(theta) = 0.5 theta^T Q_R theta + c_R^T theta + d_R` for `region_idx`.
+    /// Evaluate `V*(theta) = 0.5 theta^T Q_R theta + c_R^T theta + d_R` for `region_idx`
+    /// using 106-bit EFT accumulation to prevent catastrophic cancellation on off-center domains.
     pub fn eval_value(&self, region_idx: usize, theta: &[f64]) -> Option<f64> {
         if !self.has_value_fn || region_idx >= self.val_d.len() {
             return None;
@@ -490,20 +492,24 @@ impl ExplicitAuxData {
         }
         let q_mat = &self.val_q[q_start..q_start + pp];
         let c_vec = &self.val_c[c_start..c_start + p];
-        let mut quad = 0.0f64;
+        let mut sum_hi = self.val_d[region_idx];
+        let mut sum_lo = 0.0f64;
         for i in 0..p {
-            let mut qt = 0.0f64;
-            let row = &q_mat[i * p..(i + 1) * p];
-            for j in 0..p {
-                qt = fmadd(row[j], theta[j], qt);
-            }
-            quad = fmadd(theta[i], qt, quad);
+            let (qt_hi, qt_lo) = eft_dot(&q_mat[i * p..(i + 1) * p], theta);
+            let (p_hi, p_lo) = two_prod(0.5 * theta[i], qt_hi);
+            let (s_next, e1) = two_sum(sum_hi, p_hi);
+            sum_hi = s_next;
+            sum_lo += e1 + p_lo + (0.5 * theta[i]) * qt_lo;
         }
-        let mut lin = 0.0f64;
-        for i in 0..p {
-            lin = fmadd(c_vec[i], theta[i], lin);
-        }
-        Some(0.5 * quad + lin + self.val_d[region_idx])
+        let (lin_hi, lin_lo) = eft_dot(c_vec, theta);
+        let (s_next, e2) = two_sum(sum_hi, lin_hi);
+        sum_hi = s_next;
+        sum_lo += e2 + lin_lo;
+        Some(if !sum_hi.is_finite() {
+            sum_hi
+        } else {
+            sum_hi + sum_lo
+        })
     }
 
     /// Evaluate projected output `y*(theta) = out_F_R theta + out_g_R` into `out` (length `ny`).
@@ -535,12 +541,8 @@ impl ExplicitAuxData {
             return false;
         }
         for i in 0..self.ny {
-            let mut acc = self.out_g[g_start + i];
             let row = &self.out_f[f_start + i * p..f_start + (i + 1) * p];
-            for j in 0..p {
-                acc = fmadd(row[j], theta[j], acc);
-            }
-            out[i] = acc;
+            out[i] = eft_affine_eval(self.out_g[g_start + i], row, theta);
         }
         true
     }
@@ -662,7 +664,8 @@ impl ExplicitSolution {
         ))
     }
 
-    /// Evaluate primal affine law `z = F_z theta + g_z` for region `r` into `out`.
+    /// Evaluate primal affine law `z = F_z theta + g_z` for region `r` into `out`
+    /// using 106-bit EFT accumulation to prevent catastrophic cancellation on off-center domains.
     pub fn eval_primal(&self, r: usize, theta: &[f64], out: &mut [f64]) -> bool {
         if theta.len() != self.p || out.len() != self.n {
             return false;
@@ -671,12 +674,8 @@ impl ExplicitSolution {
             return false;
         };
         for i in 0..self.n {
-            let mut acc = gz[i];
             let row = &fz[i * self.p..(i + 1) * self.p];
-            for j in 0..self.p {
-                acc = fmadd(row[j], theta[j], acc);
-            }
-            out[i] = acc;
+            out[i] = eft_affine_eval(gz[i], row, theta);
         }
         true
     }
@@ -734,23 +733,43 @@ impl<'a> MpqpRawView<'a> {
         assert_eq!(theta.len(), self.p, "theta length mismatch");
         let n = self.n;
         let p = self.p;
-        let mut quad = 0.0f64;
+        let mut sum_hi = 0.0f64;
+        let mut sum_lo = 0.0f64;
         for i in 0..n {
-            let mut hz = 0.0f64;
+            let mut hz_hi = 0.0f64;
+            let mut hz_lo = 0.0f64;
             for j in 0..n {
-                hz = fmadd(self.h_sym(i, j), z[j], hz);
+                let (pr, er) = two_prod(self.h_sym(i, j), z[j]);
+                let (sn, q) = two_sum(hz_hi, pr);
+                hz_hi = sn;
+                hz_lo += q + er;
             }
-            quad = fmadd(z[i], hz, quad);
-        }
-        let mut lin = 0.0f64;
-        for i in 0..n {
-            let mut c = self.f[i];
-            for j in 0..p {
-                c = fmadd(self.f_th[i * p + j], theta[j], c);
+            if hz_hi.is_finite() && hz_lo.is_finite() {
+                let (nh, nl) = two_sum(hz_hi, hz_lo);
+                hz_hi = nh;
+                hz_lo = nl;
+            } else if !hz_hi.is_finite() {
+                hz_lo = 0.0;
+            } else {
+                hz_hi = hz_lo;
+                hz_lo = 0.0;
             }
-            lin = fmadd(c, z[i], lin);
+            let (q_hi, q_lo) = two_prod(0.5 * z[i], hz_hi);
+            let (s1, e1) = two_sum(sum_hi, q_hi);
+            sum_hi = s1;
+            sum_lo += e1 + q_lo + (0.5 * z[i]) * hz_lo;
+
+            let c_i = eft_affine_eval(self.f[i], &self.f_th[i * p..(i + 1) * p], theta);
+            let (l_hi, l_lo) = two_prod(c_i, z[i]);
+            let (s2, e2) = two_sum(sum_hi, l_hi);
+            sum_hi = s2;
+            sum_lo += e2 + l_lo;
         }
-        0.5 * quad + lin
+        if !sum_hi.is_finite() {
+            sum_hi
+        } else {
+            sum_hi + sum_lo
+        }
     }
 
     /// Maximum primal constraint violation at `(z, theta)` with zero heap allocations.

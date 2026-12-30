@@ -1152,6 +1152,10 @@ class LinearMpc:
         return self._meta.param_layout
 
     @property
+    def param_names(self) -> Tuple[str, ...]:
+        return self._meta.param_names
+
+    @property
     def bounds(self) -> Tuple["NDArray[np.float64]", "NDArray[np.float64]"]:
         """Return copies of ``(lb_th, ub_th)`` parameter box bounds."""
         return self._mats["lb_th"].copy(), self._mats["ub_th"].copy()

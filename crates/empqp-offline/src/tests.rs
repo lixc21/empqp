@@ -14095,3 +14095,48 @@ fn test_extreme_max_time_secs_does_not_panic() {
     assert_eq!(st, SolveStatus::Solved);
     assert_eq!(count_sink.n_regions, 3);
 }
+
+#[test]
+fn test_zero_region_solution_has_consistent_empty_aux() {
+    let raw = make_raw(
+        1,
+        2,
+        1,
+        vec![1.0],
+        vec![0.0],
+        vec![-1.0],
+        vec![1.0, -1.0],
+        vec![0.05, 0.05],
+        vec![0.0, 0.0],
+        vec![-1.0],
+        vec![1.0],
+    );
+    let mut settings = SolveSettings::default();
+    settings.min_norm_radius = 1.0;
+    settings.output.compute_primal_laws = true;
+    settings.output.compute_duals = true;
+    settings.output.compute_value_fn = true;
+    settings.output.output_map = Some(empqp_core::types::OutputMap {
+        ny: 1,
+        c: vec![1.0],
+        d: vec![0.0],
+    });
+    let sol = solve_with_settings(&raw, &settings);
+    assert_eq!(sol.status, SolveStatus::Solved);
+    assert_eq!(sol.n_regions, 0);
+    assert!(!sol.has_primal_laws());
+    assert!(
+        sol.aux.is_none(),
+        "0-region solution must not carry contradictory aux payload flags"
+    );
+
+    // Invalid output_map must still be rejected even when 0 regions survive radius filtering.
+    let mut bad_settings = settings;
+    bad_settings.output.output_map = Some(empqp_core::types::OutputMap {
+        ny: 1,
+        c: vec![1.0, 2.0], // wrong length for n=1
+        d: vec![0.0],
+    });
+    let bad_sol = solve_with_settings(&raw, &bad_settings);
+    assert_eq!(bad_sol.status, SolveStatus::InvalidInput);
+}

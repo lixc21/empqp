@@ -13,6 +13,8 @@
 //! - [`CertifiedWitness`], [`WitnessCertificationSummary`], [`AuditStatus`], [`TierAResult`], [`TierBResult`],
 //!   [`TierAMiss`], [`TierAMissKind`], & [`FairAuditRow`]: Cross-solver `Tier-A` and `Tier-B` audit structures.
 
+use empqp_core::types::OutputMap;
+
 /// Terminal high-level verdict from `verify_solution`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum VerifyStatus {
@@ -50,6 +52,9 @@ pub struct VerifyConfig {
     pub max_time_secs: Option<f64>,
     /// Number of worker threads (`1` = sequential default; `0` = auto-detect available parallelism, clamped to `[1, 64]`).
     pub threads: usize,
+    /// Optional expected linear output map `y*(theta) = C z*(theta) + d` to check against
+    /// `sol.aux` when both are present and `check_aux_data` is enabled.
+    pub expected_output_map: Option<OutputMap>,
 }
 
 impl Default for VerifyConfig {
@@ -65,6 +70,7 @@ impl Default for VerifyConfig {
             max_fail_reasons: 64,
             max_time_secs: None,
             threads: 1,
+            expected_output_map: None,
         }
     }
 }

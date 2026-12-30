@@ -563,6 +563,120 @@ class TestCudaGpuExecution(unittest.TestCase):
                     self.assertTrue(np.all(st_e == STATUS_HIT_EXPLICIT))
                     np.testing.assert_allclose(z_e, z_ref, atol=1e-12)
 
+    def test_qplayer_cuda_problem_online_fallback_parity(self) -> None:
+        """QpLayer(sol, problem=prob) must match CPU FallbackPolicy.ONLINE on uncovered gaps on CUDA."""
+        import empqp
+
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch not installed")
+        if not torch.cuda.is_available():
+            self.skipTest("PyTorch CUDA not available")
+
+        A = np.array([[1.0, 1.0], [0.0, 1.0]])
+        B = np.array([[0.5], [1.0]])
+        prob = empqp.from_linear_mpc(
+            A,
+            B,
+            np.eye(2),
+            np.array([[0.2]]),
+            N=4,
+            u_min=[-1.0],
+            u_max=[1.0],
+            x_min=[-3.0, -2.0],
+            x_max=[3.0, 2.0],
+            x_domain_min=[-4.0, -3.0],
+            x_domain_max=[4.0, 3.0],
+        ).to_problem()
+        try:
+            sol_full, _ = prob.solve(radius=1e-7, threads=1)
+            assert sol_full is not None
+            with sol_full:
+                radii = sorted(
+                    (
+                        (sol_full.region_cheb_ball(i)[1], sol_full.region_cheb_ball(i)[0])
+                        for i in range(sol_full.num_regions)
+                    ),
+                    key=lambda x: x[0],
+                )
+            cutoff = radii[len(radii) // 3][0] * 1.1
+            sol_gap, _ = prob.solve(radius=cutoff, strict_radius_cut=True, threads=1)
+            assert sol_gap is not None
+            with sol_gap:
+                with sol_gap.evaluator(fallback=empqp.FallbackPolicy.EXPLICIT_ONLY) as ev:
+                    hit_pt = next(
+                        c for _, c in reversed(radii)
+                        if ev.eval_single(c).status == empqp.EvalStatus.HIT_EXPLICIT
+                    )
+                    gap_pt = next(
+                        c for _, c in radii
+                        if ev.eval_single(c).status != empqp.EvalStatus.HIT_EXPLICIT
+                    )
+                ood_pt = np.array([99.0, 99.0], dtype=np.float64)
+                nan_pt = np.array([np.nan, 0.0], dtype=np.float64)
+
+                # 1) 1D & 2D parity on [hit, gap] with on_miss="raise" (f64 and f32)
+                for dtype in (torch.float64, torch.float32):
+                    atol = 1e-11 if dtype == torch.float64 else 1e-5
+                    with empqp.QpLayer(sol_gap, problem=prob, device="cpu", on_miss="raise", threads=1) as lc, \
+                         empqp.QpLayer(sol_gap, problem=prob, device="cuda", on_miss="raise", threads=1) as lg:
+                        # 1D gap point
+                        t1_c = torch.tensor(gap_pt, dtype=dtype, requires_grad=True)
+                        t1_g = torch.tensor(gap_pt, dtype=dtype, device="cuda", requires_grad=True)
+                        z1_c, z1_g = lc(t1_c), lg(t1_g)
+                        np.testing.assert_allclose(z1_g.detach().cpu().numpy(), z1_c.detach().numpy(), atol=atol)
+                        z1_c.sum().backward()
+                        z1_g.sum().backward()
+                        np.testing.assert_allclose(t1_g.grad.cpu().numpy(), t1_c.grad.numpy(), atol=atol)
+
+                        # 2D batch [hit, gap]
+                        pts = np.stack([hit_pt, gap_pt], axis=0)
+                        t2_c = torch.tensor(pts, dtype=dtype, requires_grad=True)
+                        t2_g = torch.tensor(pts, dtype=dtype, device="cuda", requires_grad=True)
+                        z2_c, z2_g = lc(t2_c), lg(t2_g)
+                        np.testing.assert_allclose(z2_g.detach().cpu().numpy(), z2_c.detach().numpy(), atol=atol)
+                        w = torch.linspace(1.0, 2.0, z2_c.numel(), dtype=dtype).reshape_as(z2_c)
+                        (z2_c * w).sum().backward()
+                        (z2_g * w.cuda()).sum().backward()
+                        np.testing.assert_allclose(t2_g.grad.cpu().numpy(), t2_c.grad.numpy(), atol=atol)
+
+                # 2) Mixed batch [hit, gap, ood, nan] with on_miss="nan" — gap recovers, OOD/NaN stay NaN, masked grad zero-poison
+                mix = np.stack([hit_pt, gap_pt, ood_pt, nan_pt], axis=0)
+                with empqp.QpLayer(sol_gap, problem=prob, device="cpu", on_miss="nan", threads=1) as lc, \
+                     empqp.QpLayer(sol_gap, problem=prob, device="cuda", on_miss="nan", threads=1) as lg:
+                    tm_c = torch.tensor(mix, dtype=torch.float64, requires_grad=True)
+                    tm_g = torch.tensor(mix, dtype=torch.float64, device="cuda", requires_grad=True)
+                    zm_c, zm_g = lc(tm_c), lg(tm_g)
+                    z_c_np, z_g_np = zm_c.detach().numpy(), zm_g.detach().cpu().numpy()
+                    np.testing.assert_allclose(z_g_np[:2], z_c_np[:2], atol=1e-11)
+                    self.assertTrue(np.all(np.isnan(z_c_np[2:])) and np.all(np.isnan(z_g_np[2:])))
+                    # Masked loss over valid rows must produce clean finite gradients (0 on rows 2,3)
+                    valid_c = torch.isfinite(zm_c).all(dim=-1)
+                    valid_g = torch.isfinite(zm_g).all(dim=-1)
+                    zm_c[valid_c].sum().backward()
+                    zm_g[valid_g].sum().backward()
+                    np.testing.assert_allclose(tm_g.grad.cpu().numpy(), tm_c.grad.numpy(), atol=1e-11)
+                    np.testing.assert_array_equal(tm_g.grad.cpu().numpy()[2:], np.zeros((2, 2)))
+
+                # 3) OOD still raises under on_miss="raise" (even with problem=prob)
+                with empqp.QpLayer(sol_gap, problem=prob, device="cuda", on_miss="raise", threads=1) as lg:
+                    with self.assertRaises(ValueError):
+                        _ = lg(torch.tensor(ood_pt[None, :], dtype=torch.float64, device="cuda"))
+
+                # 4) Early close of parent sol/prob must not UAF CUDA fallback layer
+                lg_owned = empqp.QpLayer(sol_gap, problem=prob, device="cuda", on_miss="raise", threads=1)
+        finally:
+            prob.close()
+        with lg_owned:
+            z_after = lg_owned(torch.tensor(gap_pt[None, :], dtype=torch.float64, device="cuda"))
+            self.assertTrue(torch.isfinite(z_after).all().item())
+            # Closing fallback evaluator must immediately reflect in `closed` and fail closed in forward().
+            lg_owned._fallback_evaluator.close()
+            self.assertTrue(lg_owned.closed)
+            with self.assertRaises(RuntimeError):
+                _ = lg_owned(torch.tensor(gap_pt[None, :], dtype=torch.float64, device="cuda"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,7 @@
 use std::time::Instant;
 
 use empqp_core::cpu::fmadd;
-use empqp_core::eft::{two_prod, two_sum};
+use empqp_core::eft::{eft_affine_eval, eft_affine_sub, eft_dot, eft_dot_value, two_prod, two_sum};
 use empqp_core::linalg::{pivoted_qr, qr_solve_ls, PivotedQr};
 use empqp_core::types::{
     ExplicitAuxData, ExplicitSolution, MpqpRaw, MpqpRawView, OutputOptions, SolveStatus,
@@ -126,7 +126,13 @@ pub(crate) fn compute_explicit_aux_view_with_deadline(
     if !(output.compute_duals || output.compute_value_fn || output.output_map.is_some()) {
         return Ok(None);
     }
-    if sol.n_regions > 0 && !sol.has_primal_laws() {
+    if let Some(ref om) = output.output_map {
+        om.validate(raw.n).map_err(|_| SolveStatus::InvalidInput)?;
+    }
+    if sol.n_regions == 0 {
+        return Ok(None);
+    }
+    if !sol.has_primal_laws() {
         return Err(SolveStatus::InvalidInput);
     }
 
@@ -177,9 +183,11 @@ pub(crate) fn compute_explicit_aux_view_with_deadline(
         aux.dual_f = Vec::with_capacity(total_active_duals * p);
         aux.dual_g = Vec::with_capacity(total_active_duals);
 
-        let (mut rhs_col, mut res_buf) = (vec![0.0f64; n], vec![0.0f64; n]);
+        let (mut rhs_col, mut res_buf, mut z_c) =
+            (vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]);
         let mut m_scaled = vec![0.0f64; n * k_max];
-        let (mut col_norms, mut lam_tilde, mut corr_buf) = (
+        let (mut col_norms, mut lam_tilde, mut corr_buf, mut lam_c) = (
+            vec![0.0f64; k_max],
             vec![0.0f64; k_max],
             vec![0.0f64; k_max],
             vec![0.0f64; k_max],
@@ -191,7 +199,11 @@ pub(crate) fn compute_explicit_aux_view_with_deadline(
             }
             collect_region_active_rows(raw, sol.region_active_set(r), &mut merged_active);
             let k = merged_active.len();
-            let (fz, gz) = sol.region_law(r).ok_or(SolveStatus::InvalidInput)?;
+            let (fz, _gz) = sol.region_law(r).ok_or(SolveStatus::InvalidInput)?;
+            let theta_c = sol.region_cheb_center(r);
+            if !sol.eval_primal(r, theta_c, &mut z_c) {
+                return Err(SolveStatus::InvalidInput);
+            }
             aux.dual_indices.extend_from_slice(&merged_active);
             if k == 0 {
                 aux.dual_offsets.push(aux.dual_indices.len() as u64);
@@ -202,20 +214,29 @@ pub(crate) fn compute_explicit_aux_view_with_deadline(
             m_slice.fill(0.0);
             for (c, &row_u32) in merged_active.iter().enumerate() {
                 let row = &raw.a[(row_u32 as usize) * n..(row_u32 as usize + 1) * n];
-                let nrm = row.iter().fold(0.0f64, |acc, &v| fmadd(v, v, acc)).sqrt();
+                let nrm = row_l2_norm_safe(row);
                 col_norms[c] = nrm;
-                if nrm > 0.0 {
+                if nrm > 0.0 && nrm.is_finite() {
                     let inv = 1.0 / nrm;
-                    for i in 0..n {
-                        m_slice[i * k + c] = row[i] * inv;
+                    if inv.is_finite() && inv > 0.0 {
+                        for i in 0..n {
+                            m_slice[i * k + c] = row[i] * inv;
+                        }
+                    } else {
+                        for i in 0..n {
+                            m_slice[i * k + c] = row[i] / nrm;
+                        }
                     }
                 }
             }
 
             let qr = pivoted_qr(m_slice, n, k, 1e-12);
+            // Solve exact dual multipliers at the region center `theta_c` (avoiding catastrophic
+            // cancellation at `theta = 0` on strongly off-center domains), then recover `dual_g`.
             for i in 0..n {
                 let h_row = &h_sym[i * n..(i + 1) * n];
-                rhs_col[i] = -(0..n).fold(raw.f[i], |acc, j| fmadd(h_row[j], gz[j], acc));
+                let lin_c = eft_affine_eval(raw.f[i], &raw.f_th[i * p..(i + 1) * p], theta_c);
+                rhs_col[i] = -eft_affine_eval(lin_c, h_row, &z_c);
             }
             solve_dual_qr_refined(
                 &qr,
@@ -228,24 +249,34 @@ pub(crate) fn compute_explicit_aux_view_with_deadline(
                 &mut corr_buf[..k],
             )
             .map_err(|reason| SolveStatus::NumericalError {
-                reason: format!("dual constant solve failed on region {r}: {reason}"),
+                reason: format!("dual center solve failed on region {r}: {reason}"),
             })?;
             for c in 0..k {
-                aux.dual_g.push(if col_norms[c] > 0.0 {
+                lam_c[c] = if col_norms[c] > 0.0 {
                     lam_tilde[c] / col_norms[c]
                 } else {
                     0.0
-                });
+                };
             }
 
             let base_f = aux.dual_f.len();
             aux.dual_f.resize(base_f + k * p, 0.0);
             for t in 0..p {
+                // Fold fixed parameter dimensions (`theta_scale[t] <= 0.0`) into `dual_g`
+                // (consistent with `f_z` and `out_f`, avoiding fixed-dim cancellation).
+                if sol.theta_scale[t] <= 0.0 {
+                    continue;
+                }
                 for i in 0..n {
                     let h_row = &h_sym[i * n..(i + 1) * n];
-                    rhs_col[i] = -(0..n).fold(raw.f_th[i * p + t], |acc, j| {
-                        fmadd(h_row[j], fz[j * p + t], acc)
-                    });
+                    let (mut s_hi, mut s_lo) = (raw.f_th[i * p + t], 0.0f64);
+                    for j in 0..n {
+                        let (pr, er) = two_prod(h_row[j], fz[j * p + t]);
+                        let (sn, q) = two_sum(s_hi, pr);
+                        s_hi = sn;
+                        s_lo += q + er;
+                    }
+                    rhs_col[i] = -(s_hi + s_lo);
                 }
                 solve_dual_qr_refined(
                     &qr,
@@ -268,41 +299,78 @@ pub(crate) fn compute_explicit_aux_view_with_deadline(
                     };
                 }
             }
+            for c in 0..k {
+                let f_row = &aux.dual_f[base_f + c * p..base_f + (c + 1) * p];
+                aux.dual_g.push(eft_affine_sub(lam_c[c], f_row, theta_c));
+            }
             aux.dual_offsets.push(aux.dual_indices.len() as u64);
         }
     }
 
-    // 2. Exact piecewise-quadratic value function.
+    // 2. Exact piecewise-quadratic value function (anchored at `theta_c` with 106-bit EFT).
     if output.compute_value_fn {
         aux.has_value_fn = true;
         aux.val_q = Vec::with_capacity(n_regions * p * p);
         aux.val_c = Vec::with_capacity(n_regions * p);
         aux.val_d = Vec::with_capacity(n_regions);
-        let (mut hf, mut hg, mut q_block) =
-            (vec![0.0f64; n * p], vec![0.0f64; n], vec![0.0f64; p * p]);
+        let (mut hf, mut z_c, mut g_z_c, mut q_block, mut c_block) = (
+            vec![0.0f64; n * p],
+            vec![0.0f64; n],
+            vec![0.0f64; n],
+            vec![0.0f64; p * p],
+            vec![0.0f64; p],
+        );
 
         for r in 0..n_regions {
             if (r & 63) == 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
                 return Err(SolveStatus::TimeLimitReached);
             }
-            let (fz, gz) = sol.region_law(r).ok_or(SolveStatus::InvalidInput)?;
+            let (fz, _gz) = sol.region_law(r).ok_or(SolveStatus::InvalidInput)?;
+            let theta_c = sol.region_cheb_center(r);
+            if !sol.eval_primal(r, theta_c, &mut z_c) {
+                return Err(SolveStatus::InvalidInput);
+            }
             for i in 0..n {
                 let h_row = &h_sym[i * n..(i + 1) * n];
-                hg[i] = (0..n).fold(0.0, |acc, k| fmadd(h_row[k], gz[k], acc));
+                let lin_c = eft_affine_eval(raw.f[i], &raw.f_th[i * p..(i + 1) * p], theta_c);
+                g_z_c[i] = eft_affine_eval(lin_c, h_row, &z_c);
                 for t in 0..p {
-                    hf[i * p + t] = (0..n).fold(0.0, |acc, k| fmadd(h_row[k], fz[k * p + t], acc));
+                    let mut s_hi = 0.0f64;
+                    let mut s_lo = 0.0f64;
+                    for k in 0..n {
+                        let (pr, er) = two_prod(h_row[k], fz[k * p + t]);
+                        let (sn, q) = two_sum(s_hi, pr);
+                        s_hi = sn;
+                        s_lo += q + er;
+                    }
+                    hf[i * p + t] = s_hi + s_lo;
                 }
             }
+            q_block.fill(0.0);
             for a in 0..p {
+                if sol.theta_scale[a] <= 0.0 {
+                    continue;
+                }
                 for b in 0..p {
-                    let mut s = 0.0;
+                    if sol.theta_scale[b] <= 0.0 {
+                        continue;
+                    }
+                    let mut s_hi = 0.0f64;
+                    let mut s_lo = 0.0f64;
                     for i in 0..n {
                         let (f_ia, f_ib) = (fz[i * p + a], fz[i * p + b]);
-                        s = fmadd(f_ia, hf[i * p + b], s);
-                        s = fmadd(f_ia, raw.f_th[i * p + b], s);
-                        s = fmadd(raw.f_th[i * p + a], f_ib, s);
+                        for (u, v) in [
+                            (f_ia, hf[i * p + b]),
+                            (f_ia, raw.f_th[i * p + b]),
+                            (raw.f_th[i * p + a], f_ib),
+                        ] {
+                            let (pr, er) = two_prod(u, v);
+                            let (sn, q) = two_sum(s_hi, pr);
+                            s_hi = sn;
+                            s_lo += q + er;
+                        }
                     }
-                    q_block[a * p + b] = s;
+                    q_block[a * p + b] = s_hi + s_lo;
                 }
             }
             for a in 0..p {
@@ -313,46 +381,137 @@ pub(crate) fn compute_explicit_aux_view_with_deadline(
                 }
             }
             aux.val_q.extend_from_slice(&q_block);
+
+            // Gradient at `theta_c` over free dimensions (fixed dims are folded into `val_d`
+            // and `val_c[free]`, matching `f_z` / `out_f` with zero fixed-dim cancellation).
+            c_block.fill(0.0);
             for a in 0..p {
-                let mut s = 0.0;
-                for i in 0..n {
-                    s = fmadd(fz[i * p + a], hg[i] + raw.f[i], s);
-                    s = fmadd(raw.f_th[i * p + a], gz[i], s);
+                if sol.theta_scale[a] <= 0.0 {
+                    continue;
                 }
-                aux.val_c.push(s);
+                let mut g_hi = 0.0f64;
+                let mut g_lo = 0.0f64;
+                for i in 0..n {
+                    for (u, v) in [(fz[i * p + a], g_z_c[i]), (raw.f_th[i * p + a], z_c[i])] {
+                        let (pr, er) = two_prod(u, v);
+                        let (sn, q) = two_sum(g_hi, pr);
+                        g_hi = sn;
+                        g_lo += q + er;
+                    }
+                }
+                let grad_c_a = g_hi + g_lo;
+                c_block[a] = eft_affine_sub(grad_c_a, &q_block[a * p..(a + 1) * p], theta_c);
             }
-            aux.val_d
-                .push((0..n).fold(0.0, |acc, i| fmadd(gz[i], 0.5 * hg[i] + raw.f[i], acc)));
+            aux.val_c.extend_from_slice(&c_block);
+
+            // Constant term anchored at `theta_c`: d = V*(theta_c) - c^T theta_c - 0.5 theta_c^T Q theta_c.
+            let v_c = raw.eval_objective(&z_c, theta_c);
+            let mut d_hi = v_c;
+            let mut d_lo = 0.0f64;
+            let (lin_hi, lin_lo) = eft_dot(&c_block, theta_c);
+            let (s1, e1) = two_sum(d_hi, -lin_hi);
+            d_hi = s1;
+            d_lo += e1 - lin_lo;
+            for a in 0..p {
+                let (qt_hi, qt_lo) = eft_dot(&q_block[a * p..(a + 1) * p], theta_c);
+                let (p_hi, p_lo) = two_prod(-0.5 * theta_c[a], qt_hi);
+                let (s2, e2) = two_sum(d_hi, p_hi);
+                d_hi = s2;
+                d_lo += e2 + p_lo + (-0.5 * theta_c[a]) * qt_lo;
+            }
+            aux.val_d.push(if !d_hi.is_finite() {
+                d_hi
+            } else {
+                d_hi + d_lo
+            });
         }
     }
 
-    // 3. Projected linear output map: y*(theta) = (C F_r) theta + (C g_r + d)
+    // 3. Projected linear output map: y*(theta) = (C F_r) theta + (C g_r + d), anchored at `theta_c`.
     if let Some(ref om) = output.output_map {
-        om.validate(n).map_err(|_| SolveStatus::InvalidInput)?;
         let ny = om.ny;
         aux.has_output_map = true;
         aux.ny = ny;
         aux.out_f = Vec::with_capacity(n_regions * ny * p);
         aux.out_g = Vec::with_capacity(n_regions * ny);
+        let mut z_c = vec![0.0f64; n];
+        let mut fz_col = vec![0.0f64; n];
 
         for r in 0..n_regions {
             if (r & 63) == 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
                 return Err(SolveStatus::TimeLimitReached);
             }
-            let (fz, gz) = sol.region_law(r).ok_or(SolveStatus::InvalidInput)?;
+            let (fz, _gz) = sol.region_law(r).ok_or(SolveStatus::InvalidInput)?;
+            let theta_c = sol.region_cheb_center(r);
+            if !sol.eval_primal(r, theta_c, &mut z_c) {
+                return Err(SolveStatus::InvalidInput);
+            }
             for row in 0..ny {
                 let c_row = &om.c[row * n..(row + 1) * n];
-                aux.out_g
-                    .push((0..n).fold(om.d[row], |acc, k| fmadd(c_row[k], gz[k], acc)));
+                let base_f = aux.out_f.len();
                 for t in 0..p {
-                    aux.out_f
-                        .push((0..n).fold(0.0, |acc, k| fmadd(c_row[k], fz[k * p + t], acc)));
+                    for k in 0..n {
+                        fz_col[k] = fz[k * p + t];
+                    }
+                    aux.out_f.push(eft_dot_value(c_row, &fz_col));
                 }
+                let y_c = eft_affine_eval(om.d[row], c_row, &z_c);
+                aux.out_g.push(eft_affine_sub(
+                    y_c,
+                    &aux.out_f[base_f..base_f + p],
+                    theta_c,
+                ));
             }
         }
     }
 
+    if aux.has_duals
+        && (aux.dual_f.iter().any(|v| !v.is_finite()) || aux.dual_g.iter().any(|v| !v.is_finite()))
+    {
+        return Err(SolveStatus::NumericalError {
+            reason: "non-finite dual law coefficient during auxiliary synthesis".to_string(),
+        });
+    }
+    if aux.has_value_fn
+        && (aux.val_q.iter().any(|v| !v.is_finite())
+            || aux.val_c.iter().any(|v| !v.is_finite())
+            || aux.val_d.iter().any(|v| !v.is_finite()))
+    {
+        return Err(SolveStatus::NumericalError {
+            reason: "non-finite value-function coefficient during auxiliary synthesis".to_string(),
+        });
+    }
+    if aux.has_output_map
+        && (aux.out_f.iter().any(|v| !v.is_finite()) || aux.out_g.iter().any(|v| !v.is_finite()))
+    {
+        return Err(SolveStatus::NumericalError {
+            reason: "non-finite output-map coefficient during auxiliary synthesis".to_string(),
+        });
+    }
+
     Ok(Some(aux))
+}
+
+fn row_l2_norm_safe(v: &[f64]) -> f64 {
+    let mut mx = 0.0f64;
+    for &x in v {
+        let ax = x.abs();
+        if !ax.is_finite() {
+            return f64::INFINITY;
+        }
+        if ax > mx {
+            mx = ax;
+        }
+    }
+    if mx == 0.0 {
+        return 0.0;
+    }
+    let mut s = 0.0f64;
+    for &x in v {
+        let r = x / mx;
+        s = fmadd(r, r, s);
+    }
+    mx * s.sqrt()
 }
 
 fn eft_rect_residual(

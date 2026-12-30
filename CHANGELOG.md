@@ -2,6 +2,19 @@
 
 All notable changes to **empQP** are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-31
+
+### Fixed
+- **CUDA `QpLayer(sol, problem=prob)` online fallback parity:** `QpLayer` on CUDA now attaches a CPU `OnlineSolver` fallback when `problem` is provided, recovering exact solutions and analytical Jacobians on uncovered explicit gaps (1D/2D, `float32`/`float64`, masked `on_miss="nan"` gradients) with thread-safe `close()` ordering and `closed` state checks.
+- **Verifier `output_map` and off-center numerical precision:**
+  - `prob.verify(sol)` (and `VerifyConfig::expected_output_map`) now mathematically verifies projected output-map dimensions, center values, and scaled slopes whenever both `prob` and `sol` carry an `output_map` (preserving `.mpqpbin` reload compatibility).
+  - Upgraded `ExplicitSolution::eval_primal`, `ExplicitAuxData::eval_value`/`eval_output`, `MpqpRawView::eval_objective`, `verify_kkt_orig_view_ws`, `aux_data.rs`, and `empqp-verify` value-function checks to center-anchored 106-bit EFT with fixed-dimension folding, overflow-safe column norms, explicit `val_q` symmetry checks, reference-bounded tolerances, and coordinate-quantization-aware `r_check` bounds. Fixes false verification failures on extreme off-center domains (e.g. `[1e6, 1e6 + 1e-2]`), large fixed parameters (`1e9`–`1e12`), and high-cancellation Hessians (`1e11`–`1e12`).
+  - Zero-region solutions (`n_regions == 0`) no longer set contradictory `has_duals`/`has_value_fn`/`has_output_map` flags (`aux_flags == 0` consistently, while still rejecting invalid `output_map` inputs).
+- **Visualization & Python ergonomics:**
+  - `empqp.viz` skips `Poly3DCollection`/`Line3DCollection` ragged-face autolimiting on Matplotlib 3.9.1–3.11 (`autolim=False`, while remaining compatible with Matplotlib 3.7–3.9.0 and proxy axes), eliminating intermittent `RuntimeWarning: overflow encountered in scalar subtract` in 3D plots.
+  - Added `LinearMpc.param_names` property and module `__dir__()` on `empqp` and `empqp.torch_layer` so lazily imported `QpLayer` appears in `dir()` and IDE completion without importing PyTorch.
+- **Documentation & C header accuracy:** Fixed `OnlineSolveResult`, `OnlineBatchResult`, `HybridSingleResult`, and `HybridBatchResult` field names in the Python API reference; documented `ref_domain_min`/`ref_domain_max` for `C_ref` tracking, `wcet.flash_bytes_total` table-payload scope, `sol.eval` miss status checks, and `EmpqpSolveConfigEx.radius` (`>= 1e-10`) / `EMPQP_SINK_BOUNDARY` handle ownership in `empqp.h` and the C API reference.
+
 ## [1.0.2] - 2026-12-30
 
 ### Fixed
@@ -49,6 +62,7 @@ Initial public release of **empQP**, licensed under the MIT + NO CLAUDE License 
   - Thread-safe C99 ABI (`include/empqp.h`) with CMake and `pkg-config` integration, standalone `empqp-cli`, bilingual documentation, runnable examples, and executed interactive notebooks.
   - Companion benchmark suite [`empqp-bench v1.0`](https://github.com/lixc21/empqp-bench) (206 problems: 192 Core including 15 Online + 14 Frontier).
 
+[1.0.3]: https://github.com/lixc21/empqp/releases/tag/v1.0.3
 [1.0.2]: https://github.com/lixc21/empqp/releases/tag/v1.0.2
 [1.0.1]: https://github.com/lixc21/empqp/releases/tag/v1.0.1
 [1.0.0]: https://github.com/lixc21/empqp/releases/tag/v1.0.0

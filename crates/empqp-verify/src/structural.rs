@@ -397,8 +397,10 @@ fn validate_aux_data(
             //   3) Normalized symmetric Hessian s_i s_j Q_R[i,j] == s_i s_j (F_z^T H F_z + F_z^T F_th + F_th^T F_z)[i,j].
             let n = raw.n;
             let mut z = vec![0.0f64; n];
+            let mut h_row = vec![0.0f64; n];
             let mut g_z_c = vec![0.0f64; n];
             let mut hf = vec![0.0f64; n * p];
+            let mut c_free_bound = vec![0.0f64; p];
             let pp = p * p;
             for r in 0..nr {
                 let theta_c = sol.region_cheb_center(r);
@@ -411,70 +413,156 @@ fn validate_aux_data(
                 let Some(v_aux) = aux.eval_value(r, theta_c) else {
                     continue;
                 };
+                let q_mat = &aux.val_q[r * pp..(r + 1) * pp];
+                let c_vec = &aux.val_c[r * p..(r + 1) * p];
                 let v_ref = raw.eval_objective(&z, theta_c);
-                let diff = (v_aux - v_ref).abs();
-                let tol = 1e-8 * (1.0 + v_ref.abs());
-                if !diff.is_finite() || diff > tol {
-                    report.kkt_failures += 1;
-                    report.push_reason(
-                        format!(
-                            "[aux] region {r} value_fn mismatch at center: aux={v_aux:.6e} vs raw={v_ref:.6e} (diff={diff:.3e})"
-                        ),
-                        cap,
-                    );
+
+                // 1) Explicit symmetry check over all (i, j) so anti-symmetric off-diagonal noise
+                //    can never cancel in `eval_value` while inflating tolerances.
+                let mut bad_poly = false;
+                'sym_check: for i in 0..p {
+                    for j in (i + 1)..p {
+                        let q_ij = q_mat[i * p + j];
+                        let q_ji = q_mat[j * p + i];
+                        let q_sym = 0.5 * q_ij + 0.5 * q_ji;
+                        let asym = (q_ij - q_ji).abs();
+                        let asym_tol = 1e-12 * (1.0 + q_sym.abs());
+                        if !asym.is_finite() || !asym_tol.is_finite() || asym > asym_tol {
+                            report.kkt_failures += 1;
+                            report.push_reason(
+                                format!(
+                                    "[aux] region {r} value_fn Hessian asymmetry at ({i},{j}): |Q_ij - Q_ji|={asym:.3e} > tol={asym_tol:.3e}"
+                                ),
+                                cap,
+                            );
+                            bad_poly = true;
+                            break 'sym_check;
+                        }
+                    }
+                }
+                if bad_poly {
                     continue;
                 }
 
-                // Compute g_z_c = H z_c + f + F_th theta_c and hf = H F_z.
+                // 2) Compute g_z_c = H z_c + f + F_th theta_c and hf = H F_z using 106-bit EFT
+                //    (matching `aux_data.rs` on high-cancellation Hessians).
                 for i in 0..n {
-                    let mut acc = eft_affine_eval(raw.f[i], &raw.f_th[i * p..(i + 1) * p], theta_c);
                     for k in 0..n {
-                        acc = empqp_core::cpu::fmadd(raw.h_sym(i, k), z[k], acc);
+                        h_row[k] = raw.h_sym(i, k);
                     }
-                    g_z_c[i] = acc;
+                    let lin_c = eft_affine_eval(raw.f[i], &raw.f_th[i * p..(i + 1) * p], theta_c);
+                    g_z_c[i] = eft_affine_eval(lin_c, &h_row, &z);
                     for j in 0..p {
-                        let mut s = 0.0f64;
+                        let mut s_hi = 0.0f64;
+                        let mut s_lo = 0.0f64;
                         for k in 0..n {
-                            s = empqp_core::cpu::fmadd(raw.h_sym(i, k), f_z[k * p + j], s);
+                            let (pr, er) = empqp_core::eft::two_prod(h_row[k], f_z[k * p + j]);
+                            let (sn, q) = empqp_core::eft::two_sum(s_hi, pr);
+                            s_hi = sn;
+                            s_lo += q + er;
                         }
-                        hf[i * p + j] = s;
+                        hf[i * p + j] = if !s_hi.is_finite() { s_hi } else { s_hi + s_lo };
                     }
                 }
 
-                let q_mat = &aux.val_q[r * pp..(r + 1) * pp];
-                let c_vec = &aux.val_c[r * p..(r + 1) * p];
-                let mut bad_poly = false;
+                // 3) Verify normalized symmetric Hessian on all free (i, j) pairs first.
+                'hess_check: for i in 0..p {
+                    let si = sol.theta_scale[i];
+                    if si <= 0.0 {
+                        continue;
+                    }
+                    for j in i..p {
+                        let sj = sol.theta_scale[j];
+                        if sj <= 0.0 {
+                            continue;
+                        }
+                        let q_aux = 0.5 * q_mat[i * p + j] + 0.5 * q_mat[j * p + i];
+                        let q_aux_scaled = (q_aux * si) * sj;
+                        let mut q_hi = 0.0f64;
+                        let mut q_lo = 0.0f64;
+                        let mut q_abs_scaled = 0.0f64;
+                        for k in 0..n {
+                            let fi_s = f_z[k * p + i] * si;
+                            let fj_s = f_z[k * p + j] * sj;
+                            let hfj_s = hf[k * p + j] * sj;
+                            let fthi_s = raw.f_th[k * p + i] * si;
+                            let fthj_s = raw.f_th[k * p + j] * sj;
+                            for (u, v) in [(fi_s, hfj_s), (fi_s, fthj_s), (fthi_s, fj_s)] {
+                                let (pr, er) = empqp_core::eft::two_prod(u, v);
+                                let (sn, q) = empqp_core::eft::two_sum(q_hi, pr);
+                                q_hi = sn;
+                                q_lo += q + er;
+                                q_abs_scaled =
+                                    empqp_core::cpu::fmadd(u.abs(), v.abs(), q_abs_scaled);
+                            }
+                        }
+                        let q_ref_scaled = if !q_hi.is_finite() { q_hi } else { q_hi + q_lo };
+                        let q_diff = (q_aux_scaled - q_ref_scaled).abs();
+                        let q_tol = 1e-7 * (1.0 + q_ref_scaled.abs() + q_abs_scaled);
+                        if !q_diff.is_finite() || !q_tol.is_finite() || q_diff > q_tol {
+                            report.kkt_failures += 1;
+                            report.push_reason(
+                                format!(
+                                    "[aux] region {r} value_fn Hessian mismatch at ({i},{j}): diff={q_diff:.3e} > tol={q_tol:.3e}"
+                                ),
+                                cap,
+                            );
+                            bad_poly = true;
+                            break 'hess_check;
+                        }
+                    }
+                }
+                if bad_poly {
+                    continue;
+                }
 
+                // 4) Verify normalized gradient on all free dimensions and record reference-based
+                //    bounds `c_free_bound[j]` for the final center-value quantization floor.
+                c_free_bound.fill(0.0);
                 for j in 0..p {
                     let sj = sol.theta_scale[j];
                     if sj <= 0.0 {
                         continue;
                     }
                     let (mut g_hi, mut g_lo) = (c_vec[j], 0.0f64);
-                    let mut grad_aux_abs = c_vec[j].abs();
+                    let mut free_grad_abs = 0.0f64;
                     for k in 0..p {
-                        let q_sym = 0.5 * (q_mat[j * p + k] + q_mat[k * p + j]);
+                        let q_sym = 0.5 * q_mat[j * p + k] + 0.5 * q_mat[k * p + j];
                         let (pr, er) = empqp_core::eft::two_prod(q_sym, theta_c[k]);
                         let (su, qu) = empqp_core::eft::two_sum(g_hi, pr);
                         g_hi = su;
                         g_lo += qu + er;
-                        grad_aux_abs =
-                            empqp_core::cpu::fmadd(q_sym.abs(), theta_c[k].abs(), grad_aux_abs);
+                        if sol.theta_scale[k] > 0.0 {
+                            free_grad_abs = empqp_core::cpu::fmadd(
+                                q_sym.abs(),
+                                theta_c[k].abs(),
+                                free_grad_abs,
+                            );
+                        }
                     }
-                    let grad_aux = g_hi + g_lo;
-                    let mut grad_ref = 0.0f64;
+                    let grad_aux = if !g_hi.is_finite() { g_hi } else { g_hi + g_lo };
+                    let mut gr_hi = 0.0f64;
+                    let mut gr_lo = 0.0f64;
                     let mut grad_abs = 0.0f64;
                     for i in 0..n {
                         let fz_ij = f_z[i * p + j];
                         let fth_ij = raw.f_th[i * p + j];
-                        grad_ref = empqp_core::cpu::fmadd(fz_ij, g_z_c[i], grad_ref);
-                        grad_ref = empqp_core::cpu::fmadd(fth_ij, z[i], grad_ref);
-                        grad_abs = empqp_core::cpu::fmadd(fz_ij.abs(), g_z_c[i].abs(), grad_abs);
-                        grad_abs = empqp_core::cpu::fmadd(fth_ij.abs(), z[i].abs(), grad_abs);
+                        for (u, v) in [(fz_ij, g_z_c[i]), (fth_ij, z[i])] {
+                            let (pr, er) = empqp_core::eft::two_prod(u, v);
+                            let (sn, q) = empqp_core::eft::two_sum(gr_hi, pr);
+                            gr_hi = sn;
+                            gr_lo += q + er;
+                            grad_abs = empqp_core::cpu::fmadd(u.abs(), v.abs(), grad_abs);
+                        }
                     }
+                    let grad_ref = if !gr_hi.is_finite() { gr_hi } else { gr_hi + gr_lo };
+                    let c_bound_j = grad_ref.abs() + free_grad_abs;
+                    c_free_bound[j] = c_bound_j;
+                    let c_j_capped = c_vec[j].abs().min(c_bound_j);
+                    let grad_aux_abs = c_j_capped + free_grad_abs;
                     let g_diff = ((grad_aux - grad_ref) * sj).abs();
                     let g_tol = 1e-7 * (1.0 + (grad_ref * sj).abs() + grad_abs * sj + v_ref.abs())
-                        + 1e-11 * grad_aux_abs * sj;
+                        + 4.0 * f64::EPSILON * grad_aux_abs * sj;
                     if !g_diff.is_finite() || !g_tol.is_finite() || g_diff > g_tol {
                         report.kkt_failures += 1;
                         report.push_reason(
@@ -491,50 +579,39 @@ fn validate_aux_data(
                     continue;
                 }
 
+                // 5) Verify center value using strictly verified free-dimension bounds (immune to
+                //    anti-symmetric `val_q` or fixed-dimension `val_q[free, fixed]` tolerance inflation).
+                let mut free_poly_abs = 0.0f64;
                 for i in 0..p {
-                    let si = sol.theta_scale[i];
-                    if si <= 0.0 {
+                    if sol.theta_scale[i] <= 0.0 {
                         continue;
                     }
-                    for j in i..p {
-                        let sj = sol.theta_scale[j];
-                        if sj <= 0.0 {
+                    let c_i_capped = c_vec[i].abs().min(c_free_bound[i]);
+                    free_poly_abs =
+                        empqp_core::cpu::fmadd(c_i_capped, theta_c[i].abs(), free_poly_abs);
+                    let mut qt_abs = 0.0f64;
+                    for j in 0..p {
+                        if sol.theta_scale[j] <= 0.0 {
                             continue;
                         }
-                        let q_aux = 0.5 * (q_mat[i * p + j] + q_mat[j * p + i]);
-                        let mut q_ref = 0.0f64;
-                        let mut q_abs = 0.0f64;
-                        for k in 0..n {
-                            let fi = f_z[k * p + i];
-                            let fj = f_z[k * p + j];
-                            let hfj = hf[k * p + j];
-                            let fthi = raw.f_th[k * p + i];
-                            let fthj = raw.f_th[k * p + j];
-                            q_ref = empqp_core::cpu::fmadd(fi, hfj, q_ref);
-                            q_ref = empqp_core::cpu::fmadd(fi, fthj, q_ref);
-                            q_ref = empqp_core::cpu::fmadd(fthi, fj, q_ref);
-                            q_abs = empqp_core::cpu::fmadd(fi.abs(), hfj.abs(), q_abs);
-                            q_abs = empqp_core::cpu::fmadd(fi.abs(), fthj.abs(), q_abs);
-                            q_abs = empqp_core::cpu::fmadd(fthi.abs(), fj.abs(), q_abs);
-                        }
-                        let scale_ij = si * sj;
-                        let q_diff = ((q_aux - q_ref) * scale_ij).abs();
-                        let q_tol = 1e-7 * (1.0 + (q_ref * scale_ij).abs() + q_abs * scale_ij);
-                        if !q_diff.is_finite() || q_diff > q_tol {
-                            report.kkt_failures += 1;
-                            report.push_reason(
-                                format!(
-                                    "[aux] region {r} value_fn Hessian mismatch at ({i},{j}): diff={q_diff:.3e} > tol={q_tol:.3e}"
-                                ),
-                                cap,
-                            );
-                            bad_poly = true;
-                            break;
-                        }
+                        let q_sym = 0.5 * q_mat[i * p + j] + 0.5 * q_mat[j * p + i];
+                        qt_abs = empqp_core::cpu::fmadd(q_sym.abs(), theta_c[j].abs(), qt_abs);
                     }
-                    if bad_poly {
-                        break;
-                    }
+                    free_poly_abs =
+                        empqp_core::cpu::fmadd(0.5 * theta_c[i].abs(), qt_abs, free_poly_abs);
+                }
+                let val_d_capped = aux.val_d[r].abs().min(v_ref.abs() + free_poly_abs);
+                let val_aux_abs = val_d_capped + free_poly_abs;
+                let diff = (v_aux - v_ref).abs();
+                let tol = 1e-8 * (1.0 + v_ref.abs()) + 4.0 * f64::EPSILON * val_aux_abs;
+                if !diff.is_finite() || !tol.is_finite() || diff > tol {
+                    report.kkt_failures += 1;
+                    report.push_reason(
+                        format!(
+                            "[aux] region {r} value_fn mismatch at center: aux={v_aux:.6e} vs raw={v_ref:.6e} (diff={diff:.3e})"
+                        ),
+                        cap,
+                    );
                 }
             }
         }
@@ -569,6 +646,106 @@ fn validate_aux_data(
                     cap,
                     "non-finite value in aux out_f or out_g".to_string(),
                 );
+            } else if let Some(ref om) = config.expected_output_map {
+                if let Err(msg) = om.validate(raw.n) {
+                    record_aux_err(report, cap, format!("invalid expected output_map: {msg}"));
+                } else if om.ny != ny {
+                    record_aux_err(
+                        report,
+                        cap,
+                        format!(
+                            "output_map dimension mismatch: solution ny={ny} vs problem ny={}",
+                            om.ny
+                        ),
+                    );
+                } else if report.structural_errors == 0 && sol.has_primal_laws() {
+                    let n = raw.n;
+                    let mut z = vec![0.0f64; n];
+                    for r in 0..nr {
+                        let theta_c = sol.region_cheb_center(r);
+                        let Some((f_z, _g_z)) = sol.region_law(r) else {
+                            continue;
+                        };
+                        if !sol.eval_primal(r, theta_c, &mut z) {
+                            continue;
+                        }
+                        'row_loop: for row in 0..ny {
+                            let c_row = &om.c[row * n..(row + 1) * n];
+                            let out_idx = r * ny + row;
+                            let out_f_row = &aux.out_f[out_idx * p..(out_idx + 1) * p];
+                            let out_g_val = aux.out_g[out_idx];
+
+                            let y_aux = eft_affine_eval(out_g_val, out_f_row, theta_c);
+                            let y_ref = eft_affine_eval(om.d[row], c_row, &z);
+                            let mut y_ref_abs = om.d[row].abs();
+                            for k in 0..n {
+                                y_ref_abs =
+                                    empqp_core::cpu::fmadd(c_row[k].abs(), z[k].abs(), y_ref_abs);
+                            }
+                            let mut free_y_abs = 0.0f64;
+                            for j in 0..p {
+                                if sol.theta_scale[j] <= 0.0 {
+                                    continue;
+                                }
+                                free_y_abs = empqp_core::cpu::fmadd(
+                                    out_f_row[j].abs(),
+                                    theta_c[j].abs(),
+                                    free_y_abs,
+                                );
+                            }
+                            let out_g_capped = out_g_val.abs().min(y_ref.abs() + free_y_abs);
+                            let y_aux_abs = out_g_capped + free_y_abs;
+                            let y_diff = (y_aux - y_ref).abs();
+                            let y_tol = 1e-8 * (1.0 + y_ref.abs() + y_ref_abs)
+                                + 4.0 * f64::EPSILON * y_aux_abs;
+                            if !y_diff.is_finite() || !y_tol.is_finite() || y_diff > y_tol {
+                                report.kkt_failures += 1;
+                                report.push_reason(
+                                    format!(
+                                        "[aux] region {r} output_map mismatch at center row {row}: aux={y_aux:.6e} vs ref={y_ref:.6e} (diff={y_diff:.3e})"
+                                    ),
+                                    cap,
+                                );
+                                break 'row_loop;
+                            }
+
+                            for j in 0..p {
+                                let sj = sol.theta_scale[j];
+                                if sj <= 0.0 {
+                                    continue;
+                                }
+                                let mut f_hi = 0.0f64;
+                                let mut f_lo = 0.0f64;
+                                let mut f_abs = 0.0f64;
+                                for k in 0..n {
+                                    let fz_kj = f_z[k * p + j];
+                                    let (pr, er) = empqp_core::eft::two_prod(c_row[k], fz_kj);
+                                    let (sn, q) = empqp_core::eft::two_sum(f_hi, pr);
+                                    f_hi = sn;
+                                    f_lo += q + er;
+                                    f_abs = empqp_core::cpu::fmadd(
+                                        c_row[k].abs(),
+                                        fz_kj.abs(),
+                                        f_abs,
+                                    );
+                                }
+                                let f_ref = f_hi + f_lo;
+                                let f_diff = ((out_f_row[j] - f_ref) * sj).abs();
+                                let f_tol = 1e-7 * (1.0 + (f_ref * sj).abs() + f_abs * sj);
+                                if !f_diff.is_finite() || !f_tol.is_finite() || f_diff > f_tol {
+                                    report.kkt_failures += 1;
+                                    report.push_reason(
+                                        format!(
+                                            "[aux] region {r} output_map slope mismatch at ({row},{j}): diff={f_diff:.3e} > tol={f_tol:.3e}"
+                                        ),
+                                        cap,
+                                    );
+                                    break 'row_loop;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

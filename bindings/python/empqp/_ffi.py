@@ -1104,7 +1104,7 @@ class OnlineSolveResult:
 
 @dataclass(frozen=True)
 class CodegenReport:
-    """Static Flash (`.rodata`), Stack RAM, and worst-case FLOP report for emitted C99."""
+    """Table-payload Flash estimate (excluding compiler `.rodata` padding & `.text`), Stack RAM, and worst-case FLOP report for emitted C99."""
 
     index_mode: CodegenIndexMode
     flash_bytes_total: int

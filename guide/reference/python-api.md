@@ -5,7 +5,7 @@ The `empqp` Python package wraps `libempqp_ffi` (and optional `empqp-cuda`) via 
 ```python
 import empqp
 
-empqp.__version__          # "1.0.2" (package release version)
+empqp.__version__          # "1.0.3" (package release version)
 empqp.abi_version()        # 0x00010001 (C ABI v1.1; versioned independently of package)
 empqp.is_cuda_available()  # True when empqp-cuda and a CUDA GPU are present
 empqp.REGION_NONE          # 0xFFFFFFFF (sentinel when no explicit region matched)
@@ -76,7 +76,7 @@ sol, stats = prob.solve(
 | `verify` | `False` | Run independent gap/overlap/KKT ($\le 10^{-9}$) audit after `SOLVED`. |
 | `raise_on_status` | `True` | Raise `EmpqpError` on non-`SOLVED` status (`stats` attached on `err.stats`). |
 
-**Key `SolveStats` fields:** `solve_status`, `problem_class`, `n_regions`, `n_halfspaces`, `verify_status`, `verify_passed`, `max_kkt_residual`, `solve_time_secs`, `min_radius_norm`, `max_radius_norm`, `n_thin_traversed`, `n_ambiguous_radius_kept`, `n_ambiguous_radius_thin`, `status_reason`, `sink_bytes`, and Lipschitz fields (`lipschitz_spectral_norm`, `lipschitz_frobenius_norm`, `lipschitz_l1_norm`, `lipschitz_linf_norm`, `lipschitz_worst_region`, `lipschitz_worst_center`, `lipschitz_worst_active_set`).
+**Key `SolveStats` fields:** `solve_status`, `problem_class` (reflects convexity on the equality nullspace $\ker(A_{\text{eq}})$), `n_regions`, `n_halfspaces`, `verify_status`, `verify_passed`, `max_kkt_residual`, `solve_time_secs`, `min_radius_norm`, `max_radius_norm`, `n_thin_traversed`, `n_ambiguous_radius_kept`, `n_ambiguous_radius_thin`, `status_reason`, `sink_bytes`, and Lipschitz fields (`lipschitz_spectral_norm`, `lipschitz_frobenius_norm`, `lipschitz_l1_norm`, `lipschitz_linf_norm`, `lipschitz_worst_region`, `lipschitz_worst_center`, `lipschitz_worst_active_set`; `0.0` / `None` outside `SinkMode.LIPSCHITZ`).
 
 ### Verification & Cross-Solver Audit
 
@@ -94,7 +94,7 @@ sol, stats = prob.solve(
 - **`.mpqpbin` + CLI Lipschitz:** `.mpqpbin` does not store `output_map`; pass `--lip-rows 0,...` when running CLI `--sink lipschitz` on saved MPC files.
 - **`on_region` callback:** Receives a deep-copied `RegionView(region_idx, active_set, a_orig, b_orig, cheb_center_orig, cheb_radius_norm, f_z, g_z, flags)`. Returning `False` (or `np.bool_(False)`) stops cleanly with `SolveStatus.REGION_LIMIT` and does **not** raise even if `raise_on_status=True` (unlike `max_regions`). Calling `prob.close()` or `prob.set_output_map(...)` inside the callback raises `RuntimeError`.
 - **`set_output_map` thread safety:** Protected by an exclusive lock on the handle; safe to call concurrently with read-only operations on other threads.
-- **`verify` coverage:** Holes with normalized Chebyshev radius $< \text{sol.min\_norm\_radius}$ are intentionally exempted.
+- **`verify` coverage & `output_map`:** Holes with normalized Chebyshev radius $< \text{sol.min\_norm\_radius}$ are intentionally exempted. When both `prob` and `sol` carry an `output_map`, `verify()` checks output dimension `ny` and exact projected laws across all regions (after reloading a `.mpqpbin`, call `prob.set_output_map(...)` first if you also want output-map verification).
 
 </details>
 
@@ -108,7 +108,7 @@ sol, stats = prob.solve(
 sol = empqp.Solution.load("sol.empqpsol")
 sol.save("sol.empqpsol")
 
-res1 = sol.eval(theta_1d)                                    # SingleEvalResult(z, region_id, status)
+res1 = sol.eval(theta_1d)                                    # SingleEvalResult(z, region_id, status); check status == EvalStatus.HIT_EXPLICIT (misses zero z)
 resB = sol.eval(thetas_2d, threads=4, return_jacobian=True)  # BatchEvalResult(z, region_ids, status, fz_jacobian)
 ```
 
@@ -180,7 +180,7 @@ gen = sol.generate_c99(
 
 - **Tuning kwargs:** `emit_static_asserts=True`, `tol_override=None`, `law_dedup_tol=None` (default `1e-9`), `inline_node_limit=None` (`0` forces table loop; default `128`), `fast_bst_max_nodes=0`, `max_bvh_leaf_size=0`, `ohdd_max_leaf=0`, `ohdd_max_depth=0`, `ohdd_max_nodes=0`, `ohdd_enable_dag=False`, `ohdd_max_dual=0`, `ohdd_eps_frag=0.0`.
 - **Law deduplication & `_locate`:** In `fast_bst`, regions sharing an identical projected law within `law_dedup_tol` merge; `_locate` / `region_id_out` returns the canonical representative region ID of the unique law (always valid for `_eval_region`).
-- **Flash estimate & `clip_prune_saturated`:** Table mode reports exact `.rodata` lookup tables (excluding the small fixed `.text` kernel); inline mode (`fast_bst_is_inlined=True`) includes a conservative `-Os`-calibrated `.text` branch+literal estimate (`-O3` unrolling/alignment produces larger `.text`). `clip_prune_saturated=True` is all-or-nothing LP certification: generation fails cleanly if any pruned candidate cannot be LP-certified equivalent under extrapolation.
+- **Flash estimate & `clip_prune_saturated`:** `wcet.flash_bytes_total` estimates lookup-table payload bytes (excluding compiler `.rodata` alignment padding and `.text` kernel code; check your target linker `.map` for final Flash). Inline mode (`fast_bst_is_inlined=True`) adds a conservative `-Os`-calibrated branch+literal estimate. `clip_prune_saturated=True` is all-or-nothing LP certification: generation fails cleanly if any pruned candidate cannot be LP-certified equivalent under extrapolation.
 - **Pure `scalar="f32"` on stiff partitions:** Single-precision `float` ($\varepsilon_{\text{f32}} \approx 1.2 \times 10^{-7}$) is accurate on well-conditioned 1D–5D controllers, but on stiff partitions with thin regions ($r_{\min} \lesssim 10^{-5}$) and high-gain laws ($\|F\| \cdot \text{scale} \sim 10^5$–$10^6$), pure `f32` compute can suffer cancellation or `THIN` ($10^{-5}$) misrouting; use `scalar="f64"` or mixed `scalar="f64", storage_scalar="f32"` (half Flash, `~1e-5` accuracy) together with `output_clip`.
 - **Output rows & domain:** Always exports primal rows $z^*$ (`u_indices` or all $n$), not `output_map` $y^*$. `clamp_domain` clamps to the axis box `[lb_th, ub_th]` (not $G_\theta \theta \le h_\theta$) across `_eval`, `_eval_fast`, `_eval_with_jacobian`, and `_eval_region`.
 - **Overflow, NULL & compiler flags:** Intermediate non-finite overflow is caught **before** `output_clip` (returns `OUT_OF_DOMAIN`, zero-fills `u_out`). `theta == NULL` returns `EMPQP_CG_ERR_NULL (-1)` and zero-fills `u_out`. Do **not** compile generated C99 with `-ffast-math`/`-Ofast` (use `-O2`/`-O3`).
@@ -262,7 +262,7 @@ with empqp.QpLayer(sol, problem=None, device="auto", on_miss="raise", threads=1)
 z_star = empqp.torch_eval(sol, theta, device="auto", on_miss="raise", threads=1, prev_regions=None)
 ```
 
-- **`problem` & output vector:** Passing `problem=prob` enables `FallbackPolicy.ONLINE` on interior misses (`problem=None` uses `EXPLICIT_ONLY`). `QpLayer` always outputs the full primal vector $z^*(\theta)$ (slice `z[..., :m_u]` for $u_0^*$).
+- **`problem` & output vector:** Passing `problem=prob` enables `FallbackPolicy.ONLINE` on interior explicit misses (`problem=None` uses `EXPLICIT_ONLY`); on CUDA, explicit lookup uses `CudaParetoTable`'s `~1e-8` boundary tolerance (whereas CPU tightens explicit hits to `1e-12` to also catch sub-`1e-8` skipped thin slits). `QpLayer` always outputs the full primal vector $z^*(\theta)$ (slice `z[..., :m_u]` for $u_0^*$).
 - **`on_miss`:** `"raise"` (default), `"nan"`, or `"zero"`. Under `on_miss="nan"`, masked losses (`grad_z == 0` on missed rows) produce clean zero gradients without `0 * NaN` poisoning, while unmasked non-zero gradients still propagate `NaN`.
 - **Direct CUDA (`pip install "empqp[cuda]"`):**
   - `CudaParetoTable` ($p \le 32, n \le 32, |W_r| \le 64$): `from_solution` / `from_files` → `eval_numpy`, `eval_torch`, `eval_torch_differentiable`.
@@ -318,9 +318,9 @@ z_star = empqp.torch_eval(sol, theta, device="auto", on_miss="raise", threads=1,
 | `CertTreeReport` | `total_leaves`, `certified_leaves`, `all_certified`, `certified_max_iters`, `certified_max_flops`, `max_depth`, `unique_factors`, `memory_bytes`, `build_secs` |
 | `CertSingleResult` | `z`, `ok`, `used_fallback`, `certified_leaf`, `leaf_id`, `iters`, `actual_flops`, `kkt_res` |
 | `CertBatchResult` | `z`, `n_queries`, `n_ok`, `n_fallbacks`, `n_certified_leaf_hits`, `max_iters`, `max_actual_flops`, `max_kkt_res`, `budget_violations` |
-| `HybridSingleResult` | `z`, `region_id`, `path`, `status`, `iters`, `objective`, `kkt_residual` |
-| `HybridBatchResult` | `z`, `region_ids`, `paths`, `status`, `iters`, `objectives`, `kkt_residuals` |
-| `OnlineSolveResult` | `z`, `objective`, `kkt_residual`, `iters`, `status` |
-| `OnlineBatchResult` | `z`, `objectives`, `status`, `kkt_residuals`, `iters`, `fz_jacobian`, `active_mask` |
+| `HybridSingleResult` | `z`, `path`, `status`, `region_id`, `iterations`, `objective`, `kkt_residual` |
+| `HybridBatchResult` | `z`, `paths`, `status`, `region_ids`, `iterations` |
+| `OnlineSolveResult` | `z`, `objective`, `status` |
+| `OnlineBatchResult` | `z`, `objective`, `status`, `kkt_residual`, `iterations`, `fz_jacobian`, `active_mask` |
 
 </details>

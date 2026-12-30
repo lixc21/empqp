@@ -23,8 +23,8 @@ empqp-core    = "1.0"
 empqp-offline = "1.0"
 empqp-online  = "1.0"
 empqp-verify  = "1.0"
-# Or pin to GitHub tag v1.0.2:
-# empqp-offline = { git = "https://github.com/lixc21/empqp", tag = "v1.0.2" }
+# Or pin to GitHub tag v1.0.3:
+# empqp-offline = { git = "https://github.com/lixc21/empqp", tag = "v1.0.3" }
 ```
 
 ### From Source (CLI, C/C++, & CUDA)

@@ -2307,4 +2307,87 @@ def test_r2_mpc_dare_tol_u_bounds_copy_ranking_aliases_and_closed_dims() -> None
             assert exc_ct.value.code == ErrorCode.NULL
 
 
+def test_v103_blind_test_regressions() -> None:
+    """Regression suite for v1.0.3 blind-test findings (output_map verify, off-center aux, 0-region flags, dir/param_names)."""
+    # 1) QpLayer discoverable in dir(empqp) and dir(empqp.torch_layer)
+    assert "QpLayer" in dir(empqp)
+    assert "QpLayer" in dir(empqp.torch_layer)
+
+    # 2) LinearMpc.param_names convenience property matches meta.param_names
+    mpc = empqp.LinearMpc.from_state_space(
+        [[0.9]],
+        [[1.0]],
+        Q=[[1.0]],
+        R=[[1.0]],
+        N=1,
+        u_min=-1.0,
+        u_max=1.0,
+        x_domain_min=-1.0,
+        x_domain_max=1.0,
+    )
+    assert mpc.param_names == mpc.meta.param_names == ("x0",)
+
+    # 3) prob.verify(sol) rejects mismatched output_map (wrong C, wrong d, wrong ny)
+    H = np.eye(2)
+    F = -np.eye(2)
+    A = np.array([[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]])
+    b = np.ones(4)
+    lb, ub = [-2.0, -2.0], [2.0, 2.0]
+    with empqp.Problem.from_dense(
+        H=H, F=F, A=A, b=b, lb_th=lb, ub_th=ub, u_map_C=[[1.0, 2.0]], u_map_d=[0.5]
+    ) as pA:
+        solA, _ = pA.solve(compute_duals=True, compute_value_fn=True, verify=True)
+        assert solA is not None
+        with solA:
+            assert pA.verify(solA).passed
+            for kw in (
+                dict(u_map_C=[[99.0, -50.0]], u_map_d=[0.5]),
+                dict(u_map_C=[[1.0, 2.0]], u_map_d=[999.0]),
+                dict(u_map_C=np.eye(2), u_map_d=[0.0, 0.0]),
+            ):
+                with empqp.Problem.from_dense(H=H, F=F, A=A, b=b, lb_th=lb, ub_th=ub, **kw) as pB:
+                    vr = pB.verify(solA)
+                    assert not vr.passed, f"expected output_map mismatch to fail for {kw}"
+
+    # 4) Extreme off-center domain [1e6, 1e6 + 1e-2] passes verify with duals + value_fn
+    with empqp.Problem.from_dense(
+        H=[[1.0]],
+        c=[2e8],
+        F=[[-200.0]],
+        A=[[1.0], [-1.0]],
+        b=[1.0, 1.0],
+        lb_th=[1e6],
+        ub_th=[1e6 + 1e-2],
+    ) as p_off:
+        sol_off, st_off = p_off.solve(compute_duals=True, compute_value_fn=True, verify=True)
+        assert sol_off is not None and st_off.verify_passed
+        with sol_off:
+            assert sol_off.num_regions == 2
+            assert p_off.verify(sol_off).passed
+
+    # 5) 0-region solution has consistent aux_flags == 0
+    with empqp.Problem.from_dense(
+        H=[[1.0]],
+        F=[[-1.0]],
+        A=[[1.0], [-1.0]],
+        b=[0.05, 0.05],
+        lb_th=[-1.0],
+        ub_th=[1.0],
+        u_map_C=[[1.0]],
+        u_map_d=[0.0],
+    ) as p_zero:
+        sol_z, _ = p_zero.solve(
+            radius=1.0, compute_primal_laws=True, compute_duals=True, compute_value_fn=True
+        )
+        assert sol_z is not None
+        with sol_z:
+            assert sol_z.num_regions == 0
+            assert sol_z.aux_flags == 0
+            assert not sol_z.has_primal_laws
+            assert not sol_z.has_duals
+            assert not sol_z.has_value_fn
+            assert not sol_z.has_output_map
+
+
+
 

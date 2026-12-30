@@ -385,11 +385,59 @@ fn verify_single_region(
 
     let theta_c_orig = sol.region_cheb_center(r);
     dom.orig_to_norm_into(theta_c_orig, theta_c_norm);
-    let r_check = reg
+    let mut r_check = reg
         .cheb_lp
         .r_lower_64
         .max(0.0)
         .min(sol.cheb_radii_norm[r].max(0.0));
+    // On extreme off-center narrow domains (|theta_c_orig| >> s_j), IEEE-754 f64 quantization of
+    // the stored original-coordinate center `theta_c_orig` shifts `theta_c_norm` by up to
+    // `~0.5 * eps * |theta_c_orig| / s_j`. Cap `r_check` to the actual inscribed radius around
+    // `theta_c_norm` within that quantization bound so the audited ball never protrudes outside
+    // the region's own halfspaces while leaving O(1)-scaled checks unchanged (`< 1e-14`).
+    let mut coord_quant_sq = 0.0f64;
+    for &j in &dom.free_dims {
+        if dom.s[j] > 0.0 {
+            let q = (0.5 * f64::EPSILON * theta_c_orig[j].abs()) / dom.s[j];
+            if q.is_finite() {
+                coord_quant_sq += q * q;
+            }
+        }
+    }
+    let coord_quant_norm = coord_quant_sq.sqrt();
+    if coord_quant_norm > 0.0 && coord_quant_norm.is_finite() {
+        let p = dom.p;
+        let mut r_at_center = r_check;
+        for &j in &dom.free_dims {
+            r_at_center = r_at_center.min(1.0 - theta_c_norm[j].abs());
+        }
+        for i in 0..reg.unit_b.len() {
+            if !reg.valid_row[i] {
+                continue;
+            }
+            let margin = structural::eft_affine_sub(
+                reg.unit_b[i],
+                &reg.unit_a[i * p..(i + 1) * p],
+                theta_c_norm,
+            );
+            r_at_center = r_at_center.min(margin);
+        }
+        for i in 0..dom.n_ath {
+            let margin = structural::eft_affine_sub(
+                dom.bth_norm[i],
+                &dom.ath_norm[i * p..(i + 1) * p],
+                theta_c_norm,
+            );
+            r_at_center = r_at_center.min(margin);
+        }
+        if r_at_center.is_finite()
+            && r_at_center >= 0.5 * r_check
+            && r_at_center < r_check
+            && (r_check - r_at_center) <= 2.0 * coord_quant_norm
+        {
+            r_check = r_at_center;
+        }
+    }
     kkt::verify_region_kkt_and_ball_with_scratch(
         raw,
         pre,

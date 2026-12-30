@@ -319,6 +319,7 @@ pub unsafe extern "C" fn empqp_solve_offline(
             let vcfg = VerifyConfig {
                 threads: eff_threads,
                 max_time_secs: remaining_timeout,
+                expected_output_map: prob_ref.output_map.clone(),
                 ..VerifyConfig::default()
             };
             let report = verify_solution_with_config(&prob_ref.raw, &sol, &vcfg);
@@ -893,6 +894,7 @@ pub unsafe extern "C" fn empqp_verify_solution(
         let rep_slot = unsafe { check_non_null_mut(report_out, "report_out")? };
         let cfg = VerifyConfig {
             threads: resolve_threads(threads),
+            expected_output_map: prob_ref.output_map.clone(),
             ..VerifyConfig::default()
         };
         let report = verify_solution_with_config(&prob_ref.raw, &sol_ref.inner, &cfg);
@@ -1618,6 +1620,7 @@ pub unsafe extern "C" fn empqp_solve_offline_ex(
                     let vcfg = VerifyConfig {
                         threads: eff_threads,
                         max_time_secs: remaining_timeout,
+                        expected_output_map: prob_ref.output_map.clone(),
                         ..VerifyConfig::default()
                     };
                     let report = verify_solution_with_config(&prob_ref.raw, &sol, &vcfg);
@@ -2479,6 +2482,7 @@ pub unsafe extern "C" fn empqp_verify_solution_ex(
         let cfg = VerifyConfig {
             threads: resolve_threads(threads),
             max_time_secs,
+            expected_output_map: prob_ref.output_map.clone(),
             ..VerifyConfig::default()
         };
         let report = verify_solution_with_config(&prob_ref.raw, &sol_ref.inner, &cfg);

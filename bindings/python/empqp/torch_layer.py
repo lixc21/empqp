@@ -11,11 +11,26 @@ from __future__ import annotations
 import threading
 from typing import Any, Optional, Tuple, Union
 
-from ._ffi import EvalStatus, Evaluator, FallbackPolicy, Problem, Solution, _check_u32
-from .cuda import CudaParetoTable, _validate_on_miss, is_cuda_available
+from ._ffi import (
+    REGION_NONE,
+    EvalStatus,
+    Evaluator,
+    FallbackPolicy,
+    Problem,
+    Solution,
+    _check_u32,
+)
+from .cuda import (
+    CudaParetoTable,
+    _apply_autograd_miss_backward,
+    _apply_autograd_miss_policy,
+    _validate_on_miss,
+    is_cuda_available,
+)
 
 _TORCH_LOCK = threading.Lock()
 _CPU_AUTOGRAD_FN: Any = None
+_CUDA_FALLBACK_AUTOGRAD_FN: Any = None
 _QP_LAYER_CLS: Any = None
 
 
@@ -167,6 +182,137 @@ def _get_cpu_autograd_fn(torch_mod: Any) -> Any:
 
             _CPU_AUTOGRAD_FN = _EmpqpCpuAutogradFn
         return _CPU_AUTOGRAD_FN
+
+
+def _get_cuda_fallback_autograd_fn(torch_mod: Any) -> Any:
+    global _CUDA_FALLBACK_AUTOGRAD_FN
+    if _CUDA_FALLBACK_AUTOGRAD_FN is not None:
+        return _CUDA_FALLBACK_AUTOGRAD_FN
+    with _TORCH_LOCK:
+        if _CUDA_FALLBACK_AUTOGRAD_FN is None:
+
+            class _EmpqpCudaFallbackFn(torch_mod.autograd.Function):
+                @staticmethod
+                def forward(
+                    ctx: Any,
+                    th: Any,
+                    table: CudaParetoTable,
+                    fallback_ev: Evaluator,
+                    prev_regions: Optional[Any],
+                    threads: int,
+                    on_miss: str,
+                ) -> Any:
+                    th_det = th.detach()
+                    z, reg, fz, _ = table.eval_torch(
+                        th_det,
+                        prev_regions=prev_regions,
+                        return_jacobian=True,
+                        return_regions=True,
+                        record_timing=False,
+                    )
+                    squeeze = th_det.ndim == 1
+                    if squeeze:
+                        finite = torch_mod.isfinite(th_det).all()
+                    else:
+                        finite = torch_mod.isfinite(th_det).all(dim=-1)
+                    reg_miss = (reg.to(torch_mod.int64) & 0xFFFFFFFF) == REGION_NONE
+                    need_fb = reg_miss & finite
+                    has_fb = (
+                        bool(need_fb.item())
+                        if squeeze
+                        else (need_fb.numel() > 0 and bool(need_fb.any().item()))
+                    )
+                    if has_fb:
+                        np = _require_numpy()
+                        if squeeze:
+                            th_fb_np = np.ascontiguousarray(
+                                th_det.unsqueeze(0).cpu().numpy(), dtype=np.float64
+                            )
+                            fb_res = fallback_ev.eval_batch(
+                                th_fb_np, threads=threads, return_jacobian=True
+                            )
+                            assert (
+                                fb_res.status is not None
+                                and fb_res.fz_jacobian is not None
+                            )
+                            hit0 = int(fb_res.status[0]) in (
+                                int(EvalStatus.HIT_EXPLICIT),
+                                int(EvalStatus.HIT_ONLINE_FALLBACK),
+                            )
+                            if hit0:
+                                z = torch_mod.from_numpy(fb_res.z[0].copy()).to(
+                                    dtype=z.dtype, device=z.device
+                                )
+                                fz = torch_mod.from_numpy(
+                                    fb_res.fz_jacobian[0].copy()
+                                ).to(dtype=fz.dtype, device=fz.device)
+                                reg = torch_mod.zeros_like(reg)
+                        else:
+                            fb_idx = torch_mod.nonzero(need_fb, as_tuple=False).squeeze(
+                                -1
+                            )
+                            th_fb_np = np.ascontiguousarray(
+                                th_det.index_select(0, fb_idx).cpu().numpy(),
+                                dtype=np.float64,
+                            )
+                            fb_res = fallback_ev.eval_batch(
+                                th_fb_np, threads=threads, return_jacobian=True
+                            )
+                            assert (
+                                fb_res.status is not None
+                                and fb_res.fz_jacobian is not None
+                            )
+                            fb_hit = (
+                                (fb_res.status == int(EvalStatus.HIT_EXPLICIT))
+                                | (fb_res.status == int(EvalStatus.HIT_ONLINE_FALLBACK))
+                            )
+                            if bool(np.any(fb_hit)):
+                                hit_local = torch_mod.from_numpy(
+                                    np.flatnonzero(fb_hit).astype(np.int64)
+                                ).to(device=th_det.device)
+                                hit_rows = fb_idx.index_select(0, hit_local)
+                                z = z.clone()
+                                fz = fz.clone()
+                                reg = (reg.to(torch_mod.int64) & 0xFFFFFFFF).clone()
+                                z.index_copy_(
+                                    0,
+                                    hit_rows,
+                                    torch_mod.from_numpy(
+                                        np.ascontiguousarray(fb_res.z[fb_hit])
+                                    ).to(dtype=z.dtype, device=z.device),
+                                )
+                                fz.index_copy_(
+                                    0,
+                                    hit_rows,
+                                    torch_mod.from_numpy(
+                                        np.ascontiguousarray(fb_res.fz_jacobian[fb_hit])
+                                    ).to(dtype=fz.dtype, device=fz.device),
+                                )
+                                reg.index_fill_(0, hit_rows, 0)
+
+                    z, fz, miss_mask = _apply_autograd_miss_policy(
+                        torch_mod, th_det, z, fz, reg, on_miss
+                    )
+                    ctx.on_miss = on_miss
+                    ctx.save_for_backward(fz, miss_mask)
+                    return z
+
+                @staticmethod
+                def backward(
+                    ctx: Any, grad_z: Any
+                ) -> Tuple[Any, None, None, None, None, None]:
+                    fz, miss_mask = ctx.saved_tensors
+                    if grad_z.ndim == 1:
+                        grad_th = torch_mod.mv(fz.transpose(0, 1), grad_z)
+                    else:
+                        grad_th = torch_mod.bmm(grad_z.unsqueeze(1), fz).squeeze(1)
+                    grad_th = _apply_autograd_miss_backward(
+                        torch_mod, grad_z, grad_th, miss_mask, ctx.on_miss
+                    )
+                    return grad_th, None, None, None, None, None
+
+            _CUDA_FALLBACK_AUTOGRAD_FN = _EmpqpCudaFallbackFn
+        return _CUDA_FALLBACK_AUTOGRAD_FN
 
 
 def _resolve_device_str(torch_mod: Any, device: Union[str, Any]) -> Tuple[str, int]:
@@ -323,6 +469,10 @@ def _get_qp_layer_cls() -> type:
                 critical region inside each region interior (on switching boundaries, backward
                 uses the region selected by the evaluator). Automatically runs on CUDA when
                 both PyTorch CUDA and ``empqp-cuda`` are available, or on CPU otherwise.
+                Passing ``problem`` enables ``FallbackPolicy.ONLINE`` on interior explicit
+                misses consistently on both CPU and CUDA backends (note: CPU tightens explicit
+                hit slack to ``1e-12`` to catch sub-``1e-8`` skipped thin slits, whereas CUDA
+                uses ``CudaParetoTable``'s default ``~1e-8`` explicit lookup tolerance).
                 """
 
                 def __init__(
@@ -350,6 +500,7 @@ def _get_qp_layer_cls() -> type:
                     self._num_regions = int(sol.num_regions)
                     dev_type, dev_idx = _resolve_device_str(torch, device)
                     self._backend = dev_type
+                    self._has_fallback = problem is not None
                     self._device = (
                         torch.device(f"cuda:{dev_idx}")
                         if dev_type == "cuda"
@@ -357,15 +508,26 @@ def _get_qp_layer_cls() -> type:
                     )
                     _object_setattr(self, "_evaluator", None)
                     _object_setattr(self, "_cuda_table", None)
+                    _object_setattr(self, "_fallback_evaluator", None)
 
                     if dev_type == "cuda":
-                        _object_setattr(
-                            self,
-                            "_cuda_table",
-                            CudaParetoTable.from_solution(
-                                sol, prob=problem, device_id=dev_idx, threads=self._threads
-                            ),
+                        tbl = CudaParetoTable.from_solution(
+                            sol, prob=problem, device_id=dev_idx, threads=self._threads
                         )
+                        _object_setattr(self, "_cuda_table", tbl)
+                        if problem is not None:
+                            try:
+                                fb_ev = Evaluator(
+                                    sol,
+                                    problem=problem,
+                                    fallback=FallbackPolicy.ONLINE,
+                                    threads=self._threads,
+                                )
+                            except Exception:
+                                _object_setattr(self, "_cuda_table", None)
+                                tbl.close()
+                                raise
+                            _object_setattr(self, "_fallback_evaluator", fb_ev)
                     else:
                         fb = (
                             FallbackPolicy.ONLINE
@@ -407,23 +569,33 @@ def _get_qp_layer_cls() -> type:
                     d = self.__dict__
                     if d.get("_backend") == "cuda":
                         tbl = d.get("_cuda_table")
-                        return tbl is None or tbl._handle is None
+                        if tbl is None or tbl._handle is None:
+                            return True
+                        if d.get("_has_fallback"):
+                            fb_ev = d.get("_fallback_evaluator")
+                            return fb_ev is None or fb_ev.closed
+                        return False
                     ev = d.get("_evaluator")
                     return ev is None or ev.closed
 
                 def close(self) -> None:
                     # Bypass torch.nn.Module.__getattr__ / __setattr__ so cleanup never touches
                     # module globals in torch.nn.modules.module that may already be None during
-                    # Python interpreter shutdown.
+                    # Python interpreter shutdown. Clear `_cuda_table` before `_fallback_evaluator`
+                    # so concurrent `forward()` never observes a live table with a cleared fallback.
                     d = self.__dict__
-                    ev = d.get("_evaluator")
-                    if ev is not None:
-                        _object_setattr(self, "_evaluator", None)
-                        ev.close()
                     tbl = d.get("_cuda_table")
                     if tbl is not None:
                         _object_setattr(self, "_cuda_table", None)
                         tbl.close()
+                    fb_ev = d.get("_fallback_evaluator")
+                    if fb_ev is not None:
+                        _object_setattr(self, "_fallback_evaluator", None)
+                        fb_ev.close()
+                    ev = d.get("_evaluator")
+                    if ev is not None:
+                        _object_setattr(self, "_evaluator", None)
+                        ev.close()
 
                 def __enter__(self) -> "QpLayer":
                     if self.closed:
@@ -542,6 +714,19 @@ def _get_qp_layer_cls() -> type:
                                 f"QpLayer resides on {self._device}, but received a tensor on "
                                 f"{theta.device}"
                             )
+                        if self._has_fallback:
+                            fb_ev = self._fallback_evaluator
+                            if fb_ev is None or fb_ev.closed:
+                                raise RuntimeError("QpLayer has been closed")
+                            fn_fb = _get_cuda_fallback_autograd_fn(torch)
+                            return fn_fb.apply(
+                                theta,
+                                tbl,
+                                fb_ev,
+                                prev_regions,
+                                self._threads,
+                                self._on_miss,
+                            )
                         return tbl.eval_torch_differentiable(
                             theta, prev_regions=prev_regions, on_miss=self._on_miss
                         )
@@ -570,6 +755,10 @@ def __getattr__(name: str) -> Any:
     if name == "QpLayer":
         return _get_qp_layer_cls()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 
 __all__ = ["QpLayer", "torch_eval"]
