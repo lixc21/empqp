@@ -35,8 +35,8 @@ default = []
 cuda = []
 
 [dependencies]
-empqp-core = { version = "1.0.0", path = "../empqp-core" }
-empqp-online = { version = "1.0.0", path = "../empqp-online" }
+empqp-core = { version = "1.0.1", path = "../empqp-core" }
+empqp-online = { version = "1.0.1", path = "../empqp-online" }
 
 [lints]
 workspace = true

@@ -252,6 +252,7 @@ const ENTRY_FLAG_USED_NULLSPACE: u8 = 1 << 3;
 const ENTRY_FLAG_USED_EFT_IR: u8 = 1 << 4;
 const ENTRY_FLAG_WELL_CONDITIONED: u8 = 1 << 5;
 const ENTRY_FLAG_IS_THIN: u8 = 1 << 6;
+const ENTRY_FLAG_AMBIGUOUS_RAD_KEPT: u8 = 1 << 7;
 
 /// Bulk-page allocated warm payload (`112 B`) attached to a `56 B` [`StackEntry`] while below
 /// frontier memory hard watermarks. Evicted in one step via [`StackEntry::evict_warm`] under
@@ -728,6 +729,14 @@ impl PendingEntry {
     }
 
     #[inline(always)]
+    pub(crate) fn with_ambiguous_radius_kept(mut self, kept: bool) -> Self {
+        if kept {
+            self.flags |= ENTRY_FLAG_AMBIGUOUS_RAD_KEPT;
+        }
+        self
+    }
+
+    #[inline(always)]
     pub(crate) fn used_tier2(&self) -> bool {
         (self.flags & ENTRY_FLAG_USED_TIER2) != 0
     }
@@ -956,6 +965,11 @@ impl StackEntry {
     }
 
     #[inline(always)]
+    pub fn is_ambiguous_radius_kept(&self) -> bool {
+        (self.flags & ENTRY_FLAG_AMBIGUOUS_RAD_KEPT) != 0
+    }
+
+    #[inline(always)]
     pub fn max_kkt_residual(&self) -> f64 {
         self.max_kkt_residual_f32 as f64
     }
@@ -1079,6 +1093,7 @@ pub(crate) struct OrbitMemberPayload<'a> {
     pub f_z_red: &'a [f64],
     pub g_z_red: &'a [f64],
     pub flags: RegionFlags,
+    pub ambiguous_radius_kept: bool,
     pub ws_mem_bytes: usize,
 }
 
@@ -1097,6 +1112,7 @@ pub(crate) struct PreparedRegion {
     pub f_z: Option<Vec<f64>>,
     pub g_z: Option<Vec<f64>>,
     pub flags: RegionFlags,
+    pub ambiguous_radius_kept: bool,
 }
 
 impl PreparedRegion {
@@ -1226,6 +1242,27 @@ pub(crate) trait GraphBackend<'a, 'raw: 'a> {
     fn visited_finish(&mut self, key: ActiveSetKey, hash: u64, state: CellState);
     fn enqueue_child(&mut self, entry: PendingEntry, first_hint: Option<EntryFacetHint>);
     fn emit_prepared_regions(&mut self, batch: Vec<PreparedRegion>) -> Result<(), SolveStatus>;
+
+    /// Returns `true` iff this backend is running inside a clipped `domain_decomp` leaf box
+    /// (`leaf_box.has_any_artificial_cut()`), where a region touching an artificial cut is NEVER
+    /// exported from `leaf_prob` and is instead re-evaluated & certified on `base_prob`.
+    #[inline]
+    fn is_clipped_leaf(&self) -> bool {
+        false
+    }
+
+    /// Cold-path emission for a region whose export ball polish failed on a clipped `leaf_prob`
+    /// sub-box; `domain_decomp` backends ALWAYS route this through full-domain `base_prob`
+    /// canonical evaluation & certification (`emit_slow_cross_cut`), failing closed if `base_prob`
+    /// itself fails. Non-decomp backends fail closed immediately.
+    fn emit_clipped_deferred_region(
+        &mut self,
+        _sys: &KktSystem,
+        _facets: &FacetBatch,
+        reason: String,
+    ) -> Result<(), SolveStatus> {
+        Err(SolveStatus::NumericalError { reason })
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn prepare_and_emit_regions(
@@ -1429,6 +1466,9 @@ impl<'b, 'a, 'raw: 'a> GraphBackend<'a, 'raw> for LocalBackend<'b, 'a, 'raw> {
             self.sink.on_region(&view)?;
             self.ctx.prof.stop(PhaseBucket::ExpEmit, t_emit);
             self.ctx.diag.n_regions += 1;
+            if prep.ambiguous_radius_kept {
+                self.ctx.diag.n_ambiguous_radius_kept += 1;
+            }
         }
         Ok(())
     }
@@ -1564,11 +1604,25 @@ impl<'b, 'a, 'raw: 'a> GraphBackend<'a, 'raw> for LocalBackend<'b, 'a, 'raw> {
                         member.g_z_red,
                         member.flags,
                     );
+                    if !prob.is_zero_theta_center {
+                        audit_exported_hrep_quantization(
+                            prob,
+                            &ctx.export_buf.a_norm,
+                            &ctx.export_buf.b_norm,
+                            &ctx.export_buf.a_orig,
+                            &ctx.export_buf.b_orig,
+                            member.radius,
+                            r_cut,
+                        )?;
+                    }
                     let view = ctx.export_buf.as_view(ctx.diag.n_regions);
                     let t_emit = ctx.prof.start();
                     sink.on_region(&view)?;
                     ctx.prof.stop(PhaseBucket::ExpEmit, t_emit);
                     ctx.diag.n_regions += 1;
+                    if member.ambiguous_radius_kept {
+                        ctx.diag.n_ambiguous_radius_kept += 1;
+                    }
                     Ok(())
                 },
             );
@@ -1642,6 +1696,15 @@ impl<'b, 'a, 'raw: 'a> GraphBackend<'a, 'raw> for LocalBackend<'b, 'a, 'raw> {
                     &mut buf.a_orig,
                     &mut buf.b_orig,
                 );
+                audit_exported_hrep_quantization(
+                    prob,
+                    a_norm_slice,
+                    b_norm_slice,
+                    &buf.a_orig,
+                    &buf.b_orig,
+                    radius,
+                    self.ctx.r_cut,
+                )?;
                 (&buf.a_orig, &buf.b_orig)
             }
         } else {
@@ -1653,6 +1716,17 @@ impl<'b, 'a, 'raw: 'a> GraphBackend<'a, 'raw> for LocalBackend<'b, 'a, 'raw> {
                 &mut buf.a_orig,
                 &mut buf.b_orig,
             );
+            if !prob.is_zero_theta_center {
+                audit_exported_hrep_quantization(
+                    prob,
+                    a_norm_slice,
+                    b_norm_slice,
+                    &buf.a_orig,
+                    &buf.b_orig,
+                    radius,
+                    self.ctx.r_cut,
+                )?;
+            }
             (&buf.a_orig, &buf.b_orig)
         };
 
@@ -1708,6 +1782,9 @@ impl<'b, 'a, 'raw: 'a> GraphBackend<'a, 'raw> for LocalBackend<'b, 'a, 'raw> {
         self.sink.on_region(&view)?;
         self.ctx.prof.stop(PhaseBucket::ExpEmit, t_emit);
         self.ctx.diag.n_regions += 1;
+        if sys.ambiguous_radius_kept {
+            self.ctx.diag.n_ambiguous_radius_kept += 1;
+        }
         Ok(())
     }
 }
@@ -1794,7 +1871,7 @@ pub(crate) fn key_from_orig_active_map(
 }
 
 #[inline]
-fn fill_sorted_active_orig_u32(
+pub(crate) fn fill_sorted_active_orig_u32(
     out: &mut Vec<u32>,
     active_ineq: &[usize],
     ineq_orig_indices: &[usize],
@@ -2182,6 +2259,104 @@ fn unnormalize_facets_to_orig_non_centered(
     }
 }
 
+/// Fail-closed audit detecting catastrophic IEEE-754 `f64` shift quantization when exporting
+/// non-centered original-coordinate halfspaces `(a_orig, b_orig)` on extreme shifted narrow boxes
+/// (e.g. `[1e6, 1e6 + 1e-6]` where `|theta_center| / theta_scale ~ 2e12` and `ulp(1e6) >> 1e-12`).
+///
+/// Zero overhead on centered or moderately shifted domains (`max_shift_ratio <= 1e7`).
+/// Exact box facets (`bn == 1.0`, mapped verbatim to `thmax`/`-thmin`) round-trip with `0.0`
+/// shift and pass; non-representable interior cuts that corrupt geometry fail closed instead of
+/// emitting `SOLVED` partitions that fail `empqp-verify` with `HrepMismatch`.
+#[cold]
+#[inline(never)]
+pub(crate) fn audit_exported_hrep_quantization(
+    prob: &NormalizedProblem<'_>,
+    a_norm: &[f64],
+    b_norm: &[f64],
+    a_orig: &[f64],
+    b_orig: &[f64],
+    radius: f64,
+    r_cut: f64,
+) -> Result<(), SolveStatus> {
+    if prob.is_zero_theta_center || prob.p_eff == 0 || b_norm.is_empty() {
+        return Ok(());
+    }
+    let mut max_shift_ratio = 0.0f64;
+    for &oj in &prob.free_param_indices {
+        let sc = prob.theta_scale[oj].abs();
+        if !(sc > 0.0 && sc.is_finite()) {
+            return Err(SolveStatus::NumericalError {
+                reason: format!("non-finite/zero theta_scale on free param {oj}"),
+            });
+        }
+        let ratio = (prob.theta_center[oj] / sc).abs();
+        if ratio.is_nan() || ratio > max_shift_ratio {
+            max_shift_ratio = ratio;
+        }
+    }
+    if max_shift_ratio.is_finite() && max_shift_ratio <= 1e7 {
+        return Ok(());
+    }
+    let p_orig = prob.p_orig;
+    let p_eff = prob.p_eff;
+    let n_facets = b_norm.len();
+    let shift_tol = (5e-7 * (1.0 + radius.abs())).min(0.25 * radius.max(r_cut));
+    let mut a_rt_stack = [0.0f64; 32];
+    let mut a_rt_heap = Vec::new();
+    let a_rt_buf: &mut [f64] = if p_eff <= 32 {
+        &mut a_rt_stack[..p_eff]
+    } else {
+        a_rt_heap.resize(p_eff, 0.0);
+        &mut a_rt_heap[..]
+    };
+    for fi in 0..n_facets {
+        let row_o = &a_orig[fi * p_orig..(fi + 1) * p_orig];
+        let row_n = &a_norm[fi * p_eff..(fi + 1) * p_eff];
+        let bo = b_orig[fi];
+        let bn = b_norm[fi];
+        if !bo.is_finite() || !bn.is_finite() {
+            return Err(SolveStatus::NumericalError {
+                reason: format!(
+                    "exported original-coordinate facet {fi} is non-finite (shift_ratio={max_shift_ratio:.3e})"
+                ),
+            });
+        }
+        for (fj, &oj) in prob.free_param_indices.iter().enumerate() {
+            a_rt_buf[fj] = row_o[oj] * prob.theta_scale[oj];
+        }
+        let nrm_rt = crate::kkt_precomp::overflow_safe_l2(a_rt_buf);
+        let nrm_n = crate::kkt_precomp::overflow_safe_l2(row_n);
+        if !(nrm_rt > 0.0 && nrm_rt.is_finite() && nrm_n > 0.0 && nrm_n.is_finite()) {
+            return Err(SolveStatus::NumericalError {
+                reason: format!(
+                    "exported original-coordinate facet {fi} degenerated under shift_ratio={max_shift_ratio:.3e}"
+                ),
+            });
+        }
+        let (mut s_hi, mut s_lo) = (bo, 0.0f64);
+        for j in 0..p_orig {
+            let aij = row_o[j];
+            if aij != 0.0 {
+                let (p_hi, p_lo) = two_prod(-aij, prob.theta_center[j]);
+                let (sn, q) = two_sum(s_hi, p_hi);
+                s_hi = sn;
+                s_lo += q + p_lo;
+            }
+        }
+        let b_rt_unit = (s_hi + s_lo) / nrm_rt;
+        let bn_unit = bn / nrm_n;
+        let delta = (b_rt_unit - bn_unit).abs();
+        if !delta.is_finite() || delta > shift_tol {
+            return Err(SolveStatus::NumericalError {
+                reason: format!(
+                    "exported f64 H-rep facet {fi} suffers catastrophic shift quantization (|b_rt - b_norm|={delta:.3e} > tol={shift_tol:.3e}, shift_ratio={max_shift_ratio:.3e})"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 fn unnormalize_facets_to_orig(
     prob: &NormalizedProblem<'_>,
@@ -2461,6 +2636,7 @@ pub(crate) fn for_each_prepared_orbit_member(
             let mut img_lb = is_radius_lower_bound;
 
             let mut img_flags = base_flags;
+            let mut img_ambig_kept = sys.ambiguous_radius_kept;
             if compute_primal_laws {
                 let mut rebuilt_exact = false;
                 let need_orbit_repolish = !g.max_rel_err.is_finite()
@@ -2490,6 +2666,7 @@ pub(crate) fn for_each_prepared_orbit_member(
                                 if img_sys.used_qr_protection {
                                     img_flags.insert(RegionFlags::USED_QR_PROTECTION);
                                 }
+                                img_ambig_kept |= img_sys.ambiguous_radius_kept;
                                 orbit.f_z_rot.copy_from_slice(&img_sys.f_z_red);
                                 orbit.g_z_rot.copy_from_slice(&img_sys.g_z_red);
                                 rebuilt_exact = true;
@@ -2533,6 +2710,7 @@ pub(crate) fn for_each_prepared_orbit_member(
                 f_z_red: &orbit.f_z_rot,
                 g_z_red: &orbit.g_z_rot,
                 flags: img_flags,
+                ambiguous_radius_kept: img_ambig_kept,
                 ws_mem_bytes,
             };
             if let Err(st) = on_member(payload) {
@@ -2559,6 +2737,7 @@ pub(crate) fn for_each_prepared_orbit_member(
         f_z_red: &sys.f_z_red,
         g_z_red: &sys.g_z_red,
         flags: base_flags,
+        ambiguous_radius_kept: sys.ambiguous_radius_kept,
         ws_mem_bytes,
     })
 }
@@ -2613,6 +2792,18 @@ pub(crate) fn prepare_orbit_regions(
                 member.g_z_red,
                 member.flags,
             );
+            if !prob.is_zero_theta_center {
+                audit_exported_hrep_quantization(
+                    prob,
+                    &prep.a_norm,
+                    &prep.b_norm,
+                    &prep.a_orig,
+                    &prep.b_orig,
+                    member.radius,
+                    r_cut,
+                )?;
+            }
+            prep.ambiguous_radius_kept = member.ambiguous_radius_kept;
             out.push(prep);
             Ok(())
         },
@@ -2779,7 +2970,8 @@ pub(crate) fn process_popped_entry<'a, 'raw: 'a, B: GraphBackend<'a, 'raw>>(
 
     let mut force_recheb = false;
     let (mut sys, mut center, mut radius, mut r_lower_64, mut is_rad_lb, max_kkt_res) =
-        if let Some(sys) = rebuilt {
+        if let Some(mut sys) = rebuilt {
+            sys.ambiguous_radius_kept |= entry.is_ambiguous_radius_kept();
             if let Some((c, r, r_lo)) = warm_ball {
                 (
                     sys,
@@ -2832,7 +3024,8 @@ pub(crate) fn process_popped_entry<'a, 'raw: 'a, B: GraphBackend<'a, 'raw>>(
                     cheb.center,
                     cheb.radius,
                     cheb.r_lower_64,
-                    !cheb.r_upper_64.is_finite()
+                    cheb.r_lower_64 < params.r_cut
+                        || !cheb.r_upper_64.is_finite()
                         || (cheb.r_upper_64 - cheb.radius) > 5e-7 * (1.0 + cheb.radius.abs()),
                     max_kkt_residual,
                 ),
@@ -2871,8 +3064,14 @@ pub(crate) fn process_popped_entry<'a, 'raw: 'a, B: GraphBackend<'a, 'raw>>(
                 &center,
                 &mut backend.scratch().minrep_ws.raw_slacks_64,
             );
-            need_recheb = if is_rad_lb {
-                !s_min.is_finite() || s_min < (params.r_cut * 2.0).max(2e-7)
+            let keep_case_a_ball = sys.used_qr_protection
+                && sys.used_eft_ir
+                && s_min.is_finite()
+                && s_min >= params.r_cut;
+            need_recheb = if keep_case_a_ball {
+                false
+            } else if is_rad_lb {
+                !s_min.is_finite() || s_min < params.r_cut * 2.0
             } else {
                 !s_min.is_finite()
                     || (cur_state == CellState::Region && s_min < params.r_cut)
@@ -2930,12 +3129,24 @@ pub(crate) fn process_popped_entry<'a, 'raw: 'a, B: GraphBackend<'a, 'raw>>(
                 let sc = backend.scratch();
                 sc.minrep_ws.entry_facet_hints.clear();
                 sc.kkt_ws.recycle_sys(sys);
+                if cur_state == CellState::Region
+                    && center.len() == params.prob.p_eff
+                    && center.iter().all(|v| v.is_finite())
+                {
+                    return rescue_pruned_export_cell(backend, &entry.key, &center);
+                }
                 return Ok(());
             }
             ChebStatus::Optimal if cheb.r_upper_64 <= 0.0 => {
                 let sc = backend.scratch();
                 sc.minrep_ws.entry_facet_hints.clear();
                 sc.kkt_ws.recycle_sys(sys);
+                if cur_state == CellState::Region
+                    && center.len() == params.prob.p_eff
+                    && center.iter().all(|v| v.is_finite())
+                {
+                    return rescue_pruned_export_cell(backend, &entry.key, &center);
+                }
                 return Ok(());
             }
             ChebStatus::Optimal => {}
@@ -2945,6 +3156,12 @@ pub(crate) fn process_popped_entry<'a, 'raw: 'a, B: GraphBackend<'a, 'raw>>(
             let sc = backend.scratch();
             sc.minrep_ws.entry_facet_hints.clear();
             sc.kkt_ws.recycle_sys(sys);
+            if cur_state == CellState::Region
+                && center.len() == params.prob.p_eff
+                && center.iter().all(|v| v.is_finite())
+            {
+                return rescue_pruned_export_cell(backend, &entry.key, &center);
+            }
             return Ok(());
         }
         if cur_state == CellState::Region && new_st != CellState::Region {
@@ -2953,7 +3170,8 @@ pub(crate) fn process_popped_entry<'a, 'raw: 'a, B: GraphBackend<'a, 'raw>>(
         center = cheb.center;
         radius = cheb.radius;
         r_lower_64 = cheb.r_lower_64;
-        is_rad_lb = !cheb.r_upper_64.is_finite()
+        is_rad_lb = cheb.r_lower_64 < params.r_cut
+            || !cheb.r_upper_64.is_finite()
             || (cheb.r_upper_64 - cheb.radius) > 5e-7 * (1.0 + cheb.radius.abs());
         let t_sl = backend.scratch().prof.start();
         known_slack_err = Some(min_slack_and_max_err_on_sys(all_unit, &sys, &center));
@@ -2965,6 +3183,8 @@ pub(crate) fn process_popped_entry<'a, 'raw: 'a, B: GraphBackend<'a, 'raw>>(
         && params.prob.n_red > 0
         && params.prob.l_h.is_some()
         && params.prob.raw.n_eq == params.prob.rank_eq
+        && !(params.prob.cond_h > 1e9 && params.prob.cond_h.is_finite())
+        && (!backend.scratch().kkt_ws.strict_radius_cut || r_lower_64 >= params.r_cut)
         && !sys.used_qr_protection
         && !sys.used_eft_ir
         && !sys.used_nullspace
@@ -3012,8 +3232,10 @@ pub(crate) fn process_popped_entry<'a, 'raw: 'a, B: GraphBackend<'a, 'raw>>(
 
     let mut polished_pre_minrep = false;
     let mut ran_pre_minrep_polish = false;
+    let mut clipped_polish_err: Option<String> = None;
     if cur_state == CellState::Region && !defer_pre_minrep_polish {
         ran_pre_minrep_polish = true;
+        let is_clipped_leaf = backend.is_clipped_leaf();
         let sc = backend.scratch();
         sc.minrep_ws.raw_slacks_64.clear();
         let t_law = sc.prof.start();
@@ -3056,12 +3278,26 @@ pub(crate) fn process_popped_entry<'a, 'raw: 'a, B: GraphBackend<'a, 'raw>>(
                 return rescue_pruned_export_cell(backend, &entry.key, &center);
             }
             Err(reason) => {
-                sc.minrep_ws.entry_facet_hints.clear();
-                sc.kkt_ws.recycle_sys(sys);
                 if params.deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    sc.minrep_ws.entry_facet_hints.clear();
+                    sc.kkt_ws.recycle_sys(sys);
                     return Err(SolveStatus::TimeLimitReached);
                 }
-                return Err(SolveStatus::NumericalError { reason });
+                let can_defer = !params.is_psd_or_lp
+                    && is_clipped_leaf
+                    && center.len() == params.prob.p_eff
+                    && center.iter().all(|v| v.is_finite())
+                    && sys.a_rows[..sys.q_rows * sys.p_eff]
+                        .iter()
+                        .all(|v| v.is_finite())
+                    && sys.b_rhs[..sys.q_rows].iter().all(|v| v.is_finite());
+                if can_defer {
+                    clipped_polish_err = Some(reason);
+                } else {
+                    sc.minrep_ws.entry_facet_hints.clear();
+                    sc.kkt_ws.recycle_sys(sys);
+                    return Err(SolveStatus::NumericalError { reason });
+                }
             }
         }
     }
@@ -3183,7 +3419,11 @@ pub(crate) fn process_popped_entry<'a, 'raw: 'a, B: GraphBackend<'a, 'raw>>(
     } else {
         false
     };
-    if cur_state == CellState::Region && (moved_center || !polished_pre_minrep) {
+    if cur_state == CellState::Region
+        && clipped_polish_err.is_none()
+        && (moved_center || !polished_pre_minrep)
+    {
+        let is_clipped_leaf = backend.is_clipped_leaf();
         let sc = backend.scratch();
         let t_law = sc.prof.start();
         let post_slack_err = if !moved_center {
@@ -3195,13 +3435,24 @@ pub(crate) fn process_popped_entry<'a, 'raw: 'a, B: GraphBackend<'a, 'raw>>(
             && radius.is_finite()
             && radius > 0.0
         {
+            if let Some((_, max_err)) = known_slack_err {
+                if max_err.is_finite() {
+                    r_lower_64 = (radius - max_err).min(radius);
+                } else {
+                    r_lower_64 = f64::NEG_INFINITY;
+                }
+            }
             known_slack_err.map(|(_, max_err)| (radius, max_err))
         } else {
             let (s_min2, max_err2) = min_slack_and_max_err_on_sys(all_unit, &sys, &center);
             if s_min2.is_finite() && s_min2 > 0.0 && s_min2 < radius {
                 radius = s_min2;
-                r_lower_64 = r_lower_64.min(s_min2);
             }
+            r_lower_64 = if s_min2.is_finite() && max_err2.is_finite() {
+                (s_min2 - max_err2).min(radius)
+            } else {
+                f64::NEG_INFINITY
+            };
             Some((s_min2, max_err2))
         };
         let pre_pol_state = (
@@ -3261,16 +3512,31 @@ pub(crate) fn process_popped_entry<'a, 'raw: 'a, B: GraphBackend<'a, 'raw>>(
                 return rescue_pruned_export_cell(backend, &entry.key, &center);
             }
             Err(reason) => {
-                sc.minrep_ws.final_vtx.clear();
-                sc.minrep_ws.cheb_warm_basis = PackedChebBasis::empty();
-                sc.kkt_ws.recycle_sys(sys);
                 if params.deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    sc.minrep_ws.final_vtx.clear();
+                    sc.minrep_ws.cheb_warm_basis = PackedChebBasis::empty();
+                    sc.kkt_ws.recycle_sys(sys);
                     return Err(SolveStatus::TimeLimitReached);
                 }
-                return Err(SolveStatus::NumericalError { reason });
+                let can_defer = !params.is_psd_or_lp
+                    && is_clipped_leaf
+                    && center.len() == params.prob.p_eff
+                    && center.iter().all(|v| v.is_finite())
+                    && sys.a_rows[..sys.q_rows * sys.p_eff]
+                        .iter()
+                        .all(|v| v.is_finite())
+                    && sys.b_rhs[..sys.q_rows].iter().all(|v| v.is_finite());
+                if can_defer {
+                    clipped_polish_err = Some(reason);
+                } else {
+                    sc.minrep_ws.final_vtx.clear();
+                    sc.minrep_ws.cheb_warm_basis = PackedChebBasis::empty();
+                    sc.kkt_ws.recycle_sys(sys);
+                    return Err(SolveStatus::NumericalError { reason });
+                }
             }
         }
-        if sys_upgraded {
+        if sys_upgraded && clipped_polish_err.is_none() {
             let t_mr2 = sc.prof.start();
             sc.minrep_ws.entry_facet_hints.clear();
             sc.minrep_ws.cheb_warm_basis = sys.warm_basis();
@@ -3317,25 +3583,35 @@ pub(crate) fn process_popped_entry<'a, 'raw: 'a, B: GraphBackend<'a, 'raw>>(
 
     let facets_batch = std::mem::take(&mut backend.scratch().minrep_ws.batch);
     let step_res = if cur_state == CellState::Region {
-        backend
-            .prepare_and_emit_regions(&sys, &center, radius, r_lower_64, is_rad_lb, &facets_batch)
-            .and_then(|()| {
-                let t_nbr = backend.scratch().prof.start();
-                let res = expand_neighbors_generic(
-                    backend,
-                    &entry.key,
-                    &sys,
-                    &center,
-                    r_c,
-                    true,
-                    &facets_batch,
-                );
-                backend
-                    .scratch()
-                    .prof
-                    .stop(PhaseBucket::ExpNeighbors, t_nbr);
-                res
-            })
+        let emit_res = if let Some(reason) = clipped_polish_err {
+            backend.emit_clipped_deferred_region(&sys, &facets_batch, reason)
+        } else {
+            backend.prepare_and_emit_regions(
+                &sys,
+                &center,
+                radius,
+                r_lower_64,
+                is_rad_lb,
+                &facets_batch,
+            )
+        };
+        emit_res.and_then(|()| {
+            let t_nbr = backend.scratch().prof.start();
+            let res = expand_neighbors_generic(
+                backend,
+                &entry.key,
+                &sys,
+                &center,
+                r_c,
+                true,
+                &facets_batch,
+            );
+            backend
+                .scratch()
+                .prof
+                .stop(PhaseBucket::ExpNeighbors, t_nbr);
+            res
+        })
     } else {
         let t_thin = {
             let sc = backend.scratch();
@@ -3744,6 +4020,9 @@ impl<'a, 'raw> ExplorationCtx<'a, 'raw> {
     ) -> Result<bool, SolveStatus> {
         let mut pops = 0usize;
         let warmup_start = max_pops.map(|_| Instant::now());
+        let progress_enabled =
+            sink.live_max_l2().is_some() || std::env::var_os("EMPQP_PROGRESS").is_some();
+        let mut last_progress_elapsed = self.start_time.elapsed();
         let k_box_thresh = 4usize
             .saturating_mul(self.prob.p_eff)
             .saturating_mul(self.prob.n_orig.saturating_add(self.prob.p_eff))
@@ -3771,6 +4050,26 @@ impl<'a, 'raw> ExplorationCtx<'a, 'raw> {
             {
                 let mut backend = LocalBackend { ctx: self, sink };
                 process_popped_entry(&mut backend, entry)?;
+            }
+            if (pops & 1023) == 0 && progress_enabled {
+                let elapsed = self.start_time.elapsed();
+                if elapsed.saturating_sub(last_progress_elapsed) >= Duration::from_secs(15) {
+                    if let Some(l2) = sink.live_max_l2() {
+                        eprintln!(
+                            "  [progress] n_cr={} max_L2={:.6e} elapsed={:.1}s",
+                            self.diag.n_regions,
+                            l2,
+                            elapsed.as_secs_f64(),
+                        );
+                    } else {
+                        eprintln!(
+                            "  [progress] n_cr={} elapsed={:.1}s",
+                            self.diag.n_regions,
+                            elapsed.as_secs_f64(),
+                        );
+                    }
+                    last_progress_elapsed = elapsed;
+                }
             }
             if let Some(lim) = max_pops {
                 let flen = self.frontier_len();

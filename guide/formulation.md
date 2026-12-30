@@ -62,9 +62,10 @@ with sol:
 ```
 
 **Common options** ([`02_linear_mpc.py`](https://github.com/lixc21/empqp/blob/main/examples/python/02_linear_mpc.py)):
-- **Reference tracking:** `track_reference=True` (plus optional `C_ref` for $y_k = C_{\text{ref}} x_k$).
+- **Parameter vector order ($\theta$):** Always stacked as `[x0, ref, u_prev]` (`ref` is present when `track_reference=True`; `u_prev` is present when `du_min`/`du_max`/`R_du` is set; inspect `mpc.param_names` or build vectors via `mpc.pack_theta(...)`). Columns of `A_theta` follow this exact order.
+- **Reference tracking:** `track_reference=True` (plus optional `C_ref` for $y_k = C_{\text{ref}} x_k$; when `C_ref` is supplied, `Q` and `P` have shape `(n_y, n_y)` matching the output dimension rather than `(n_x, n_x)`).
 - **Slew-rate limits:** `du_min`, `du_max`, `R_du` (automatically appends `u_prev` to $\theta$).
-- **Polytopic cuts:** `G_x`, `G_u`, `g_stage`, terminal `G_f`/`g_f`, and parameter cuts `A_theta`/`b_theta`.
+- **Polytopic cuts:** `G_x`, `G_u`, `g_stage` (when `G_u` is given, $G_x x_k + G_u u_k \le g_{\text{stage}}$ starts at step $k = 0$; pure state cuts with `G_u=None` start at $k = 1$), terminal `G_f`/`g_f`, and parameter cuts `A_theta`/`b_theta`.
 - **Inspect matrices:** Read `mpc.bounds` or call `empqp.condense_matrices(...)`.
 
 ## 3. Modeling Checklist

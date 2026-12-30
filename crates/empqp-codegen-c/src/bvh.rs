@@ -23,9 +23,17 @@ use empqp_online::index::preprocess::{
     CenteredHalfspaces, RegionAabbBounds, SupportLpScratch,
 };
 
+use crate::fast_bst::PreparedFastBst;
 use crate::ohdd::PreparedOhdd;
 use crate::wcet::{BvhWcetLayout, WcetReport, BVH_STACK_CAP};
-use crate::{CodegenError, CodegenIndexMode, CodegenOptions, ScalarType};
+use crate::{CodegenBoundaryPolicy, CodegenError, CodegenIndexMode, CodegenOptions, ScalarType};
+
+/// Validated per-output actuator clip bounds (`None` entry => unbounded).
+#[derive(Clone, Debug)]
+pub(crate) struct OutputClipBounds {
+    pub min: Vec<Option<f64>>,
+    pub max: Vec<Option<f64>>,
+}
 
 /// Compact 8-byte DFS-preorder flat BVH node emitted directly into C99 `.rodata`.
 ///
@@ -72,12 +80,15 @@ pub(crate) enum HalfspaceStorage {
 /// Active prepared point-location index tables inside [`PreparedController`].
 #[derive(Clone, Debug)]
 pub(crate) enum PreparedIndex {
+    FastBst(PreparedFastBst),
     Bvh(PreparedBvh),
     TondelOhdd(PreparedOhdd),
 }
 
 /// Complete validated and target-quantized static controller tables ready for C99 emission.
 ///
+/// - In [`CodegenIndexMode::FastBst`], `index` holds [`PreparedFastBst`] with pre-denormalized
+///   physical-coordinate decision DAG and deduplicated unique laws.
 /// - In [`CodegenIndexMode::Bvh`], all per-region tables (`hs_offsets`, halfspaces, `laws`,
 ///   `region_isolated_bits`) are stored in contiguous BVH leaf order (`pos in 0..n_regions`).
 /// - In [`CodegenIndexMode::TondelOhdd`], all per-region tables are stored directly in original
@@ -88,10 +99,15 @@ pub(crate) struct PreparedController {
     pub n_full: usize,
     pub n_out: usize,
     pub scalar: ScalarType,
+    pub storage_scalar: ScalarType,
+    pub boundary_policy: CodegenBoundaryPolicy,
     pub tol: f64,
     pub tie_eps: f64,
     pub strict_cutoff: f64,
 
+    /// Exact physical domain box `[dom_lo, dom_hi]` (`[p]`) used by [`CodegenBoundaryPolicy::ClampDomain`].
+    pub dom_lo: Vec<f64>,
+    pub dom_hi: Vec<f64>,
     /// Physical domain padded bounds `[p]` used to reject out-of-domain / non-finite `theta`.
     pub dom_lo_pad: Vec<f64>,
     pub dom_hi_pad: Vec<f64>,
@@ -100,7 +116,10 @@ pub(crate) struct PreparedController {
     pub theta_center: Vec<f64>,
     pub theta_inv_scale: Vec<f64>,
 
-    /// Backend-specific static search structure (`Bvh` or `TondelOhdd`).
+    /// Optional validated output clip bounds (present iff at least one finite bound is configured).
+    pub output_clip: Option<OutputClipBounds>,
+
+    /// Backend-specific static search structure (`FastBst`, `Bvh`, or `TondelOhdd`).
     pub index: PreparedIndex,
     /// Packed 1-bit-per-slot provable isolation certificate (`[(n_regions + 7) / 8]`, at least 1 byte).
     pub region_isolated_bits: Vec<u8>,
@@ -127,7 +146,7 @@ impl PreparedController {
     pub(crate) fn leaf_bounds(&self) -> &[f64] {
         match &self.index {
             PreparedIndex::Bvh(b) => &b.leaf_bounds,
-            PreparedIndex::TondelOhdd(_) => &[],
+            PreparedIndex::TondelOhdd(_) | PreparedIndex::FastBst(_) => &[],
         }
     }
 
@@ -143,7 +162,10 @@ impl PreparedController {
         let nr = sol.n_regions;
         let nh = sol.b_reg.len();
         let scalar = opts.scalar;
+        let storage_scalar = opts.effective_storage_scalar();
+        let boundary_policy = opts.effective_boundary_policy();
         let is_f32 = scalar == ScalarType::F32;
+        let table_is_f32 = storage_scalar == ScalarType::F32;
 
         if p == 0 || n_full == 0 {
             return Err(CodegenError::InvalidDimensions(format!(
@@ -253,6 +275,23 @@ impl PreparedController {
             )));
         }
 
+        // Validate and quantize optional output clip bounds (`length == n_out`).
+        let output_clip = build_output_clip(
+            opts.output_clip_min.as_deref(),
+            opts.output_clip_max.as_deref(),
+            n_out,
+            scalar,
+        )?;
+        let extra_clip_bytes = if output_clip.is_some() && n_out > 16 {
+            2usize
+                .saturating_mul(n_out)
+                .saturating_mul(scalar.size_bytes())
+                .saturating_add(2usize.saturating_mul(n_out.div_ceil(8).max(1)))
+        } else {
+            0
+        };
+        let extra_domain_bytes = 0usize;
+
         // Check input finiteness.
         check_all_finite(&sol.theta_center, "theta_center")?;
         check_all_finite(&sol.theta_scale, "theta_scale")?;
@@ -277,6 +316,8 @@ impl PreparedController {
         let mut c_eff = Vec::with_capacity(p);
         let mut inv_s_emitted = Vec::with_capacity(p);
         let mut s_eff = Vec::with_capacity(p);
+        let mut dom_lo = Vec::with_capacity(p);
+        let mut dom_hi = Vec::with_capacity(p);
         let mut dom_lo_pad = Vec::with_capacity(p);
         let mut dom_hi_pad = Vec::with_capacity(p);
         let mut dom_lo_hat = Vec::with_capacity(p);
@@ -295,9 +336,11 @@ impl PreparedController {
 
             let cj = quantize_scalar(c_raw, scalar, "theta_center")?;
             let (s_pow2, inv_s_pow2) =
-                exact_pow2_scale(s_pos, is_f32).map_err(|_| CodegenError::ScalarOverflow {
-                    field: "theta_inv_scale",
-                    value: 1.0 / s_pos,
+                exact_pow2_scale(s_pos, is_f32 || table_is_f32).map_err(|_| {
+                    CodegenError::ScalarOverflow {
+                        field: "theta_inv_scale",
+                        value: 1.0 / s_pos,
+                    }
                 })?;
             if s_raw > 0.0 {
                 min_cheb_scale = min_cheb_scale.min(s_raw / s_pow2);
@@ -305,6 +348,11 @@ impl PreparedController {
             c_eff.push(cj);
             s_eff.push(s_pow2);
             inv_s_emitted.push(inv_s_pow2);
+
+            let exact_lo = quantize_scalar(c_raw - s_raw, scalar, "dom_lo")?;
+            let exact_hi = quantize_scalar(c_raw + s_raw, scalar, "dom_hi")?;
+            dom_lo.push(exact_lo);
+            dom_hi.push(exact_hi.max(exact_lo));
 
             // For frozen dimensions (`s_raw == 0.0`), preserve the zero-width domain interval
             // `[c_raw, c_raw]` padded only by `tol` rather than fabricating a `[-1, 1]` box.
@@ -394,18 +442,23 @@ impl PreparedController {
             *rad *= min_cheb_scale;
         }
 
-        // Quantize centered halfspaces to target `scalar` and mirror back into `centered` so
-        // FBBT, LP-AABBs, Farkas isolation, TondelOhdd, and emitted C99 share 100% identical H-reps.
+        // Quantize centered halfspaces to target `storage_scalar` for BVH/OHDD (in `FastBst`,
+        // keep full f64 centered halfspaces for exact LP classification before physical denorm).
         let hs_slots = nh.max(1);
         let mut orig_a_hat = vec![0.0_f64; hs_slots * p];
         let mut orig_b_hat = vec![0.0_f64; hs_slots];
+        let hs_quant_scalar = if opts.index_mode == CodegenIndexMode::FastBst {
+            ScalarType::F64
+        } else {
+            storage_scalar
+        };
         for h in 0..nh {
             if centered.inv_row_norm_box[h] > 0.0 {
-                let bh = quantize_scalar(centered.b_hat[h], scalar, "b_hat")?;
+                let bh = quantize_scalar(centered.b_hat[h], hs_quant_scalar, "b_hat")?;
                 orig_b_hat[h] = bh;
                 centered.b_hat[h] = bh;
                 for j in 0..p {
-                    let aj = quantize_scalar(centered.a_hat[h * p + j], scalar, "a_hat")?;
+                    let aj = quantize_scalar(centered.a_hat[h * p + j], hs_quant_scalar, "a_hat")?;
                     orig_a_hat[h * p + j] = aj;
                     centered.a_hat[h * p + j] = aj;
                 }
@@ -415,7 +468,7 @@ impl PreparedController {
                 } else {
                     0.0
                 };
-                let bh = quantize_scalar(rhs, scalar, "b_hat")?;
+                let bh = quantize_scalar(rhs, hs_quant_scalar, "b_hat")?;
                 orig_b_hat[h] = bh;
                 centered.b_hat[h] = bh;
                 centered.a_hat[h * p..(h + 1) * p].fill(0.0);
@@ -423,10 +476,12 @@ impl PreparedController {
         }
 
         // Compute tight, provably `fl_T`-sound `tol`-padded normalized AABBs via
-        // `fbbt_tighten_norm` + `lp_certified_max_support` (also collecting extreme vertices for OHDD).
+        // `fbbt_tighten_norm` + `lp_certified_max_support` (also collecting extreme vertices for OHDD / FastBst).
         let mut reg_lo_hat = vec![0.0_f64; nr * p];
         let mut reg_hi_hat = vec![0.0_f64; nr * p];
-        let collect_ev = opts.index_mode == CodegenIndexMode::TondelOhdd;
+        let collect_ev = opts.index_mode == CodegenIndexMode::TondelOhdd
+            || (opts.index_mode == CodegenIndexMode::FastBst
+                && (nr <= 1024 || opts.clip_prune_saturated));
         let ev_stride = 2 * p * p;
         let mut extreme_verts = if collect_ev {
             vec![0.0_f32; nr * ev_stride]
@@ -434,11 +489,11 @@ impl PreparedController {
             Vec::new()
         };
 
-        let target_u = match scalar {
+        let target_u = match hs_quant_scalar {
             ScalarType::F64 => f64::EPSILON,
             ScalarType::F32 => f32::EPSILON as f64,
         };
-        let norm_pad_margin = match scalar {
+        let norm_pad_margin = match hs_quant_scalar {
             ScalarType::F64 => 16.0 * f64::EPSILON,
             ScalarType::F32 => 8.0 * (f32::EPSILON as f64),
         };
@@ -536,18 +591,17 @@ impl PreparedController {
                     reg_lo_hat[base + j] - norm_pad_margin * (1.0 + reg_lo_hat[base + j].abs());
                 let hi_w =
                     reg_hi_hat[base + j] + norm_pad_margin * (1.0 + reg_hi_hat[base + j].abs());
-                reg_lo_hat[base + j] = match scalar {
-                    ScalarType::F64 => quantize_scalar(lo_w, scalar, "leaf_bounds")?,
+                reg_lo_hat[base + j] = match hs_quant_scalar {
+                    ScalarType::F64 => quantize_scalar(lo_w, ScalarType::F64, "leaf_bounds")?,
                     ScalarType::F32 => quantize_f32_directed(lo_w, false, "leaf_bounds")?,
                 };
-                reg_hi_hat[base + j] = match scalar {
-                    ScalarType::F64 => quantize_scalar(hi_w, scalar, "leaf_bounds")?,
+                reg_hi_hat[base + j] = match hs_quant_scalar {
+                    ScalarType::F64 => quantize_scalar(hi_w, ScalarType::F64, "leaf_bounds")?,
                     ScalarType::F32 => quantize_f32_directed(hi_w, true, "leaf_bounds")?,
                 };
             }
         }
 
-        // Single Source of Truth Farkas isolation & sound stabbing WCET certificate.
         let aabb = RegionAabbBounds {
             p,
             n_regions: nr,
@@ -555,7 +609,6 @@ impl PreparedController {
             hi: reg_hi_hat,
             extreme_verts,
         };
-        let iso = certify_region_isolation_farkas(&centered, &aabb, tol, is_f32, Some(actual_buf));
 
         let (
             index,
@@ -567,7 +620,43 @@ impl PreparedController {
             laws,
             wcet,
         ) = match opts.index_mode {
+            CodegenIndexMode::FastBst => {
+                let (fbst, wcet) = PreparedFastBst::build(
+                    sol,
+                    &out_rows,
+                    &centered,
+                    &aabb,
+                    &c_eff,
+                    &s_eff,
+                    &inv_s_emitted,
+                    boundary_policy,
+                    output_clip.as_ref(),
+                    extra_clip_bytes,
+                    opts,
+                )?;
+                (
+                    PreparedIndex::FastBst(fbst),
+                    Vec::new(),
+                    Vec::new(),
+                    true,
+                    HalfspaceStorage::Flat {
+                        a_hat: Vec::new(),
+                        b_hat: Vec::new(),
+                    },
+                    true,
+                    Vec::new(),
+                    wcet,
+                )
+            }
             CodegenIndexMode::Bvh => {
+                // Single Source of Truth Farkas isolation & sound stabbing WCET certificate.
+                let iso = certify_region_isolation_farkas(
+                    &centered,
+                    &aabb,
+                    tol,
+                    is_f32 || table_is_f32,
+                    Some(actual_buf),
+                );
                 // Build Binned-SAH DFS-preorder flat BVH over tight normalized AABBs.
                 let mut bvh_nodes =
                     Vec::with_capacity((nr / opts.max_bvh_leaf_size.max(1)).max(1) * 2);
@@ -689,13 +778,32 @@ impl PreparedController {
                 }
 
                 let (laws, _emit_mid) = build_centered_laws(
-                    sol, &out_rows, &bvh_order, &aabb.lo, &aabb.hi, &c_eff, &s_eff, scalar, false,
+                    sol,
+                    &out_rows,
+                    &bvh_order,
+                    &aabb.lo,
+                    &aabb.hi,
+                    &c_eff,
+                    &s_eff,
+                    scalar,
+                    storage_scalar,
+                    false,
                 )?;
 
                 let idx_u16 = n_nodes <= 65_535 && nr <= 65_535;
                 let hs_off_u16 = nh <= 65_535;
-                let (halfspaces, hs_payload_bytes, provably_finite_dots) =
-                    build_bvh_halfspace_storage(a_hat, b_hat, nh, p, &dom_max_abs, scalar)?;
+                let (halfspaces, hs_payload_bytes, raw_provably_finite) =
+                    build_bvh_halfspace_storage(
+                        a_hat,
+                        b_hat,
+                        nh,
+                        p,
+                        &dom_max_abs,
+                        scalar,
+                        storage_scalar,
+                    )?;
+                let provably_finite_dots =
+                    raw_provably_finite && boundary_policy != CodegenBoundaryPolicy::Extrapolate;
                 let wcet = WcetReport::compute(
                     p,
                     n_out,
@@ -712,6 +820,10 @@ impl PreparedController {
                         hs_off_u16,
                         hs_payload_bytes,
                         provably_finite_dots,
+                        storage_scalar,
+                        boundary_policy,
+                        extra_domain_bytes,
+                        extra_clip_bytes,
                     },
                 )?;
                 (
@@ -733,6 +845,13 @@ impl PreparedController {
                 )
             }
             CodegenIndexMode::TondelOhdd => {
+                let iso = certify_region_isolation_farkas(
+                    &centered,
+                    &aabb,
+                    tol,
+                    is_f32 || table_is_f32,
+                    Some(actual_buf),
+                );
                 let mut region_isolated_bits = iso.pack_bits();
                 if region_isolated_bits.is_empty() {
                     region_isolated_bits.push(0);
@@ -747,6 +866,7 @@ impl PreparedController {
                     &c_eff,
                     &s_eff,
                     scalar,
+                    storage_scalar,
                     true,
                 )?;
                 let (
@@ -766,6 +886,9 @@ impl PreparedController {
                     nh,
                     tol,
                     emit_region_mid,
+                    boundary_policy,
+                    extra_domain_bytes,
+                    extra_clip_bytes,
                     opts,
                 )?;
                 (
@@ -786,13 +909,18 @@ impl PreparedController {
             n_full,
             n_out,
             scalar,
+            storage_scalar,
+            boundary_policy,
             tol,
             tie_eps,
             strict_cutoff,
+            dom_lo,
+            dom_hi,
             dom_lo_pad,
             dom_hi_pad,
             theta_center: c_eff,
             theta_inv_scale: inv_s_emitted,
+            output_clip,
             index,
             region_isolated_bits,
             hs_offsets,
@@ -802,6 +930,67 @@ impl PreparedController {
             laws,
             wcet,
         })
+    }
+}
+
+fn build_output_clip(
+    min_opt: Option<&[f64]>,
+    max_opt: Option<&[f64]>,
+    n_out: usize,
+    scalar: ScalarType,
+) -> Result<Option<OutputClipBounds>, CodegenError> {
+    if let Some(m) = min_opt {
+        if m.len() != n_out {
+            return Err(CodegenError::InvalidOption(format!(
+                "output_clip_min length ({}) != n_out ({n_out})",
+                m.len()
+            )));
+        }
+    }
+    if let Some(m) = max_opt {
+        if m.len() != n_out {
+            return Err(CodegenError::InvalidOption(format!(
+                "output_clip_max length ({}) != n_out ({n_out})",
+                m.len()
+            )));
+        }
+    }
+    let mut mins = vec![None; n_out];
+    let mut maxs = vec![None; n_out];
+    let mut any_bound = false;
+    for i in 0..n_out {
+        let raw_lo = min_opt.and_then(|m| m[i].is_finite().then_some(m[i]));
+        let raw_hi = max_opt.and_then(|m| m[i].is_finite().then_some(m[i]));
+        if let (Some(lo), Some(hi)) = (raw_lo, raw_hi) {
+            if lo > hi {
+                return Err(CodegenError::InvalidOption(format!(
+                    "output_clip_min[{i}] ({lo}) > output_clip_max[{i}] ({hi})"
+                )));
+            }
+        }
+        if let Some(v) = raw_lo {
+            mins[i] = Some(quantize_scalar(v, scalar, "output_clip_min")?);
+            any_bound = true;
+        }
+        if let Some(v) = raw_hi {
+            maxs[i] = Some(quantize_scalar(v, scalar, "output_clip_max")?);
+            any_bound = true;
+        }
+        if let (Some(lo), Some(hi)) = (mins[i], maxs[i]) {
+            if lo > hi {
+                return Err(CodegenError::InvalidOption(format!(
+                    "output_clip_min[{i}] ({lo}) > output_clip_max[{i}] ({hi})"
+                )));
+            }
+        }
+    }
+    if any_bound {
+        Ok(Some(OutputClipBounds {
+            min: mins,
+            max: maxs,
+        }))
+    } else {
+        Ok(None)
     }
 }
 
@@ -892,8 +1081,9 @@ fn build_bvh_halfspace_storage(
     p: usize,
     dom_max_abs: &[f64],
     scalar: ScalarType,
+    storage_scalar: ScalarType,
 ) -> Result<(HalfspaceStorage, usize, bool), CodegenError> {
-    let s = scalar.size_bytes();
+    let s = storage_scalar.size_bytes();
     let stride = p + 1;
     let flat_bytes = nh
         .max(1)
@@ -910,7 +1100,7 @@ fn build_bvh_halfspace_storage(
     let mut hs_refs = Vec::with_capacity(nh);
     for h in 0..nh {
         let (ckey, was_neg, canon_row) =
-            canonicalize_plane_bits(&a_hat[h * p..(h + 1) * p], b_hat[h], scalar);
+            canonicalize_plane_bits(&a_hat[h * p..(h + 1) * p], b_hat[h], storage_scalar);
         let pid = if let Some(&existing) = plane_map.get(&ckey) {
             existing
         } else {
@@ -976,6 +1166,7 @@ fn build_centered_laws(
     c_eff: &[f64],
     s_eff: &[f64],
     scalar: ScalarType,
+    storage_scalar: ScalarType,
     allow_elide_mid: bool,
 ) -> Result<(Vec<f64>, bool), CodegenError> {
     let p = sol.p;
@@ -1002,9 +1193,24 @@ fn build_centered_laws(
         for j in 0..p {
             let lo = aabb_lo[r * p + j];
             let hi = aabb_hi[r * p + j];
-            mid_hat[j] = match scalar {
-                ScalarType::F64 => (0.5_f64 * lo) + (0.5_f64 * hi),
-                ScalarType::F32 => ((0.5_f32 * (lo as f32)) + (0.5_f32 * (hi as f32))) as f64,
+            let lo_q = match storage_scalar {
+                ScalarType::F64 => lo,
+                ScalarType::F32 => (lo as f32) as f64,
+            };
+            let hi_q = match storage_scalar {
+                ScalarType::F64 => hi,
+                ScalarType::F32 => (hi as f32) as f64,
+            };
+            // In BVH (`allow_elide_mid == false`), C99 computes `mid_j = 0.5*(scalar_t)lo + 0.5*(scalar_t)hi`
+            // in compute `scalar` precision; in OHDD, `region_mid` is stored pre-computed in `storage_scalar`.
+            let mid_scalar = if allow_elide_mid {
+                storage_scalar
+            } else {
+                scalar
+            };
+            mid_hat[j] = match mid_scalar {
+                ScalarType::F64 => (0.5_f64 * lo_q) + (0.5_f64 * hi_q),
+                ScalarType::F32 => ((0.5_f32 * (lo_q as f32)) + (0.5_f32 * (hi_q as f32))) as f64,
             };
             half_span[j] = 0.5 * (hi - lo).abs();
             reg_max_abs[j] = lo.abs().max(hi.abs());
@@ -1043,9 +1249,9 @@ fn build_centered_laws(
             } else {
                 gz_val + h1 + h2
             };
-            let g_loc_q = quantize_scalar(g_local, scalar, "g_hat")?;
+            let g_loc_q = quantize_scalar(g_local, storage_scalar, "g_hat")?;
             for &v in &f_hat_f64 {
-                laws.push(quantize_scalar(v, scalar, "f_hat")?);
+                laws.push(quantize_scalar(v, storage_scalar, "f_hat")?);
             }
             laws.push(g_loc_q);
 
@@ -1061,7 +1267,7 @@ fn build_centered_laws(
                 } else {
                     gz_val + h1
                 };
-                match quantize_scalar(g_orig, scalar, "g_hat") {
+                match quantize_scalar(g_orig, storage_scalar, "g_hat") {
                     Ok(gq) => {
                         let mut amp_orig = gq.abs();
                         let mut amp_loc = g_loc_q.abs();
@@ -1070,7 +1276,7 @@ fn build_centered_laws(
                             amp_orig = fmadd(fj, reg_max_abs[j], amp_orig);
                             amp_loc = fmadd(fj, half_span[j], amp_loc);
                         }
-                        let well_cond = match scalar {
+                        let well_cond = match storage_scalar {
                             ScalarType::F32 => amp_orig <= 4.0 * amp_loc,
                             ScalarType::F64 => amp_orig <= 64.0 * amp_loc,
                         };

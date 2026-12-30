@@ -3,9 +3,10 @@
 //! and exact saddle-point direct solvers.
 
 use empqp_core::cpu::{fmadd, CpuTier};
-use empqp_core::eft::{eft_affine_eval, eft_affine_sub, f64_to_f32_up};
-use empqp_core::linalg::RowEquilibratedKktSolver;
-use empqp_core::types::MpqpRaw;
+use empqp_core::eft::{eft_affine_eval, eft_affine_sub, eft_dot, f64_to_f32_up};
+use empqp_core::linalg::{pivoted_qr, qr_extract_q, RowEquilibratedKktSolver};
+use empqp_core::problem::classify_problem_with_chol;
+use empqp_core::types::{MpqpRaw, ProblemClass};
 
 use crate::index::simd_index;
 
@@ -193,7 +194,15 @@ impl SchurQpCore {
                 a_inf_norm = a_inf_norm.max(rs);
             }
         }
-        let (h_inv, h_cond_ratio, h_inv_inf_ub, h_inv_err_inf_ub) = invert_sym_pd(n, &h_sym)?;
+        let Some((h_inv, h_cond_ratio, h_inv_inf_ub, h_inv_err_inf_ub)) = invert_sym_pd(n, &h_sym)
+        else {
+            if n_eq > 0 {
+                return Self::try_from_raw_eq_nullspace_spd(
+                    raw, &is_eq, &h_sym, h_inf_norm, a_inf_norm, a_row_l1,
+                );
+            }
+            return None;
+        };
 
         #[inline]
         fn max_or_inf(a: f64, b: f64) -> f64 {
@@ -1203,6 +1212,490 @@ impl SchurQpCore {
             g_stat_err,
             xe_stat_err,
             h_inv,
+            h_tilde,
+            m_mat,
+            g_mat,
+            xe0,
+            xe,
+            ru0,
+            ru_t,
+            lame0,
+            lame,
+            me_inv_ae_hinv_at,
+            m_f32_pad8,
+            ru0_f32_pad8,
+            ru_t_f32_pad8,
+            a_row_l1,
+            a_row_l1_f32,
+            g_err_ub,
+            daqp_p1_scale,
+            daqp_p0_scale,
+        })
+    }
+
+    /// Equality-nullspace strictly convex (`Z^T H Z > 0` with full-row-rank `A_eq`) Schur core
+    /// fallback when ambient `H` is singular/PSD/indefinite along `row(A_eq)`.
+    ///
+    /// Uses the exact saddle inverse identity
+    /// `[H, A_E^T; A_E, 0]^{-1} = [H_tilde, P_E; P_E^T, -S_E]`, where
+    /// `H_tilde = Q_2 (Q_2^T H Q_2)^{-1} Q_2^T` satisfies `A_E H_tilde = 0`,
+    /// `(x_e(theta), lam_e(theta))` solves `[H, A_E^T; A_E, 0] [x_e; lam_e] = [-g(theta); b_E(theta)]`,
+    /// and `me_inv_ae_hinv_at = P_E^T A^T` recovers exact equality multipliers
+    /// `lam_E = lam_e(theta) - (P_E^T A_W^T) lam_W`.
+    /// Sets `well_conditioned_h = false` and `well_conditioned_ru = false` so online queries
+    /// always route through exact saddle-point polish and full original-space KKT verification.
+    fn try_from_raw_eq_nullspace_spd(
+        raw: &MpqpRaw,
+        is_eq: &[bool],
+        h_sym: &[f64],
+        h_inf_norm: f64,
+        a_inf_norm: f64,
+        a_row_l1: Vec<f64>,
+    ) -> Option<Self> {
+        let (n, m, p, n_eq) = (raw.n, raw.m, raw.p, raw.n_eq);
+        if n_eq == 0 || n_eq > n || raw.eq.len() != n_eq {
+            return None;
+        }
+        let eq_count = is_eq.iter().filter(|&&f| f).count();
+        if eq_count != n_eq {
+            return None;
+        }
+        if !h_sym.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+
+        let safe_l2_norm = |slice: &[f64]| -> f64 {
+            let mut mx = 0.0f64;
+            for &v in slice {
+                if !v.is_finite() {
+                    return f64::NAN;
+                }
+                let av = v.abs();
+                if av > mx {
+                    mx = av;
+                }
+            }
+            if mx == 0.0 {
+                return 0.0;
+            }
+            let mut acc = 0.0f64;
+            for &v in slice {
+                let s = v / mx;
+                acc = fmadd(s, s, acc);
+            }
+            mx * acc.sqrt()
+        };
+
+        let mut at_eq = vec![0.0f64; n * n_eq];
+        for (e, &eq_idx) in raw.eq.iter().enumerate() {
+            let r = eq_idx as usize;
+            if r >= m {
+                return None;
+            }
+            let row = &raw.a[r * n..(r + 1) * n];
+            let nrm = safe_l2_norm(row);
+            if !(nrm > 0.0 && nrm.is_finite()) {
+                return None;
+            }
+            for i in 0..n {
+                at_eq[i * n_eq + e] = row[i] / nrm;
+            }
+        }
+        let qr = pivoted_qr(&at_eq, n, n_eq, 1e-12);
+        if qr.rank != n_eq {
+            return None;
+        }
+        let q_full = qr_extract_q(&qr);
+        let n_red = n - n_eq;
+
+        let (h_tilde, h_cond_ratio) = if n_red == 0 {
+            (vec![0.0f64; n * n], 1.0f64)
+        } else {
+            let mut q_cols = vec![vec![0.0f64; n]; n_red];
+            for j in 0..n_red {
+                for i in 0..n {
+                    q_cols[j][i] = q_full[i * n + (n_eq + j)];
+                }
+            }
+            let mut hz_cols = vec![vec![0.0f64; n]; n_red];
+            let mut abs_hz_cols = vec![vec![0.0f64; n]; n_red];
+            for i in 0..n {
+                let h_row = &h_sym[i * n..(i + 1) * n];
+                for j in 0..n_red {
+                    let (hi, lo) = eft_dot(h_row, &q_cols[j]);
+                    hz_cols[j][i] = hi + lo;
+                    let mut abs_acc = 0.0f64;
+                    for k in 0..n {
+                        abs_acc = fmadd(h_row[k].abs(), q_cols[j][k].abs(), abs_acc);
+                    }
+                    abs_hz_cols[j][i] = abs_acc;
+                }
+            }
+            let mut h_red = vec![0.0f64; n_red * n_red];
+            let mut proj_h_abs_max = 0.0f64;
+            for i in 0..n_red {
+                for j in 0..n_red {
+                    let (hi, lo) = eft_dot(&q_cols[i], &hz_cols[j]);
+                    h_red[i * n_red + j] = hi + lo;
+                    let mut abs_acc = 0.0f64;
+                    for k in 0..n {
+                        abs_acc = fmadd(q_cols[i][k].abs(), abs_hz_cols[j][k], abs_acc);
+                    }
+                    proj_h_abs_max = proj_h_abs_max.max(abs_acc);
+                }
+            }
+            for i in 0..n_red {
+                for j in (i + 1)..n_red {
+                    let a = h_red[i * n_red + j];
+                    let b = h_red[j * n_red + i];
+                    let avg = if a == b { a } else { 0.5 * a + 0.5 * b };
+                    h_red[i * n_red + j] = avg;
+                    h_red[j * n_red + i] = avg;
+                }
+            }
+            if !h_red.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let tol_qr_1st = ((n as f64) * 64.0 * f64::EPSILON).clamp(1e-13, 1e-11);
+            let h_red_max = h_red.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
+            if h_red_max <= tol_qr_1st * proj_h_abs_max {
+                return None;
+            }
+            let (red_class, _, _, _) = classify_problem_with_chol(&h_red, n_red);
+            if red_class != ProblemClass::StrictConvexQp {
+                return None;
+            }
+            let (h_red_inv, h_red_cr, _, _) = invert_sym_pd(n_red, &h_red)?;
+
+            let mut tmp = vec![0.0f64; n_red * n];
+            for r in 0..n_red {
+                for j in 0..n {
+                    let mut s = 0.0f64;
+                    for c in 0..n_red {
+                        s = fmadd(h_red_inv[r * n_red + c], q_cols[c][j], s);
+                    }
+                    if !s.is_finite() {
+                        return None;
+                    }
+                    tmp[r * n + j] = s;
+                }
+            }
+            let mut ht = vec![0.0f64; n * n];
+            for i in 0..n {
+                for j in i..n {
+                    let mut s = 0.0f64;
+                    for r in 0..n_red {
+                        s = fmadd(q_cols[r][i], tmp[r * n + j], s);
+                    }
+                    if !s.is_finite() {
+                        return None;
+                    }
+                    ht[i * n + j] = s;
+                    ht[j * n + i] = s;
+                }
+            }
+            (ht, h_red_cr)
+        };
+
+        // Factor the equality saddle system `K_E = [H, A_E^T; A_E, 0]` (`d = n + n_eq`), which is
+        // nonsingular whenever `A_E` has full row rank and `Q_2^T H Q_2 > 0`.
+        let d = n + n_eq;
+        let mut kmat = vec![0.0f64; d * d];
+        for i in 0..n {
+            for j in 0..n {
+                kmat[i * d + j] = h_sym[i * n + j];
+            }
+        }
+        for (e, &eq_idx) in raw.eq.iter().enumerate() {
+            let row = &raw.a[(eq_idx as usize) * n..(eq_idx as usize + 1) * n];
+            for j in 0..n {
+                kmat[(n + e) * d + j] = row[j];
+                kmat[j * d + (n + e)] = row[j];
+            }
+        }
+        let kkt = RowEquilibratedKktSolver::factor(&kmat, d).ok()?;
+
+        let mut rhs = vec![0.0f64; d];
+        let mut sol = vec![0.0f64; d];
+        let solve_ke = |rhs_in: &[f64], sol_out: &mut [f64]| -> Option<()> {
+            if !rhs_in.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            if rhs_in.iter().all(|&v| v == 0.0) {
+                sol_out.fill(0.0);
+                return Some(());
+            }
+            let res = kkt.solve_with_eft_ir(rhs_in, sol_out, 4).ok()?;
+            if !res.converged || !sol_out.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            Some(())
+        };
+
+        for i in 0..n {
+            rhs[i] = -raw.f[i];
+        }
+        for (e, &eq_idx) in raw.eq.iter().enumerate() {
+            rhs[n + e] = raw.b[eq_idx as usize];
+        }
+        solve_ke(&rhs, &mut sol)?;
+        let xe0 = sol[..n].to_vec();
+        let lame0 = sol[n..d].to_vec();
+
+        let mut xe = vec![0.0f64; n * p];
+        let mut lame = vec![0.0f64; n_eq * p];
+        for j in 0..p {
+            for i in 0..n {
+                rhs[i] = -raw.f_th[i * p + j];
+            }
+            for (e, &eq_idx) in raw.eq.iter().enumerate() {
+                rhs[n + e] = raw.b_th[(eq_idx as usize) * p + j];
+            }
+            solve_ke(&rhs, &mut sol)?;
+            for i in 0..n {
+                xe[i * p + j] = sol[i];
+            }
+            for e in 0..n_eq {
+                lame[e * p + j] = sol[n + e];
+            }
+        }
+
+        // Solve `K_E [P_E[:, e]; -S_E[:, e]] = [0; e_e]` to form `me_inv_ae_hinv_at = P_E^T A^T`.
+        let mut me_inv_ae_hinv_at = vec![0.0f64; n_eq * m];
+        for e in 0..n_eq {
+            rhs.fill(0.0);
+            rhs[n + e] = 1.0;
+            solve_ke(&rhs, &mut sol)?;
+            let pe_col = &sol[..n];
+            for i in 0..m {
+                let (hi, lo) = eft_dot(pe_col, &raw.a[i * n..(i + 1) * n]);
+                let val = hi + lo;
+                if !val.is_finite() {
+                    return None;
+                }
+                me_inv_ae_hinv_at[e * m + i] = val;
+            }
+        }
+
+        let m_pad = (m + 3) & !3;
+        let m_pad8 = (m + 7) & !7;
+        let n_pad = (n + 3) & !3;
+
+        let mut g_mat = vec![0.0f64; m * n];
+        for i in 0..m {
+            if is_eq[i] {
+                continue;
+            }
+            for j in 0..n {
+                let mut s = 0.0f64;
+                for k in 0..n {
+                    s = fmadd(raw.a[i * n + k], h_tilde[k * n + j], s);
+                }
+                g_mat[i * n + j] = s;
+            }
+        }
+
+        let mut m_mat = vec![0.0f64; m * m_pad];
+        let mut max_m_abs = 0.0f64;
+        for i in 0..m {
+            if is_eq[i] {
+                continue;
+            }
+            let mut s = 0.0f64;
+            let mut abs_s = 0.0f64;
+            for k in 0..n {
+                let gik = g_mat[i * n + k];
+                let aik = raw.a[i * n + k];
+                s = fmadd(gik, aik, s);
+                abs_s = fmadd(gik.abs(), aik.abs(), abs_s);
+            }
+            if s < 0.0 && s >= -1e-13 * abs_s.max(1.0) {
+                s = 0.0;
+            }
+            m_mat[i * m_pad + i] = s;
+            let sa = s.abs();
+            if !sa.is_finite() {
+                max_m_abs = f64::INFINITY;
+            } else if max_m_abs.is_finite() && sa > max_m_abs {
+                max_m_abs = sa;
+            }
+        }
+        for i in 0..m {
+            if is_eq[i] {
+                continue;
+            }
+            for j in (i + 1)..m {
+                if is_eq[j] {
+                    continue;
+                }
+                let mut s_ij = 0.0f64;
+                let mut s_ji = 0.0f64;
+                for k in 0..n {
+                    s_ij = fmadd(g_mat[i * n + k], raw.a[j * n + k], s_ij);
+                    s_ji = fmadd(g_mat[j * n + k], raw.a[i * n + k], s_ji);
+                }
+                let s = if s_ij == s_ji {
+                    s_ij
+                } else {
+                    0.5 * s_ij + 0.5 * s_ji
+                };
+                m_mat[i * m_pad + j] = s;
+                m_mat[j * m_pad + i] = s;
+                let sa = s.abs();
+                if !sa.is_finite() {
+                    max_m_abs = f64::INFINITY;
+                } else if max_m_abs.is_finite() && sa > max_m_abs {
+                    max_m_abs = sa;
+                }
+            }
+        }
+
+        let mut tmag = vec![f64::INFINITY; p];
+        for j in 0..p {
+            if j < raw.thmin.len() && j < raw.thmax.len() {
+                let lo = raw.thmin[j];
+                let hi = raw.thmax[j];
+                if lo.is_finite() && hi.is_finite() && lo <= hi {
+                    let s_raw = 0.5 * hi - 0.5 * lo;
+                    let dom_pad = if s_raw.is_finite() && s_raw > 0.0 {
+                        1e-3 * s_raw
+                    } else {
+                        1.0
+                    };
+                    let tm = lo.abs().max(hi.abs()) + dom_pad;
+                    if tm.is_finite() {
+                        tmag[j] = tm;
+                    }
+                }
+            }
+        }
+
+        let mut ru0 = vec![1.0f64; m_pad];
+        let mut ru_t = vec![0.0f64; p * m_pad];
+        let mut xe_cols = vec![0.0f64; p * n];
+        for j in 0..p {
+            for k in 0..n {
+                xe_cols[j * n + k] = xe[k * p + j];
+            }
+        }
+        let mut max_ru_est = 0.0f64;
+        for i in 0..m {
+            if is_eq[i] {
+                ru0[i] = 0.0;
+                continue;
+            }
+            let a_row = &raw.a[i * n..(i + 1) * n];
+            ru0[i] = eft_affine_sub(raw.b[i], a_row, &xe0);
+            let mut ru_online_i = ru0[i].abs();
+            if !ru_online_i.is_finite() {
+                ru_online_i = f64::INFINITY;
+            }
+            for j in 0..p {
+                let xe_col = &xe_cols[j * n..(j + 1) * n];
+                let rt = eft_affine_sub(raw.b_th[i * p + j], a_row, xe_col);
+                ru_t[j * m_pad + i] = rt;
+                if !rt.is_finite() || !tmag[j].is_finite() {
+                    ru_online_i = f64::INFINITY;
+                } else if ru_online_i.is_finite() {
+                    ru_online_i = fmadd(rt.abs(), tmag[j], ru_online_i);
+                }
+            }
+            if !ru_online_i.is_finite() {
+                max_ru_est = f64::INFINITY;
+            } else if max_ru_est.is_finite() && ru_online_i > max_ru_est {
+                max_ru_est = ru_online_i;
+            }
+        }
+
+        let mut g_err_ub = vec![f64::INFINITY; m];
+        for i in 0..m {
+            if is_eq[i] {
+                g_err_ub[i] = 0.0;
+            }
+        }
+        let mut a_row_l1_f32 = vec![0.0f32; m_pad8];
+        for i in 0..m {
+            let v = a_row_l1[i];
+            a_row_l1_f32[i] = if v.is_finite() && v >= 0.0 {
+                f64_to_f32_up(v)
+            } else {
+                f32::INFINITY
+            };
+        }
+
+        let mut m_f32_pad8 = vec![0.0f32; m * m_pad8];
+        for i in 0..m {
+            for j in 0..m {
+                m_f32_pad8[i * m_pad8 + j] = m_mat[i * m_pad + j] as f32;
+            }
+        }
+        let mut ru0_f32_pad8 = vec![1.0f32; m_pad8];
+        let mut ru_t_f32_pad8 = vec![0.0f32; p * m_pad8];
+        for i in 0..m {
+            ru0_f32_pad8[i] = ru0[i] as f32;
+        }
+        for d_idx in 0..p {
+            for i in 0..m {
+                ru_t_f32_pad8[d_idx * m_pad8 + i] = ru_t[d_idx * m_pad + i] as f32;
+            }
+        }
+
+        let mut daqp_p1_scale = vec![1.0f64; m];
+        let mut daqp_p0_scale = vec![1.0f64; m];
+        let mut sqrt_m_min = f64::INFINITY;
+        let mut sqrt_m_max = 0.0f64;
+        for i in 0..m {
+            if !is_eq[i] {
+                let mii = m_mat[i * m_pad + i];
+                if mii.is_finite() && mii > 1e-30 {
+                    let sm = mii.sqrt();
+                    if sm.is_finite() && sm > 0.0 {
+                        sqrt_m_min = sqrt_m_min.min(sm);
+                        sqrt_m_max = sqrt_m_max.max(sm);
+                    }
+                }
+            }
+        }
+        if sqrt_m_min.is_finite()
+            && sqrt_m_max.is_finite()
+            && sqrt_m_min > 0.0
+            && sqrt_m_max > sqrt_m_min
+        {
+            for i in 0..m {
+                if !is_eq[i] {
+                    let mii = m_mat[i * m_pad + i];
+                    if mii.is_finite() && mii > 1e-30 {
+                        let sm = mii.sqrt();
+                        if sm.is_finite() && sm > 0.0 {
+                            daqp_p1_scale[i] = (sqrt_m_max / sm).clamp(1.0, 16.0);
+                            daqp_p0_scale[i] = (sm / sqrt_m_min).clamp(1.0, 16.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(Self {
+            raw: raw.clone(),
+            n,
+            m,
+            p,
+            n_eq,
+            m_pad,
+            m_pad8,
+            n_pad,
+            is_eq: is_eq.to_vec(),
+            h_inf_norm,
+            a_inf_norm,
+            max_m_abs,
+            max_ru_est,
+            h_cond_ratio,
+            well_conditioned_ru: false,
+            well_conditioned_h: false,
+            g_max_abs: 0.0,
+            g_stat_err: f64::INFINITY,
+            xe_stat_err: f64::INFINITY,
+            h_inv: vec![0.0f64; n * n],
             h_tilde,
             m_mat,
             g_mat,

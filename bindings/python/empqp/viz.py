@@ -19,7 +19,7 @@ Primary entry points
 - :func:`plot_control_surface_3d` — Exact vector 3D piecewise-affine control-law surface lifted
   directly from convex polygon vertices (zero grid staircasing) with subtle Lambertian shading,
   crisp ridge seams, and optional 2D critical-region floor projection.
-- :func:`plot_value_surface_3d` — Exact vector 3D convex piecewise-quadratic value-function surface
+- :func:`plot_value_surface_3d` — Exact vector 3D piecewise-quadratic value-function surface
   $V^*(\\theta)$ with curvature-preserving polygon subdivision, exact 3D switching seam curves,
   and optional 2D critical-region floor projection.
 - :func:`apply_publication_style` / :func:`save_figure` — Clean light-mode styling and SVG/PNG export.
@@ -31,7 +31,6 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import struct
-import tempfile
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, Tuple, Union
 import warnings
 import zlib
@@ -129,8 +128,16 @@ def _parse_empqpsol_geometry_bytes(raw: bytes) -> _SolGeometry:
         raise ValueError("Invalid EMPQPSOL header: non-zero reserved bytes")
     if (sol_flags & ~0x0F) != 0:
         raise ValueError(f"Invalid EMPQPSOL sol_flags: 0x{sol_flags:04x}")
-    if p <= 0:
-        raise ValueError(f"Invalid EMPQPSOL parameter dimension p={p}")
+    if _status > 9:
+        raise ValueError(f"Invalid EMPQPSOL status code: {_status}")
+    if _prob_class > 6:
+        raise ValueError(f"Invalid EMPQPSOL problem_class code: {_prob_class}")
+    if n <= 0 or p <= 0:
+        raise ValueError(f"Invalid EMPQPSOL dimensions n={n}, p={p}")
+    if (sol_flags & 0x08) != 0 and ny == 0:
+        raise ValueError("Invalid EMPQPSOL header: output-map flag set with ny=0")
+    if not math.isfinite(_min_rad) or _min_rad < 0.0:
+        raise ValueError(f"Invalid EMPQPSOL min_norm_radius: {_min_rad}")
     expected_len = _EMPSOL10_HEADER_SIZE + payload_len
     if len(raw) != expected_len:
         raise ValueError(f"EMPQPSOL length mismatch: expected {expected_len}, got {len(raw)}")
@@ -232,7 +239,13 @@ def _read_empqpsol_header_bounds(path: Path) -> Tuple[int, int, int, int, int, A
             or header_size != _EMPSOL10_HEADER_SIZE
             or _reserved != b"\x00" * 8
             or (_sol_flags & ~0x0F) != 0
+            or _status > 9
+            or _prob_class > 6
+            or n <= 0
             or p <= 0
+            or ((_sol_flags & 0x08) != 0 and ny == 0)
+            or not math.isfinite(_min_rad)
+            or _min_rad < 0.0
         ):
             raise ValueError(f"Invalid EMPQPSOL file header in {path}")
         box_bytes = fh.read(p * 16)
@@ -246,20 +259,38 @@ def _read_empqpsol_header_bounds(path: Path) -> Tuple[int, int, int, int, int, A
 
 
 def _load_geometry(sol: SolutionSource) -> _SolGeometry:
-    """Load exact EMPQPSOL 1.0 halfspace geometry from a :class:`Solution` or ``.empqpsol`` path."""
+    """Load exact halfspace geometry from an in-memory :class:`Solution` or ``.empqpsol`` path.
+
+    In-memory :class:`Solution` handles use ``sol.geometry_arrays()`` directly over FFI
+    (zero disk I/O, zero temporary files). File paths parse the CRC32-verified ``EMPQPSOL 1.0``
+    binary directly.
+    """
     if isinstance(sol, (str, Path)):
         raw = Path(sol).read_bytes()
         return _parse_empqpsol_geometry_bytes(raw)
-    if not hasattr(sol, "save"):
+    if not hasattr(sol, "geometry_arrays"):
         raise TypeError(
             f"Expected an empqp.Solution handle or path to an .empqpsol file, got {type(sol).__name__}"
         )
-    # Use TemporaryDirectory (Windows-safe: avoids open-file lock on NamedTemporaryFile).
-    with tempfile.TemporaryDirectory(prefix="empqp_viz_") as tmpdir:
-        tmp_path = Path(tmpdir) / "sol.empqpsol"
-        sol.save(tmp_path)
-        raw = tmp_path.read_bytes()
-    return _parse_empqpsol_geometry_bytes(raw)
+    np = _require_numpy()
+    g = sol.geometry_arrays()
+    return _SolGeometry(
+        n=int(g.n),
+        m=int(g.m),
+        p=int(g.p),
+        ny=int(g.ny),
+        sol_flags=int(g.aux_flags),
+        n_regions=int(g.n_regions),
+        n_halfspaces=int(g.n_halfspaces),
+        theta_center=np.asarray(g.theta_center, dtype=np.float64),
+        theta_scale=np.asarray(g.theta_scale, dtype=np.float64),
+        lb_th=np.asarray(g.lb_th, dtype=np.float64),
+        ub_th=np.asarray(g.ub_th, dtype=np.float64),
+        offsets=np.asarray(g.offsets, dtype=np.uint64),
+        a_reg=np.asarray(g.a_reg, dtype=np.float64),
+        b_reg=np.asarray(g.b_reg, dtype=np.float64),
+        cheb_centers=np.asarray(g.cheb_centers, dtype=np.float64),
+    )
 
 
 def _open_solution_handle(sol: SolutionSource) -> Tuple["Solution", bool]:
@@ -397,6 +428,12 @@ def _resolve_2d_slice_context(
     if need_box and (lb_th is None or ub_th is None):
         if isinstance(sol, (str, Path)):
             _, _, _, _, _, lb_th, ub_th = _read_empqpsol_header_bounds(Path(sol))
+        elif hasattr(sol, "domain_normalization"):
+            np = _require_numpy()
+            tc, ts, _ = sol.domain_normalization()
+            tc_arr = np.asarray(tc, dtype=np.float64)
+            ts_arr = np.asarray(ts, dtype=np.float64)
+            lb_th, ub_th = tc_arr - ts_arr, tc_arr + ts_arr
         elif n_regions <= 50_000:
             geom_opt = _load_geometry(sol)
             lb_th, ub_th = geom_opt.lb_th, geom_opt.ub_th
@@ -1739,26 +1776,34 @@ def plot_regions(
     xb, yb, fixed_map, geom = _resolve_2d_slice_context(
         sol, p, n_regions, d0, d1, fixed, bounds, lb_th, ub_th, geom
     )
-    warnings.warn(
-        f"Solution has {n_regions} regions (> max_polygons={max_polygons}); "
-        f"switching to {grid_res}x{grid_res} batch grid rendering.",
-        UserWarning,
-        stacklevel=2,
-    )
-
-    xs = np.linspace(xb[0], xb[1], grid_res)
-    ys = np.linspace(yb[0], yb[1], grid_res)
-    X, Y = np.meshgrid(xs, ys)
-    thetas = np.empty((grid_res * grid_res, p), dtype=np.float64)
-    for j, val in fixed_map.items():
-        thetas[:, j] = val
-    thetas[:, d0] = X.ravel()
-    thetas[:, d1] = Y.ravel()
 
     from ._ffi import EvalPrecision, EvalStatus, FallbackPolicy
 
     sol_h, owned = _open_solution_handle(sol)
     try:
+        if not sol_h.has_primal_laws:
+            raise ValueError(
+                f"Cannot use grid fallback rendering for a geometry-only solution "
+                f"(has_primal_laws == False, n_regions={n_regions} > max_polygons={max_polygons}). "
+                f"Pass `max_polygons={n_regions}` (or larger) to use exact vector polygon rendering, "
+                "or re-solve with `compute_primal_laws=True`."
+            )
+        warnings.warn(
+            f"Solution has {n_regions} regions (> max_polygons={max_polygons}); "
+            f"switching to {grid_res}x{grid_res} batch grid rendering.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+        xs = np.linspace(xb[0], xb[1], grid_res)
+        ys = np.linspace(yb[0], yb[1], grid_res)
+        X, Y = np.meshgrid(xs, ys)
+        thetas = np.empty((grid_res * grid_res, p), dtype=np.float64)
+        for j, val in fixed_map.items():
+            thetas[:, j] = val
+        thetas[:, d0] = X.ravel()
+        thetas[:, d1] = Y.ravel()
+
         with sol_h.evaluator(
             fallback=FallbackPolicy.EXPLICIT_ONLY,
             precision=EvalPrecision.ADAPTIVE_EFT_106,
@@ -1817,6 +1862,7 @@ def plot_control_law(
     labels: Optional[Sequence[str]] = None,
     title: Optional[str] = None,
     publication_style: bool = True,
+    rasterized: bool = True,
 ) -> Tuple[Any, Any]:
     """Plot a piecewise-affine control law ``z*_i(theta)`` (or projected ``y*_i(theta)``).
 
@@ -1842,12 +1888,12 @@ def plot_control_law(
         n, _, p, ny, _ = sol_h.dims
         n_regions = int(sol_h.num_regions)
         if use_output_map:
-            if not sol_h.has_output_map or ny == 0:
+            if ny == 0 or (n_regions > 0 and not sol_h.has_output_map):
                 raise ValueError("`use_output_map=True`, but this solution has no stored output map")
             target_dim = int(ny)
             sym_name = f"y_{{{output_index}}}^*"
         else:
-            if not sol_h.has_primal_laws:
+            if n_regions > 0 and not sol_h.has_primal_laws:
                 raise ValueError(
                     "Solution does not store primal control laws; pass `use_output_map=True` or re-solve with primal laws."
                 )
@@ -1920,27 +1966,30 @@ def plot_control_law(
 
         from ._ffi import EvalPrecision, EvalStatus, FallbackPolicy
 
-        with sol_h.evaluator(
-            fallback=FallbackPolicy.EXPLICIT_ONLY,
-            precision=EvalPrecision.ADAPTIVE_EFT_106,
-        ) as ev:
-            batch = ev.eval_batch(thetas, threads=0)
-
-        hit_flat = batch.status == int(EvalStatus.HIT_EXPLICIT)
         vals_flat = np.full(thetas.shape[0], np.nan, dtype=np.float64)
-        if use_output_map:
-            if np.any(hit_flat):
-                rids_hit = batch.region_ids[hit_flat]
-                uniq_rids, inv_idx = np.unique(rids_hit, return_inverse=True)
-                f_mat = np.empty((uniq_rids.size, p), dtype=np.float64)
-                g_vec = np.empty((uniq_rids.size,), dtype=np.float64)
-                for u_i, rid in enumerate(uniq_rids.tolist()):
-                    Fy, gy = sol_h.region_output_law(int(rid))
-                    f_mat[u_i] = Fy[output_index]
-                    g_vec[u_i] = float(gy[output_index])
-                vals_flat[hit_flat] = np.einsum("ij,ij->i", f_mat[inv_idx], thetas[hit_flat]) + g_vec[inv_idx]
-        else:
-            vals_flat[hit_flat] = batch.z[hit_flat, output_index]
+        if n_regions > 0:
+            with sol_h.evaluator(
+                fallback=FallbackPolicy.EXPLICIT_ONLY,
+                precision=EvalPrecision.ADAPTIVE_EFT_106,
+            ) as ev:
+                batch = ev.eval_batch(thetas, threads=0)
+
+            hit_flat = batch.status == int(EvalStatus.HIT_EXPLICIT)
+            if use_output_map:
+                if np.any(hit_flat):
+                    rids_hit = batch.region_ids[hit_flat]
+                    uniq_rids, inv_idx = np.unique(rids_hit, return_inverse=True)
+                    f_mat = np.empty((uniq_rids.size, p), dtype=np.float64)
+                    g_vec = np.empty((uniq_rids.size,), dtype=np.float64)
+                    for u_i, rid in enumerate(uniq_rids.tolist()):
+                        Fy, gy = sol_h.region_output_law(int(rid))
+                        f_mat[u_i] = Fy[output_index]
+                        g_vec[u_i] = float(gy[output_index])
+                    vals_flat[hit_flat] = (
+                        np.einsum("ij,ij->i", f_mat[inv_idx], thetas[hit_flat]) + g_vec[inv_idx]
+                    )
+            else:
+                vals_flat[hit_flat] = batch.z[hit_flat, output_index]
 
         val_grid = vals_flat.reshape(grid_res, grid_res)
         cm = _get_mpl_cmap(plt, cmap)
@@ -1950,7 +1999,9 @@ def plot_control_law(
             cm = cm.copy()
             cm.set_bad(color="#F4F6F8", alpha=0.0)
         ax.set_facecolor("#F4F6F8")
-        mesh = ax.pcolormesh(X, Y, np.ma.masked_invalid(val_grid), cmap=cm, shading="auto")
+        mesh = ax.pcolormesh(
+            X, Y, np.ma.masked_invalid(val_grid), cmap=cm, shading="auto", rasterized=rasterized
+        )
         if colorbar:
             cbar = fig.colorbar(mesh, ax=ax, label=rf"${sym_name}(\theta)$", fraction=0.046, pad=0.04)
             cbar.outline.set_linewidth(0.6)
@@ -2175,12 +2226,12 @@ def plot_control_surface_3d(
                 f"increase `max_polygons` to render all 3D polygons."
             )
         if use_output_map:
-            if not sol_h.has_output_map or ny == 0:
+            if ny == 0 or (n_regions > 0 and not sol_h.has_output_map):
                 raise ValueError("`use_output_map=True`, but this solution has no stored output map")
             target_dim = int(ny)
             sym_name = f"y_{{{output_index}}}^*"
         else:
-            if not sol_h.has_primal_laws:
+            if n_regions > 0 and not sol_h.has_primal_laws:
                 raise ValueError(
                     "Solution does not store primal control laws; pass `use_output_map=True` or re-solve with primal laws."
                 )
@@ -2401,7 +2452,7 @@ def plot_value_surface_3d(
     labels: Optional[Sequence[str]] = None,
     title: Optional[str] = None,
 ) -> Tuple[Any, Any]:
-    """Render an exact vector 3D convex piecewise-quadratic value function ``V*(theta)``.
+    """Render an exact vector 3D piecewise-quadratic value function ``V*(theta)``.
 
     Requires stored value functions (solve with ``compute_value_fn=True``). Supports both
     continuous elevation shading (``color_by="value"``, default ``"YlGnBu"``) and per-region
@@ -2578,7 +2629,7 @@ def plot_value_surface_3d(
             xlabel=labels[0] if labels and len(labels) >= 1 else rf"$\theta_{{{d0}}}$",
             ylabel=labels[1] if labels and len(labels) >= 2 else rf"$\theta_{{{d1}}}$",
             zlabel=labels[2] if labels and len(labels) >= 3 else r"$V^*(\theta)$",
-            title=title if title is not None else rf"Convex Piecewise-Quadratic Value Function $V^*(\theta)${_slice_suffix(fixed_map)}",
+            title=title if title is not None else rf"Piecewise-Quadratic Value Function $V^*(\theta)${_slice_suffix(fixed_map)}",
             colorbar_spec=cbar_spec,
         )
         return fig, ax

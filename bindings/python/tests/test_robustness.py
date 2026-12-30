@@ -743,6 +743,151 @@ class TestLifecycleAndConcurrentCloseSafety(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"stdlib failed:\n{proc.stderr}")
 
+    def test_round3_viz_header_validation_and_qplayer_contract(self) -> None:
+        import struct
+        import zlib
+        import empqp.viz as viz
+
+        with _make_valid_problem() as prob:
+            sol, _ = prob.solve(threads=1)
+            assert sol is not None
+            with sol:
+                # 1) Corrupt `.empqpsol` headers rejected by both geometry parser and fast header reader.
+                with tempfile.TemporaryDirectory() as td:
+                    valid_p = Path(td) / "valid.empqpsol"
+                    sol.save(valid_p)
+                    raw_ok = bytearray(valid_p.read_bytes())
+
+                    def with_patched_header(**overrides: object) -> bytes:
+                        hdr = list(struct.unpack_from(viz._EMPSOL10_HEADER_FMT, raw_ok, 0))
+                        # fields: magic(0), version(1), header_size(2), status(3), prob_class(4),
+                        #         sol_flags(5), n(6), m(7), p(8), ny(9), n_regions(10), n_hs(11),
+                        #         min_rad(12), payload_len(13), crc(14), reserved(15)
+                        idx_map = {
+                            "status": 3,
+                            "prob_class": 4,
+                            "sol_flags": 5,
+                            "n": 6,
+                            "ny": 9,
+                            "min_rad": 12,
+                        }
+                        for k, v in overrides.items():
+                            hdr[idx_map[k]] = v
+                        buf = bytearray(raw_ok)
+                        struct.pack_into(viz._EMPSOL10_HEADER_FMT, buf, 0, *hdr)
+                        crc = zlib.crc32(buf[:68])
+                        crc = zlib.crc32(buf[72:], crc) & 0xFFFFFFFF
+                        struct.pack_into("<I", buf, 68, crc)
+                        return bytes(buf)
+
+                    for label, patch in (
+                        ("n=0", dict(n=0)),
+                        ("status=99", dict(status=99)),
+                        ("prob_class=99", dict(prob_class=99)),
+                        ("min_rad=-1", dict(min_rad=-1.0)),
+                        ("min_rad=nan", dict(min_rad=float("nan"))),
+                        ("output_map_ny0", dict(sol_flags=0x09, ny=0)),
+                    ):
+                        bad_bytes = with_patched_header(**patch)
+                        with self.assertRaises(ValueError, msg=f"parser must reject {label}"):
+                            viz._parse_empqpsol_geometry_bytes(bad_bytes)
+                        bad_p = Path(td) / f"bad_{label}.empqpsol"
+                        bad_p.write_bytes(bad_bytes)
+                        with self.assertRaises(ValueError, msg=f"header reader must reject {label}"):
+                            viz._read_empqpsol_header_bounds(bad_p)
+
+                # 2) Optional matplotlib check: plot_control_law defaults rasterized=True.
+                try:
+                    import matplotlib
+                    matplotlib.use("Agg")
+                    import matplotlib.pyplot as plt
+                    fig, ax = viz.plot_control_law(sol, grid_res=12)
+                    try:
+                        self.assertTrue(any(c.get_rasterized() for c in ax.collections))
+                    finally:
+                        plt.close(fig)
+                except ImportError:
+                    pass
+
+                # 3) Optional PyTorch QpLayer Round-3 checks.
+                try:
+                    import torch
+                except ImportError:
+                    return
+
+                with empqp.QpLayer(sol, device="cpu:0", threads=2) as layer:
+                    self.assertEqual(layer.device, torch.device("cpu"))
+                    with self.assertRaises(TypeError):
+                        layer.to(object())  # type: ignore[arg-type]
+                    with self.assertRaises(TypeError):
+                        layer.to(unknown_kwarg=1)  # type: ignore[call-overload]
+                    with self.assertRaises(RuntimeError):
+                        layer.to("not_a_device")
+                    with self.assertRaises(RuntimeError) as ctx_meta:
+                        layer.to("meta")
+                    self.assertNotIn("device='meta'", str(ctx_meta.exception))
+
+                # Entering a closed QpLayer must raise RuntimeError.
+                with self.assertRaises(RuntimeError):
+                    layer.__enter__()
+
+                # Subclass with nn.Parameter must have parameters cast by .to(torch.float32) / _apply.
+                class WrappedQp(empqp.QpLayer):
+                    def __init__(self, s: empqp.Solution) -> None:
+                        super().__init__(s, device="cpu", threads=1)
+                        self.scale = torch.nn.Parameter(torch.ones(2, dtype=torch.float64))
+
+                with WrappedQp(sol) as wlayer:
+                    wlayer.to(torch.float32)
+                    self.assertEqual(wlayer.scale.dtype, torch.float32)
+                    wlayer.double()
+                    self.assertEqual(wlayer.scale.dtype, torch.float64)
+
+    def test_narrow_region_online_fallback_and_relaxed_radius_floor(self) -> None:
+        # High-gain 1D QP: min 0.5*z^2 - 1e7*theta*z s.t. -1 <= z <= 1, theta in [-2, 2].
+        # Analytical solution z*(theta) = clip(1e7*theta, -1, 1); middle region has
+        # normalized Chebyshev radius 1e-7 / 2 = 5e-8 (< default radius=1e-7).
+        with Problem.from_dense(
+            H=[[1.0]],
+            c=[0.0],
+            F=[[-1.0e7]],
+            A=[[1.0], [-1.0]],
+            b=[1.0, 1.0],
+            lb_th=[-2.0],
+            ub_th=[2.0],
+        ) as prob:
+            # 1) Default radius=1e-7 skips the 5e-8 region (`n_thin_traversed == 1`),
+            #    yet `Evaluator(..., fallback=ONLINE)` MUST escalate to OnlineSolver
+            #    instead of swallowing the gap within `tol=1e-7`!
+            sol_def, st_def = prob.solve(threads=1, verify=True)
+            assert sol_def is not None
+            self.assertEqual(sol_def.num_regions, 2)
+            self.assertGreaterEqual(st_def.n_thin_traversed, 1)
+            self.assertTrue(st_def.verify_passed)
+            with sol_def, sol_def.evaluator(prob, fallback=FallbackPolicy.ONLINE) as ev_on:
+                for th, expected in ((-5e-8, -0.5), (0.0, 0.0), (5e-8, 0.5)):
+                    res = ev_on.eval_single([th])
+                    self.assertEqual(res.status, EvalStatus.HIT_ONLINE_FALLBACK)
+                    self.assertAlmostEqual(float(res.z[0]), expected, places=9)
+
+            # 2) Explicit smaller radius down to R_MIN_FLOOR (1e-10) captures all 3 regions
+            #    explicitly and passes independent verification cleanly!
+            for rad in (1e-9, 1e-10):
+                sol_fine, st_fine = prob.solve(radius=rad, threads=1, verify=True)
+                assert sol_fine is not None
+                self.assertEqual(sol_fine.num_regions, 3)
+                self.assertTrue(st_fine.verify_passed)
+                with sol_fine, sol_fine.evaluator(fallback=FallbackPolicy.EXPLICIT_ONLY) as ev_ex:
+                    for th, expected in ((-5e-8, -0.5), (0.0, 0.0), (5e-8, 0.5)):
+                        res = ev_ex.eval_single([th])
+                        self.assertEqual(res.status, EvalStatus.HIT_EXPLICIT)
+                        self.assertAlmostEqual(float(res.z[0]), expected, places=9)
+
+            # 3) Below R_MIN_FLOOR (1e-10) is still rejected cleanly.
+            with self.assertRaises(EmpqpError) as ctx:
+                prob.solve(radius=1e-11)
+            self.assertEqual(ctx.exception.code, ErrorCode.INVALID_ARG)
+
 
 if __name__ == "__main__":
     unittest.main()

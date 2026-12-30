@@ -15,18 +15,19 @@ use std::ptr;
 
 use empqp_core::types::{EvalStatus, FallbackPolicy};
 use empqp_online::{
-    compute_online_kkt_jacobian_from_active, ExplicitEvaluator, OnlineSolver, OnlineWorkspace,
-    REGION_NONE,
+    compute_online_kkt_jacobian_from_active, ExplicitEvaluator, IndexBuildConfig, OnlineSolver,
+    OnlineStatus, OnlineWorkspace, REGION_NONE,
 };
 
 use crate::error::{
     check_all_finite, check_no_overlap, check_non_null, check_non_null_mut, check_opt_aligned,
-    check_ptrs_disjoint, checked_mul_len, err_arg, ffi_guard, ffi_guard_void, slice_from_raw,
-    slice_from_raw_mut,
+    check_ptrs_disjoint, check_rw_disjoint, checked_byte_len, checked_mul_len, err_arg, ffi_guard,
+    ffi_guard_void, slice_from_raw, slice_from_raw_mut, FfiResult,
 };
 use crate::types::{
-    eval_status_to_code, fallback_policy_from_code, online_status_to_code, precision_from_code,
-    EmpqpEvaluator, EmpqpOnlineSolver, EmpqpProblem, EmpqpSolution, EMPQP_REGION_NONE,
+    eval_status_to_code, fallback_policy_from_code, index_mode_from_code, online_status_to_code,
+    precision_from_code, EmpqpEvaluator, EmpqpEvaluatorMemoryReport, EmpqpEvaluatorWcetBounds,
+    EmpqpOnlineSolver, EmpqpProblem, EmpqpSolution, EMPQP_INDEX_PARETO_SLIM, EMPQP_REGION_NONE,
 };
 
 const DEFAULT_NEAREST_SNAP_TOL: f64 = 1e-3;
@@ -237,6 +238,117 @@ fn eval_batch_tiled_dispatch(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe fn build_evaluator_impl(
+    sol: *const EmpqpSolution,
+    prob_opt: *const EmpqpProblem,
+    fallback_policy: i32,
+    precision: i32,
+    index_mode_code: i32,
+    tol: f64,
+    threads: u32,
+    out_eval: *mut *mut EmpqpEvaluator,
+) -> FfiResult<()> {
+    check_no_overlap(sol, 1, out_eval, 1, "sol", "out_eval")?;
+    check_no_overlap(prob_opt, 1, out_eval, 1, "prob_opt", "out_eval")?;
+    unsafe {
+        *check_non_null_mut(out_eval, "out_eval")? = ptr::null_mut();
+    }
+
+    let sol_ref = unsafe { check_non_null(sol, "sol")? };
+    let policy = fallback_policy_from_code(fallback_policy).ok_or_else(|| {
+        err_arg(format!(
+            "invalid fallback_policy {fallback_policy} (expected 0..=2)"
+        ))
+    })?;
+    let prec = precision_from_code(precision)
+        .ok_or_else(|| err_arg(format!("invalid precision {precision} (expected 0..=2)")))?;
+    let index_mode = index_mode_from_code(index_mode_code).ok_or_else(|| {
+        err_arg(format!(
+            "invalid index_mode {index_mode_code} (expected 0=ParetoSlim, 1=MaxSpeed, 2=TondelOhdd, 3=UltraSlim)"
+        ))
+    })?;
+    if !tol.is_finite() {
+        return Err(err_arg(format!("invalid tol {tol} (must be finite)")));
+    }
+    let eff_tol = if tol <= 0.0 { 1e-7 } else { tol };
+    let eff_threads = if threads == 0 {
+        0
+    } else {
+        (threads as usize).clamp(1, 64)
+    };
+
+    let online_opt = if prob_opt.is_null() {
+        None
+    } else {
+        let prob_ref = unsafe { check_non_null(prob_opt, "prob_opt")? };
+        if prob_ref.raw.n != sol_ref.inner.n
+            || prob_ref.raw.m != sol_ref.inner.m
+            || prob_ref.raw.p != sol_ref.inner.p
+        {
+            return Err(err_arg(format!(
+                "problem dims ({}, {}, {}) do not match solution dims ({}, {}, {})",
+                prob_ref.raw.n,
+                prob_ref.raw.m,
+                prob_ref.raw.p,
+                sol_ref.inner.n,
+                sol_ref.inner.m,
+                sol_ref.inner.p
+            )));
+        }
+        Some(OnlineSolver::from_raw(&prob_ref.raw).map_err(err_arg)?)
+    };
+
+    let mut idx_cfg = IndexBuildConfig::for_mode(index_mode);
+    idx_cfg.tol = eff_tol;
+    idx_cfg.threads = eff_threads;
+
+    let fallback_solver = online_opt.clone();
+    let evaluator = match policy {
+        FallbackPolicy::ExplicitOnly => ExplicitEvaluator::try_with_config(
+            sol_ref.inner.clone(),
+            FallbackPolicy::ExplicitOnly,
+            online_opt,
+            eff_tol,
+            0.0,
+            idx_cfg,
+        ),
+        FallbackPolicy::NearestRegion => {
+            let snap_tol = DEFAULT_NEAREST_SNAP_TOL.max(eff_tol);
+            ExplicitEvaluator::try_with_config(
+                sol_ref.inner.clone(),
+                FallbackPolicy::NearestRegion,
+                online_opt,
+                eff_tol.min(snap_tol),
+                snap_tol,
+                idx_cfg,
+            )
+        }
+        FallbackPolicy::AllowOnlineFallback => {
+            let solver = online_opt.ok_or_else(|| {
+                err_arg("EMPQP_FALLBACK_ONLINE requires a non-null prob_opt handle")
+            })?;
+            ExplicitEvaluator::try_with_config(
+                sol_ref.inner.clone(),
+                FallbackPolicy::AllowOnlineFallback,
+                Some(solver),
+                eff_tol,
+                0.0,
+                idx_cfg,
+            )
+        }
+    }
+    .map_err(err_arg)?
+    .with_precision(prec);
+
+    let out_slot = unsafe { check_non_null_mut(out_eval, "out_eval")? };
+    *out_slot = Box::into_raw(Box::new(EmpqpEvaluator {
+        inner: evaluator,
+        fallback_solver,
+    }));
+    Ok(())
+}
+
 /// Construct an [`EmpqpEvaluator`] from an [`EmpqpSolution`] and optional [`EmpqpProblem`]
 /// (required when `fallback_policy == EMPQP_FALLBACK_ONLINE`, optional for
 /// `EMPQP_FALLBACK_EXPLICIT_ONLY` / `EMPQP_FALLBACK_NEAREST_REGION` exact index verification
@@ -249,85 +361,76 @@ pub unsafe extern "C" fn empqp_evaluator_new(
     precision: i32,
     out_eval: *mut *mut EmpqpEvaluator,
 ) -> i32 {
+    ffi_guard(|| unsafe {
+        build_evaluator_impl(
+            sol,
+            prob_opt,
+            fallback_policy,
+            precision,
+            EMPQP_INDEX_PARETO_SLIM,
+            1e-7,
+            0,
+            out_eval,
+        )
+    })
+}
+
+/// Construct an [`EmpqpEvaluator`] with explicit `index_mode` (`EMPQP_INDEX_*`), normalized
+/// boundary tolerance `tol` (`<= 0.0` => default `1e-7`), and index-build `threads` (`0` => auto).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn empqp_evaluator_new_ex(
+    sol: *const EmpqpSolution,
+    prob_opt: *const EmpqpProblem,
+    fallback_policy: i32,
+    precision: i32,
+    index_mode: i32,
+    tol: f64,
+    threads: u32,
+    out_eval: *mut *mut EmpqpEvaluator,
+) -> i32 {
+    ffi_guard(|| unsafe {
+        build_evaluator_impl(
+            sol,
+            prob_opt,
+            fallback_policy,
+            precision,
+            index_mode,
+            tol,
+            threads,
+            out_eval,
+        )
+    })
+}
+
+/// Copy exact runtime memory breakdown of `eval`'s underlying search index into `report_out`.
+#[no_mangle]
+pub unsafe extern "C" fn empqp_evaluator_memory_report(
+    eval: *const EmpqpEvaluator,
+    report_out: *mut EmpqpEvaluatorMemoryReport,
+) -> i32 {
     ffi_guard(|| {
-        check_no_overlap(sol, 1, out_eval, 1, "sol", "out_eval")?;
-        check_no_overlap(prob_opt, 1, out_eval, 1, "prob_opt", "out_eval")?;
-        unsafe {
-            *check_non_null_mut(out_eval, "out_eval")? = ptr::null_mut();
-        }
+        check_no_overlap(eval, 1, report_out, 1, "eval", "report_out")?;
+        let eval_ref = unsafe { check_non_null(eval, "eval")? };
+        let rep_slot = unsafe { check_non_null_mut(report_out, "report_out")? };
+        let report = eval_ref.inner.memory_report();
+        *rep_slot = EmpqpEvaluatorMemoryReport::from(&report);
+        Ok(())
+    })
+}
 
-        let sol_ref = unsafe { check_non_null(sol, "sol")? };
-        let policy = fallback_policy_from_code(fallback_policy).ok_or_else(|| {
-            err_arg(format!(
-                "invalid fallback_policy {fallback_policy} (expected 0..=2)"
-            ))
-        })?;
-        let prec = precision_from_code(precision)
-            .ok_or_else(|| err_arg(format!("invalid precision {precision} (expected 0..=2)")))?;
-
-        let online_opt = if prob_opt.is_null() {
-            None
-        } else {
-            let prob_ref = unsafe { check_non_null(prob_opt, "prob_opt")? };
-            if prob_ref.raw.n != sol_ref.inner.n
-                || prob_ref.raw.m != sol_ref.inner.m
-                || prob_ref.raw.p != sol_ref.inner.p
-            {
-                return Err(err_arg(format!(
-                    "problem dims ({}, {}, {}) do not match solution dims ({}, {}, {})",
-                    prob_ref.raw.n,
-                    prob_ref.raw.m,
-                    prob_ref.raw.p,
-                    sol_ref.inner.n,
-                    sol_ref.inner.m,
-                    sol_ref.inner.p
-                )));
-            }
-            Some(OnlineSolver::from_raw(&prob_ref.raw).map_err(err_arg)?)
-        };
-
-        let fallback_solver = online_opt.clone();
-        let evaluator = match policy {
-            FallbackPolicy::ExplicitOnly => ExplicitEvaluator::try_with_config(
-                sol_ref.inner.clone(),
-                FallbackPolicy::ExplicitOnly,
-                online_opt,
-                1e-7,
-                0.0,
-                empqp_online::IndexBuildConfig::default(),
-            ),
-            FallbackPolicy::NearestRegion => ExplicitEvaluator::try_with_config(
-                sol_ref.inner.clone(),
-                FallbackPolicy::NearestRegion,
-                online_opt,
-                1e-7_f64.min(DEFAULT_NEAREST_SNAP_TOL),
-                DEFAULT_NEAREST_SNAP_TOL,
-                empqp_online::IndexBuildConfig::default(),
-            ),
-            FallbackPolicy::AllowOnlineFallback => {
-                let solver = online_opt.ok_or_else(|| {
-                    err_arg("EMPQP_FALLBACK_ONLINE requires a non-null prob_opt handle")
-                })?;
-                ExplicitEvaluator::try_with_config(
-                    sol_ref.inner.clone(),
-                    FallbackPolicy::AllowOnlineFallback,
-                    Some(solver),
-                    1e-7,
-                    0.0,
-                    empqp_online::IndexBuildConfig::default(),
-                )
-            }
-        }
-        .map_err(err_arg)?
-        .with_precision(prec);
-
-        let raw_eval = Box::into_raw(Box::new(EmpqpEvaluator {
-            inner: evaluator,
-            fallback_solver,
-        }));
-        unsafe {
-            *check_non_null_mut(out_eval, "out_eval")? = raw_eval;
-        }
+/// Copy static WCET and structural bounds of `eval`'s underlying search index into `bounds_out`.
+#[no_mangle]
+pub unsafe extern "C" fn empqp_evaluator_wcet_bounds(
+    eval: *const EmpqpEvaluator,
+    bounds_out: *mut EmpqpEvaluatorWcetBounds,
+) -> i32 {
+    ffi_guard(|| {
+        check_no_overlap(eval, 1, bounds_out, 1, "eval", "bounds_out")?;
+        let eval_ref = unsafe { check_non_null(eval, "eval")? };
+        let out_slot = unsafe { check_non_null_mut(bounds_out, "bounds_out")? };
+        let bounds = eval_ref.inner.wcet_bounds();
+        *out_slot = EmpqpEvaluatorWcetBounds::from(&bounds);
         Ok(())
     })
 }
@@ -376,18 +479,34 @@ pub unsafe extern "C" fn empqp_evaluator_eval_single_f64(
         let sol = eval_ref.inner.solution();
         let (n, p) = (sol.n, sol.p);
 
-        check_no_overlap(theta, p, z_out, n, "theta", "z_out")?;
-        check_no_overlap(theta, p, region_id_out, 1, "theta", "region_id_out")?;
-        check_no_overlap(theta, p, status_out, 1, "theta", "status_out")?;
-        check_no_overlap(z_out, n, region_id_out, 1, "z_out", "region_id_out")?;
-        check_no_overlap(z_out, n, status_out, 1, "z_out", "status_out")?;
-        check_no_overlap(
-            region_id_out,
-            1,
-            status_out,
-            1,
-            "region_id_out",
-            "status_out",
+        let th_bytes = checked_byte_len::<f64>(p, "theta")?;
+        let z_bytes = checked_byte_len::<f64>(n, "z_out")?;
+        check_rw_disjoint(
+            &[
+                (eval.cast::<u8>(), size_of::<EmpqpEvaluator>(), "eval"),
+                (theta.cast::<u8>(), th_bytes, "theta"),
+            ],
+            &[
+                (z_out.cast::<u8>(), z_bytes, "z_out"),
+                (
+                    region_id_out.cast::<u8>(),
+                    if region_id_out.is_null() {
+                        0
+                    } else {
+                        size_of::<u32>()
+                    },
+                    "region_id_out",
+                ),
+                (
+                    status_out.cast::<u8>(),
+                    if status_out.is_null() {
+                        0
+                    } else {
+                        size_of::<i32>()
+                    },
+                    "status_out",
+                ),
+            ],
         )?;
 
         let th_slice = unsafe { slice_from_raw(theta, p, "theta")? };
@@ -454,92 +573,44 @@ pub unsafe extern "C" fn empqp_evaluator_eval_batch_f64(
             checked_mul_len(n_batch, np, "n_batch * n * p")?
         };
 
-        // Guard against aliasing UB between input and any mutable output buffer.
-        check_no_overlap(thetas_row_major, th_len, z_out, z_len, "thetas", "z_out")?;
-        if !region_ids_out_opt.is_null() {
-            check_no_overlap(
-                thetas_row_major,
-                th_len,
-                region_ids_out_opt,
-                n_batch,
-                "thetas",
-                "region_ids_out_opt",
-            )?;
-            check_no_overlap(
-                z_out,
-                z_len,
-                region_ids_out_opt,
-                n_batch,
-                "z_out",
-                "region_ids_out_opt",
-            )?;
-        }
-        if !status_out_opt.is_null() {
-            check_no_overlap(
-                thetas_row_major,
-                th_len,
-                status_out_opt,
-                n_batch,
-                "thetas",
-                "status_out_opt",
-            )?;
-            check_no_overlap(
-                z_out,
-                z_len,
-                status_out_opt,
-                n_batch,
-                "z_out",
-                "status_out_opt",
-            )?;
-            if !region_ids_out_opt.is_null() {
-                check_no_overlap(
-                    region_ids_out_opt,
-                    n_batch,
-                    status_out_opt,
-                    n_batch,
+        // Guard against aliasing UB between handle/input and any mutable output buffer.
+        let th_bytes = checked_byte_len::<f64>(th_len, "thetas_row_major")?;
+        let z_bytes = checked_byte_len::<f64>(z_len, "z_out")?;
+        let reg_bytes = if region_ids_out_opt.is_null() {
+            0
+        } else {
+            checked_byte_len::<u32>(n_batch, "region_ids_out_opt")?
+        };
+        let st_bytes = if status_out_opt.is_null() {
+            0
+        } else {
+            checked_byte_len::<i32>(n_batch, "status_out_opt")?
+        };
+        let fz_bytes = if fz_jacobian_out_opt.is_null() {
+            0
+        } else {
+            checked_byte_len::<f64>(fz_len, "fz_jacobian_out_opt")?
+        };
+        check_rw_disjoint(
+            &[
+                (eval.cast::<u8>(), size_of::<EmpqpEvaluator>(), "eval"),
+                (thetas_row_major.cast::<u8>(), th_bytes, "thetas"),
+            ],
+            &[
+                (z_out.cast::<u8>(), z_bytes, "z_out"),
+                (
+                    region_ids_out_opt.cast::<u8>(),
+                    reg_bytes,
                     "region_ids_out_opt",
-                    "status_out_opt",
-                )?;
-            }
-        }
-        if !fz_jacobian_out_opt.is_null() {
-            check_no_overlap(
-                thetas_row_major,
-                th_len,
-                fz_jacobian_out_opt,
-                fz_len,
-                "thetas",
-                "fz_jacobian_out_opt",
-            )?;
-            check_no_overlap(
-                z_out,
-                z_len,
-                fz_jacobian_out_opt,
-                fz_len,
-                "z_out",
-                "fz_jacobian_out_opt",
-            )?;
-            if !region_ids_out_opt.is_null() {
-                check_no_overlap(
-                    region_ids_out_opt,
-                    n_batch,
-                    fz_jacobian_out_opt,
-                    fz_len,
-                    "region_ids_out_opt",
+                ),
+                (status_out_opt.cast::<u8>(), st_bytes, "status_out_opt"),
+                (
+                    fz_jacobian_out_opt.cast::<u8>(),
+                    fz_bytes,
                     "fz_jacobian_out_opt",
-                )?;
-            }
-            if !status_out_opt.is_null() {
-                check_no_overlap(
-                    status_out_opt,
-                    n_batch,
-                    fz_jacobian_out_opt,
-                    fz_len,
-                    "status_out_opt",
-                    "fz_jacobian_out_opt",
-                )?;
-            }
-        }
+                ),
+            ],
+        )?;
 
         let thetas = unsafe { slice_from_raw(thetas_row_major, th_len, "thetas_row_major")? };
         check_all_finite(thetas, "thetas_row_major")?;
@@ -660,12 +731,39 @@ pub unsafe extern "C" fn empqp_online_solver_solve_f64(
         let raw = solver_ref.inner.raw();
         let (n, p) = (raw.n, raw.p);
 
-        check_no_overlap(theta, p, z_out, n, "theta", "z_out")?;
-        check_no_overlap(theta, p, obj_out, 1, "theta", "obj_out")?;
-        check_no_overlap(theta, p, status_out, 1, "theta", "status_out")?;
-        check_no_overlap(z_out, n, obj_out, 1, "z_out", "obj_out")?;
-        check_no_overlap(z_out, n, status_out, 1, "z_out", "status_out")?;
-        check_no_overlap(obj_out, 1, status_out, 1, "obj_out", "status_out")?;
+        let th_bytes = checked_byte_len::<f64>(p, "theta")?;
+        let z_bytes = checked_byte_len::<f64>(n, "z_out")?;
+        check_rw_disjoint(
+            &[
+                (
+                    solver.cast::<u8>(),
+                    size_of::<EmpqpOnlineSolver>(),
+                    "solver",
+                ),
+                (theta.cast::<u8>(), th_bytes, "theta"),
+            ],
+            &[
+                (z_out.cast::<u8>(), z_bytes, "z_out"),
+                (
+                    obj_out.cast::<u8>(),
+                    if obj_out.is_null() {
+                        0
+                    } else {
+                        size_of::<f64>()
+                    },
+                    "obj_out",
+                ),
+                (
+                    status_out.cast::<u8>(),
+                    if status_out.is_null() {
+                        0
+                    } else {
+                        size_of::<i32>()
+                    },
+                    "status_out",
+                ),
+            ],
+        )?;
 
         let th_slice = unsafe { slice_from_raw(theta, p, "theta")? };
         check_all_finite(th_slice, "theta")?;
@@ -684,7 +782,7 @@ pub unsafe extern "C" fn empqp_online_solver_solve_f64(
         let (status, objective) = with_tls_workspace(|ws| {
             let (st, obj, _kkt, _iters) =
                 solver_ref.inner.solve_at_warm_noalloc(th_slice, None, ws);
-            if ws.z.len() == n {
+            if st == OnlineStatus::Optimal && ws.z.len() == n {
                 z_slice.copy_from_slice(&ws.z);
             } else {
                 z_slice.fill(0.0);
@@ -698,6 +796,364 @@ pub unsafe extern "C" fn empqp_online_solver_solve_f64(
         if let Some(slot) = st_slot {
             *slot = online_status_to_code(status);
         }
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_online_batch_chunk(
+    solver: &OnlineSolver,
+    thetas: &[f64],
+    z_out: &mut [f64],
+    mut obj_out: Option<&mut [f64]>,
+    mut st_out: Option<&mut [i32]>,
+    mut kkt_out: Option<&mut [f64]>,
+    mut iters_out: Option<&mut [u32]>,
+    mut fz_out: Option<&mut [f64]>,
+    mut mask_out: Option<&mut [u8]>,
+    ws: &mut OnlineWorkspace,
+) {
+    let raw = solver.raw();
+    let (n, m, p) = (raw.n, raw.m, raw.p);
+    let np = n * p;
+    let n_chunk = thetas.len() / p;
+
+    for q in 0..n_chunk {
+        let th_q = &thetas[q * p..(q + 1) * p];
+        let z_q = &mut z_out[q * n..(q + 1) * n];
+        let (st, obj, kkt, iters) = solver.solve_at_warm_noalloc(th_q, None, ws);
+        if st == OnlineStatus::Optimal && ws.z.len() == n {
+            z_q.copy_from_slice(&ws.z);
+        } else {
+            z_q.fill(0.0);
+        }
+        if let Some(dst) = obj_out.as_deref_mut() {
+            dst[q] = obj;
+        }
+        if let Some(dst) = st_out.as_deref_mut() {
+            dst[q] = online_status_to_code(st);
+        }
+        if let Some(dst) = kkt_out.as_deref_mut() {
+            dst[q] = kkt;
+        }
+        if let Some(dst) = iters_out.as_deref_mut() {
+            dst[q] = u32::try_from(iters).unwrap_or(u32::MAX);
+        }
+        if let Some(dst) = mask_out.as_deref_mut() {
+            if m > 0 {
+                let m_slot = &mut dst[q * m..(q + 1) * m];
+                m_slot.fill(0);
+                if st == OnlineStatus::Optimal {
+                    for &idx in &ws.active_out {
+                        if idx < m {
+                            m_slot[idx] = 1;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(dst) = fz_out.as_deref_mut() {
+            let fz_slot = &mut dst[q * np..(q + 1) * np];
+            if st == OnlineStatus::Optimal {
+                compute_online_kkt_jacobian_from_active(raw, th_q, z_q, &ws.active_out, fz_slot);
+            } else {
+                fz_slot.fill(0.0);
+            }
+        }
+    }
+}
+
+/// Parallel single-pass batch solve on [`EmpqpOnlineSolver`] over row-major `thetas_row_major`
+/// (`[n_batch * p]`).
+///
+/// - Writes `z_out` (`[n_batch * n]` row-major).
+/// - Optionally writes `obj_out_opt` (`[n_batch]`), `status_out_opt` (`[n_batch]`),
+///   `kkt_out_opt` (`[n_batch]`), `iters_out_opt` (`[n_batch]`), `fz_jacobian_out_opt`
+///   (`[n_batch * n * p]` row-major exact canonical KKT Jacobian), and `active_mask_out_opt`
+///   (`[n_batch * m]` per-constraint `0/1` active inequality flags from a single pass with zero
+///   re-solves).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn empqp_online_solver_solve_batch_f64(
+    solver: *const EmpqpOnlineSolver,
+    thetas_row_major: *const f64,
+    n_batch: usize,
+    threads: u32,
+    z_out: *mut f64,
+    obj_out_opt: *mut f64,
+    status_out_opt: *mut i32,
+    kkt_out_opt: *mut f64,
+    iters_out_opt: *mut u32,
+    fz_jacobian_out_opt: *mut f64,
+    active_mask_out_opt: *mut u8,
+) -> i32 {
+    ffi_guard(|| {
+        let solver_ref = unsafe { check_non_null(solver, "solver")? };
+        if n_batch == 0 {
+            return Ok(());
+        }
+        let raw = solver_ref.inner.raw();
+        let (n, m, p) = (raw.n, raw.m, raw.p);
+        let th_len = checked_mul_len(n_batch, p, "n_batch * p")?;
+        let z_len = checked_mul_len(n_batch, n, "n_batch * n")?;
+        let np = checked_mul_len(n, p, "n * p")?;
+        let fz_len = if fz_jacobian_out_opt.is_null() {
+            0
+        } else {
+            checked_mul_len(n_batch, np, "n_batch * n * p")?
+        };
+        let mask_len = if active_mask_out_opt.is_null() {
+            0
+        } else {
+            checked_mul_len(n_batch, m, "n_batch * m")?
+        };
+
+        check_rw_disjoint(
+            &[
+                (
+                    solver.cast::<u8>(),
+                    size_of::<EmpqpOnlineSolver>(),
+                    "solver",
+                ),
+                (
+                    thetas_row_major.cast::<u8>(),
+                    checked_byte_len::<f64>(th_len, "thetas_row_major")?,
+                    "thetas_row_major",
+                ),
+            ],
+            &[
+                (
+                    z_out.cast::<u8>(),
+                    checked_byte_len::<f64>(z_len, "z_out")?,
+                    "z_out",
+                ),
+                (
+                    obj_out_opt.cast::<u8>(),
+                    if obj_out_opt.is_null() {
+                        0
+                    } else {
+                        checked_byte_len::<f64>(n_batch, "obj_out_opt")?
+                    },
+                    "obj_out_opt",
+                ),
+                (
+                    status_out_opt.cast::<u8>(),
+                    if status_out_opt.is_null() {
+                        0
+                    } else {
+                        checked_byte_len::<i32>(n_batch, "status_out_opt")?
+                    },
+                    "status_out_opt",
+                ),
+                (
+                    kkt_out_opt.cast::<u8>(),
+                    if kkt_out_opt.is_null() {
+                        0
+                    } else {
+                        checked_byte_len::<f64>(n_batch, "kkt_out_opt")?
+                    },
+                    "kkt_out_opt",
+                ),
+                (
+                    iters_out_opt.cast::<u8>(),
+                    if iters_out_opt.is_null() {
+                        0
+                    } else {
+                        checked_byte_len::<u32>(n_batch, "iters_out_opt")?
+                    },
+                    "iters_out_opt",
+                ),
+                (
+                    fz_jacobian_out_opt.cast::<u8>(),
+                    if fz_jacobian_out_opt.is_null() {
+                        0
+                    } else {
+                        checked_byte_len::<f64>(fz_len, "fz_jacobian_out_opt")?
+                    },
+                    "fz_jacobian_out_opt",
+                ),
+                (
+                    active_mask_out_opt.cast::<u8>(),
+                    if active_mask_out_opt.is_null() {
+                        0
+                    } else {
+                        checked_byte_len::<u8>(mask_len, "active_mask_out_opt")?
+                    },
+                    "active_mask_out_opt",
+                ),
+            ],
+        )?;
+
+        let thetas = unsafe { slice_from_raw(thetas_row_major, th_len, "thetas_row_major")? };
+        check_all_finite(thetas, "thetas_row_major")?;
+        let z_slice = unsafe { slice_from_raw_mut(z_out, z_len, "z_out")? };
+        let obj_slice = if obj_out_opt.is_null() {
+            None
+        } else {
+            Some(unsafe { slice_from_raw_mut(obj_out_opt, n_batch, "obj_out_opt")? })
+        };
+        let st_slice = if status_out_opt.is_null() {
+            None
+        } else {
+            Some(unsafe { slice_from_raw_mut(status_out_opt, n_batch, "status_out_opt")? })
+        };
+        let kkt_slice = if kkt_out_opt.is_null() {
+            None
+        } else {
+            Some(unsafe { slice_from_raw_mut(kkt_out_opt, n_batch, "kkt_out_opt")? })
+        };
+        let it_slice = if iters_out_opt.is_null() {
+            None
+        } else {
+            Some(unsafe { slice_from_raw_mut(iters_out_opt, n_batch, "iters_out_opt")? })
+        };
+        let fz_slice = if fz_jacobian_out_opt.is_null() {
+            None
+        } else {
+            Some(unsafe { slice_from_raw_mut(fz_jacobian_out_opt, fz_len, "fz_jacobian_out_opt")? })
+        };
+        let mask_slice = if active_mask_out_opt.is_null() || mask_len == 0 {
+            None
+        } else {
+            Some(unsafe {
+                slice_from_raw_mut(active_mask_out_opt, mask_len, "active_mask_out_opt")?
+            })
+        };
+
+        let req_threads = if threads == 0 {
+            std::thread::available_parallelism()
+                .map(|c| c.get())
+                .unwrap_or(1)
+                .clamp(1, 64)
+        } else {
+            (threads as usize).clamp(1, 64)
+        };
+        const MIN_ONLINE_CHUNK: usize = 16;
+        let eff_threads = if req_threads <= 1 || n_batch < 2 * MIN_ONLINE_CHUNK {
+            1
+        } else {
+            req_threads.min((n_batch / MIN_ONLINE_CHUNK).max(1))
+        };
+
+        if eff_threads <= 1 {
+            with_tls_workspace(|ws| {
+                solve_online_batch_chunk(
+                    &solver_ref.inner,
+                    thetas,
+                    z_slice,
+                    obj_slice,
+                    st_slice,
+                    kkt_slice,
+                    it_slice,
+                    fz_slice,
+                    mask_slice,
+                    ws,
+                );
+            });
+            return Ok(());
+        }
+
+        let chunk_q = n_batch.div_ceil(eff_threads);
+        std::thread::scope(|scope| {
+            let mut rem_th = thetas;
+            let mut rem_z = z_slice;
+            let mut rem_obj = obj_slice;
+            let mut rem_st = st_slice;
+            let mut rem_kkt = kkt_slice;
+            let mut rem_it = it_slice;
+            let mut rem_fz = fz_slice;
+            let mut rem_mask = mask_slice;
+            let mut handles = Vec::with_capacity(eff_threads.saturating_sub(1));
+            while !rem_th.is_empty() {
+                let rem_q = rem_th.len() / p;
+                let take = chunk_q.min(rem_q);
+                let (th_h, th_t) = rem_th.split_at(take * p);
+                let (z_h, z_t) = rem_z.split_at_mut(take * n);
+                let obj_h = match rem_obj {
+                    Some(sl) => {
+                        let (a, b) = sl.split_at_mut(take);
+                        rem_obj = Some(b);
+                        Some(a)
+                    }
+                    None => None,
+                };
+                let st_h = match rem_st {
+                    Some(sl) => {
+                        let (a, b) = sl.split_at_mut(take);
+                        rem_st = Some(b);
+                        Some(a)
+                    }
+                    None => None,
+                };
+                let kkt_h = match rem_kkt {
+                    Some(sl) => {
+                        let (a, b) = sl.split_at_mut(take);
+                        rem_kkt = Some(b);
+                        Some(a)
+                    }
+                    None => None,
+                };
+                let it_h = match rem_it {
+                    Some(sl) => {
+                        let (a, b) = sl.split_at_mut(take);
+                        rem_it = Some(b);
+                        Some(a)
+                    }
+                    None => None,
+                };
+                let fz_h = match rem_fz {
+                    Some(sl) => {
+                        let (a, b) = sl.split_at_mut(take * np);
+                        rem_fz = Some(b);
+                        Some(a)
+                    }
+                    None => None,
+                };
+                let mask_h = match rem_mask {
+                    Some(sl) => {
+                        let (a, b) = sl.split_at_mut(take * m);
+                        rem_mask = Some(b);
+                        Some(a)
+                    }
+                    None => None,
+                };
+                rem_th = th_t;
+                rem_z = z_t;
+                if rem_th.is_empty() {
+                    with_tls_workspace(|ws| {
+                        solve_online_batch_chunk(
+                            &solver_ref.inner,
+                            th_h,
+                            z_h,
+                            obj_h,
+                            st_h,
+                            kkt_h,
+                            it_h,
+                            fz_h,
+                            mask_h,
+                            ws,
+                        );
+                    });
+                } else {
+                    let s_inner = &solver_ref.inner;
+                    let handle = std::thread::Builder::new()
+                        .stack_size(BATCH_WORKER_STACK_BYTES)
+                        .spawn_scoped(scope, move || {
+                            let mut ws = OnlineWorkspace::new(n, m);
+                            solve_online_batch_chunk(
+                                s_inner, th_h, z_h, obj_h, st_h, kkt_h, it_h, fz_h, mask_h, &mut ws,
+                            );
+                        })
+                        .expect("failed to spawn empqp online batch worker thread");
+                    handles.push(handle);
+                }
+            }
+            for h in handles {
+                if let Err(payload) = h.join() {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        });
         Ok(())
     })
 }

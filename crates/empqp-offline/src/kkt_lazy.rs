@@ -1718,9 +1718,9 @@ fn try_evaluate_candidate_fast(
             );
         }
 
+        let z_sliver = ZERO_SLIVER_TOL.min(0.01 * r_cut.max(0.0));
         if cheb.center.len() != p_eff {
-            if !polished_this_round && cheb.r_lower_64 <= 0.0 && cheb.r_upper_64 <= ZERO_SLIVER_TOL
-            {
+            if !polished_this_round && cheb.r_lower_64 <= 0.0 && cheb.r_upper_64 <= z_sliver {
                 if let Some(ref mut w) = warm_lp {
                     if let Some(c_pol) =
                         w.solve_current(&ws.tier1.lazy.a_rows, &ws.tier1.lazy.b_rhs, r_cut)
@@ -1926,7 +1926,7 @@ fn try_evaluate_candidate_fast(
         }
 
         let subset_gray = (cheb.r_lower_64 < r_cut && cheb.r_upper_64 >= r_cut - eps_target)
-            || (cheb.r_lower_64 <= 0.0 && cheb.r_upper_64 > ZERO_SLIVER_TOL);
+            || (cheb.r_lower_64 <= 0.0 && cheb.r_upper_64 > z_sliver);
         if all_mu_pos && subset_gray {
             if (2..=32).contains(&p_eff) {
                 if let Some(ref w) = warm_lp {
@@ -2037,7 +2037,7 @@ fn try_evaluate_candidate_fast(
                     r_cut,
                 );
             }
-        } else if cheb.r_lower_64 <= 0.0 && cheb.r_upper_64 <= ZERO_SLIVER_TOL && all_mu_pos {
+        } else if cheb.r_lower_64 <= 0.0 && cheb.r_upper_64 <= z_sliver && all_mu_pos {
             return FastEvalAction::Done(CandidateEval::Fast {
                 state: CellState::ZeroOrSubEps,
                 entry: None,

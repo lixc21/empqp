@@ -1103,7 +1103,8 @@ pub(crate) fn audit_uncovered_witness(
         bvh.query_point(&center_full, r_cut, bvh_hits);
         for &r_idx in bvh_hits.iter() {
             if caches.reg_stamp[r_idx] != stamp
-                && regions[r_idx].max_norm_violation(&center_full) < r_cut - 1e-10
+                && regions[r_idx].max_norm_violation(&center_full)
+                    < r_cut - 1e-10_f64.min(0.01 * r_cut)
             {
                 if let Some((fi, viol)) = regions[r_idx].most_violated_facet(theta_0_norm) {
                     if viol > -1e-12 {
@@ -1134,7 +1135,8 @@ pub(crate) fn audit_uncovered_witness(
                 && tp.p_eff == p_eff
                 && caches.thin_stamp[ti] != stamp
                 && tp.in_aabb_free(&center_full, &dom.free_dims, r_cut)
-                && tp.max_violation_free(&center_full, &dom.free_dims) < r_cut - 1e-10
+                && tp.max_violation_free(&center_full, &dom.free_dims)
+                    < r_cut - 1e-10_f64.min(0.01 * r_cut)
             {
                 if let Some((fi, is_seam)) =
                     select_thin_poly_sep_facet(tp, &dom.free_dims, theta_0_norm, Some(&center_full))
@@ -1196,7 +1198,9 @@ pub(crate) fn audit_uncovered_witness(
                 }
                 worker_acc.record_unresolved(
                     key,
-                    format!("[gap] infeasible hole center without Farkas cut at {center_full:?}"),
+                    format!(
+                        "[gap] infeasible hole center without Farkas cut at theta_norm={center_full:?}"
+                    ),
                     remaining_cap,
                 );
                 return WitnessOutcome::Covered;
@@ -1448,7 +1452,7 @@ pub(crate) fn audit_uncovered_witness(
                         }
                         worker_acc.record_unresolved(
                             key,
-                            format!("[gap] unresolved boundary feasibility at {b_pt:?}"),
+                            format!("[gap] unresolved boundary feasibility at theta_norm={b_pt:?}"),
                             remaining_cap,
                         );
                         return WitnessOutcome::Covered;
@@ -1483,14 +1487,14 @@ pub(crate) fn audit_uncovered_witness(
             (
                 true,
                 format!(
-                    "[gap] certified uncovered feasible hole r_norm={r_lower:.3e} >= r_cut={r_cut:.3e} at {center_full:?}"
+                    "[gap] certified uncovered feasible hole r_norm={r_lower:.3e} >= r_cut={r_cut:.3e} at theta_norm={center_full:?}"
                 ),
             )
         } else {
             (
                 false,
                 format!(
-                    "[gap] uncovered feasible hole straddles r_cut={r_cut:.3e}: r_lower={r_lower:.3e}, r_upper={r_upper:.3e} at {center_full:?}"
+                    "[gap] uncovered feasible hole straddles r_cut={r_cut:.3e}: r_lower={r_lower:.3e}, r_upper={r_upper:.3e} at theta_norm={center_full:?}"
                 ),
             )
         };

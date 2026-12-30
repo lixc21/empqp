@@ -305,6 +305,22 @@ pub unsafe extern "C" fn empqp_problem_load_file(
     })
 }
 
+/// Save an [`EmpqpProblem`] to disk in `.mpqpbin` v1 binary format (with CRC32).
+#[no_mangle]
+pub unsafe extern "C" fn empqp_problem_save_file(
+    prob: *const EmpqpProblem,
+    path_utf8: *const c_char,
+) -> i32 {
+    ffi_guard(|| {
+        let prob_ref = unsafe { check_non_null(prob, "prob")? };
+        let path = unsafe { cstr_to_str(path_utf8, "path_utf8")? };
+        prob_ref
+            .raw
+            .save_mpqpbin(path)
+            .map_err(|e| (EMPQP_ERR_IO, e))
+    })
+}
+
 /// Query dimensions of an [`EmpqpProblem`]. Each output pointer is optional (`NULL` skips it).
 #[no_mangle]
 pub unsafe extern "C" fn empqp_problem_dims(

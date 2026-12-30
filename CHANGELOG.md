@@ -2,6 +2,28 @@
 
 All notable changes to **empQP** are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-30
+
+### Added
+- **Embedded C99 codegen (`FastBst` default & competitor modes)**:
+  - New default `FastBst` backend (`index="fast_bst"` / `--index fast-bst`) with scale-invariant unique-law deduplication, DAG folding, pre-denormalized physical-coordinate planes, direct inline branch-compiled C99 (`inline_node_limit`, 0-FLOP axis splits and pre-clipped constant leaves), compact table-driven loop fallback, hardware FMA enabled, and `<prefix>_eval_fast`.
+  - Orthogonal boundary policies (`CodegenBoundaryPolicy`: `auto`, `strict`, `extrapolate`, `clamp_domain`), output clipping (`output_clip_min`/`output_clip_max`, supporting one-sided `±inf`) with LP-verified `clip_prune_saturated`, mixed Flash `storage_scalar` (`f32` tables + `f64` compute), `single_header` emission, exact clipped/clamped Jacobian zeroing in `_eval_with_jacobian`, and consistent domain clamping in `_eval_region`.
+- **Full C99 ABI `v1.1` (`0x00010001`, 100% backward compatible with `v1.0.0`) & complete Python bindings**:
+  - Streaming sinks (`SinkMode.LIPSCHITZ` with `L2`/`Fro`/`L1`/`Linf`, `output_map`, `lipschitz_rows`, worst-case witness center & active set; `SinkMode.BOUNDARY`; `compute_primal_laws=False`) and custom streaming region callback (`prob.solve(..., on_region=fn)` / `empqp_solve_stream`).
+  - `Problem.save(path)` (`.mpqpbin`), direct `Solution` region geometry APIs (`domain_normalization`, `region_halfspaces`, `region_cheb_ball`, `region_active_set`, `region_flags`, `geometry_arrays`), `VerifyReport.fail_reasons`, `fair_audit`, `Evaluator` `index_mode`/`tol`/`threads`/`memory_report()`/`wcet_bounds()`, `CertifiedActiveSetTree` (including equality-nullspace-SPD problems), `HybridEvaluator` (Top-K single/batch/trajectory), `OnlineSolver.solve_batch` (with optional Jacobians and active masks/sets), and `LinearMpc.u0_clip_bounds()` / `LinearMpc.generate_c99()`.
+- **Streaming `LipschitzSink` domain decomposition & live `max_L2` progress**:
+  - `LipschitzSink` now auto-triggers domain decomposition under `--max-mem` with true $O(1)$ per-leaf reduction (zero `f_z` retention, 75%/80% cooperative leaf memory quota), prints live `max_L2` on every `[split #k]` and periodic `[progress]` to `stderr`, and preserves the observed monotone-max norms and worst witness across splits, rollbacks, timeouts, and memory limits.
+
+### Changed & Fixed
+- **Safe continuation for `r_cut`-straddling certified radius intervals**: `SolveSettings::strict_radius_cut` defaults to `false` (retaining `true` / `--strict-radius-cut` for `v1.0.0` fail-closed behavior), tightening near-constant-row 106-bit intervals, keeping KKT-certified nominal-feasible straddling regions (`n_ambiguous_radius_kept`), and demoting error-inflated slivers (`n_ambiguous_radius_thin`).
+- **Fixed `Evaluator` initialization latency cliff**: decoupled `k-DOP` (`AntipodalKmeans`) from `SuperTree` activation (`nr > 512` for `ParetoSlim`/`UltraSlim`, `nr > 256` for `MaxSpeed`), smoothed probe ramps, and lowered `SuperTree` parallel threshold to `4096`, cutting `nr = 75..143` init from ~65 ms to < 1.3 ms while preserving high-dimensional query speed and WCET.
+- **Fixed `QpLayer.__del__` crash & hardened PyTorch / FFI / CLI edge cases**:
+  - Bypassed `torch.nn.Module.__setattr__` during `QpLayer.close()`/`__del__`, eliminated `0 * NaN` masked-loss gradient poisoning under `on_miss="nan"`, forwarded `threads` and `super()._apply`/`to` cleanly, and guarded concurrent `Problem.set_output_map()` with an exclusive lock.
+  - Hardened offline solver & binary I/O (exact power-of-2 equality equilibration, deterministic canonical Tier-2 `cheb.center` under tight `--max-mem`, strict UTF-8 `.mpqpbin` metadata & unknown flag rejection, strict `.empqpsol` header checks in `empqp.viz`).
+  - Hardened C99 codegen & online runtimes (pre-clip non-finite fail-closed checks, `NULL`-argument output zero-fill, zero `-Wfloat-equal` warnings, `CertTree` infeasible-fallback & equality-nullspace KKT reporting, `eval-hybrid --fallback nearest` `G_th` enforcement & unified `--ranking` aliases).
+- **Narrow-region accuracy & relaxed radius floor**: relaxed the minimum explicit `radius` floor from `1e-7` to `1e-10` (default remains `1e-7`) for high-gain/narrow-region problems, and capped `Evaluator(..., fallback=ONLINE)` explicit-hit slack at `1e-12` so points landing inside skipped `< radius` thin regions automatically escalate to `OnlineSolver` rather than silently returning a neighboring suboptimal law.
+- **Refactored `empqp.viz` & aligned documentation**: `empqp.viz` reads in-memory `Solution` geometry directly without temp files and rasterizes 2D `plot_control_law` heatmaps by default (`rasterized=True`) for compact paper SVGs; restructured `README.md`, `guide/`, and reference docs for quick-start clarity, `EMPQP_CG_THIN` firmware guidance, and crisp parameter/contract tables.
+
 ## [1.0.0] - 2026-12-27
 
 Initial public release of **empQP**, licensed under the MIT + NO CLAUDE License (`MITNC-1.0`, see [`LICENSE`](LICENSE)).
@@ -18,4 +40,5 @@ Initial public release of **empQP**, licensed under the MIT + NO CLAUDE License 
   - Thread-safe C99 ABI (`include/empqp.h`) with CMake and `pkg-config` integration, standalone `empqp-cli`, bilingual documentation, runnable examples, and executed interactive notebooks.
   - Companion benchmark suite [`empqp-bench v1.0`](https://github.com/lixc21/empqp-bench) (206 problems: 192 Core including 15 Online + 14 Frontier).
 
+[1.0.1]: https://github.com/lixc21/empqp/releases/tag/v1.0.1
 [1.0.0]: https://github.com/lixc21/empqp/releases/tag/v1.0.0

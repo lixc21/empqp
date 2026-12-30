@@ -21,7 +21,7 @@ use crate::bvh::{
     HalfspaceStorage,
 };
 use crate::wcet::{OhddWcetLayout, WcetReport, OHDD_MAX_DEPTH_LIMIT, OHDD_MAX_INDEX_COUNT};
-use crate::{CodegenError, CodegenOptions, ScalarType};
+use crate::{CodegenBoundaryPolicy, CodegenError, CodegenOptions, ScalarType};
 
 /// Target-quantized zero-backtracking `TondelOhdd` tables ready for static C99 `.rodata` emission.
 #[derive(Clone, Debug)]
@@ -90,11 +90,15 @@ impl PreparedOhdd {
         nh: usize,
         tol: f64,
         emit_region_mid: bool,
+        boundary_policy: CodegenBoundaryPolicy,
+        extra_domain_bytes: usize,
+        extra_clip_bytes: usize,
         opts: &CodegenOptions,
     ) -> Result<(Self, Vec<u32>, HalfspaceStorage, bool, bool, WcetReport), CodegenError> {
         let p = centered.p;
         let nr = centered.n_regions;
         let scalar = opts.scalar;
+        let storage_scalar = opts.effective_storage_scalar();
 
         let mut region_mid = if emit_region_mid {
             Vec::with_capacity(nr * p)
@@ -106,18 +110,18 @@ impl PreparedOhdd {
                 for j in 0..p {
                     let lo = aabb.lo[r * p + j];
                     let hi = aabb.hi[r * p + j];
-                    let mid = match scalar {
+                    let mid = match storage_scalar {
                         ScalarType::F64 => (0.5_f64 * lo) + (0.5_f64 * hi),
                         ScalarType::F32 => {
                             ((0.5_f32 * (lo as f32)) + (0.5_f32 * (hi as f32))) as f64
                         }
                     };
-                    region_mid.push(quantize_scalar(mid, scalar, "region_mid")?);
+                    region_mid.push(quantize_scalar(mid, storage_scalar, "region_mid")?);
                 }
             }
         }
 
-        let is_f32 = scalar == ScalarType::F32;
+        let is_f32 = scalar == ScalarType::F32 || storage_scalar == ScalarType::F32;
         let target_eps = if is_f32 {
             f32::EPSILON as f64
         } else {
@@ -178,7 +182,7 @@ impl PreparedOhdd {
         let mut ocfg = TondelOhddConfig {
             objective: opts.ohdd.objective,
             layout: opts.ohdd.layout,
-            plane_precision: match scalar {
+            plane_precision: match storage_scalar {
                 ScalarType::F64 => OhddPlanePrecision::F64,
                 ScalarType::F32 => OhddPlanePrecision::F32,
             },
@@ -273,12 +277,12 @@ impl PreparedOhdd {
         let mut a_tmp = vec![0.0_f64; p];
         for pid in 0..orig_n_ohdd_planes {
             let b_raw = ohdd.planes_b_f64[pid];
-            let b_q = quantize_scalar(b_raw, scalar, "ohdd_plane_b")?;
+            let b_q = quantize_scalar(b_raw, storage_scalar, "ohdd_plane_b")?;
             let mut mag = b_q.abs();
             let mut qerr = (b_q - b_raw).abs();
             for j in 0..p {
                 let a_raw = ohdd.planes_a_f64[pid * p + j];
-                let a_q = quantize_scalar(a_raw, scalar, "ohdd_plane_a")?;
+                let a_q = quantize_scalar(a_raw, storage_scalar, "ohdd_plane_a")?;
                 a_tmp[j] = a_q;
                 mag = fmadd(a_q.abs(), dom_max_abs[j], mag);
                 qerr = fmadd((a_q - a_raw).abs(), dom_max_abs[j], qerr);
@@ -294,7 +298,7 @@ impl PreparedOhdd {
             // Store OHDD split plane with original sign so internal traversal needs zero sign flips.
             unified_planes.extend_from_slice(&a_tmp);
             unified_planes.push(b_q);
-            let (ckey, p_was_neg, _) = canonicalize_plane_bits(&a_tmp, b_q, scalar);
+            let (ckey, p_was_neg, _) = canonicalize_plane_bits(&a_tmp, b_q, storage_scalar);
             plane_map.entry(ckey).or_insert((pid as u32, p_was_neg));
         }
         if opts.ohdd.max_dual_branches == 0 && plane_quant_err > 0.0 {
@@ -308,7 +312,8 @@ impl PreparedOhdd {
         for h in 0..nh {
             let a_row = &orig_a_hat[h * p..(h + 1) * p];
             let b_val = orig_b_hat[h];
-            let (ckey, h_was_neg, canon_row) = canonicalize_plane_bits(a_row, b_val, scalar);
+            let (ckey, h_was_neg, canon_row) =
+                canonicalize_plane_bits(a_row, b_val, storage_scalar);
             let (pid, flipped) = if let Some(&(existing_pid, p_was_neg)) = plane_map.get(&ckey) {
                 (existing_pid, h_was_neg ^ p_was_neg)
             } else {
@@ -320,13 +325,14 @@ impl PreparedOhdd {
             raw_hs_refs.push(pid | if flipped { 0x8000_0000u32 } else { 0u32 });
         }
 
-        let provably_finite_dots = dot_bound_is_provably_finite(
-            &unified_planes,
-            unified_planes.len() / stride,
-            p,
-            &dom_max_abs,
-            scalar,
-        );
+        let provably_finite_dots = boundary_policy != CodegenBoundaryPolicy::Extrapolate
+            && dot_bound_is_provably_finite(
+                &unified_planes,
+                unified_planes.len() / stride,
+                p,
+                &dom_max_abs,
+                scalar,
+            );
 
         // Strict zero-backtrack tree (`max_dual == 0 && !enable_dag`): strip halfspaces that are
         // 100% mathematically proved `<= 0` along every root-to-leaf path reaching a single-region leaf.
@@ -605,7 +611,7 @@ impl PreparedOhdd {
 
         // Decide unified Indexed vs Flat halfspace storage (always Indexed when internal nodes exist
         // so OHDD split planes and halfspaces share ONE plane table with zero duplication).
-        let s_bytes = scalar.size_bytes();
+        let s_bytes = storage_scalar.size_bytes();
         let use_indexed = if !bfs_nodes.is_empty() {
             true
         } else if emitted_hs_count == 0 {
@@ -761,6 +767,10 @@ impl PreparedOhdd {
                 hs_ref_u16: ref_u16,
                 emit_region_mid,
                 provably_finite_dots,
+                storage_scalar,
+                boundary_policy,
+                extra_domain_bytes,
+                extra_clip_bytes,
             },
         )?;
 

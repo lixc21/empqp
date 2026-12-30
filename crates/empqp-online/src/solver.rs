@@ -267,14 +267,19 @@ impl OnlineSolver {
         raw.validate_structure()?;
         let (h_sym, h_inf) = Self::build_h_sym(raw);
         let (class, l_h, _cond_l, cond_h) = classify_problem_with_chol(&h_sym, raw.n);
-        if raw.n_eq > 0 && class == ProblemClass::NonConvex {
-            // Ambient `raw.h` has negative curvature, but it may lie strictly orthogonal
-            // to `ker(A_eq)` while the equality-reduced Hessian `Q_2^T H Q_2` is convex.
+        if raw.n_eq > 0 && class != ProblemClass::StrictConvexQp {
+            // Ambient `raw.h` may be indefinite, PSD, or zero orthogonal to `ker(A_eq)` while
+            // the equality-reduced Hessian `Q_2^T H Q_2` is strictly convex (or convex when
+            // ambient `H` was nonconvex). Promote PSD/LP only when the reduced problem is
+            // strictly convex so genuine nullspace-PSD / LP problems retain their original-space
+            // canonical solvers.
             if let Some((red_class, red)) = Self::try_build_eq_reduced_from_raw(raw, &h_sym) {
-                let mut solver =
-                    Self::finish_init(raw, red_class, h_sym, h_inf, None, f64::INFINITY)?;
-                solver.eq_reduced = Some(red);
-                return Ok(solver);
+                if class == ProblemClass::NonConvex || red_class == ProblemClass::StrictConvexQp {
+                    let mut solver =
+                        Self::finish_init(raw, red_class, h_sym, h_inf, None, f64::INFINITY)?;
+                    solver.eq_reduced = Some(red);
+                    return Ok(solver);
+                }
             }
         }
         Self::finish_init(raw, class, h_sym, h_inf, l_h, cond_h)
@@ -337,9 +342,12 @@ impl OnlineSolver {
                 let (h_sym, h_inf) = Self::build_h_sym(prob.raw);
                 let (raw_class, l_h, _cond_l, cond_h) =
                     classify_problem_with_chol(&h_sym, prob.raw.n);
-                if raw_class == ProblemClass::NonConvex {
-                    // Ambient `raw.h` has negative curvature strictly orthogonal to `ker(A_eq)`
-                    // while `H_red = Q_2^T H Q_2` is convex.
+                if raw_class == ProblemClass::NonConvex
+                    || (prob.class == ProblemClass::StrictConvexQp
+                        && raw_class != ProblemClass::StrictConvexQp)
+                {
+                    // Ambient `raw.h` is nonconvex, PSD, or zero orthogonal to `ker(A_eq)`
+                    // while `H_red = Q_2^T H Q_2` is convex (or strictly convex on `ker(A_eq)`).
                     let mut solver =
                         Self::finish_init(prob.raw, prob.class, h_sym, h_inf, None, f64::INFINITY)?;
                     let red =

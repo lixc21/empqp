@@ -36,8 +36,8 @@ sol, stats = mpc.solve(threads=2, verify=True)
 with sol:
     out = sol.eval(np.array([[2.0, -0.5], [0.0, 0.0], [-1.5, 0.6]]))
     print(f"Solved {sol.num_regions} regions (verified={stats.verify_passed}) | u0* =", out.z[:, 0])
-    gen = sol.generate_c99(prefix="di_mpc", index="tondel", scalar="f32", u_indices=[0], out_dir="./gen_c")
-    print(f"C99 .rodata: {gen.wcet.flash_bytes_total:,} B | Worst-case FLOPs: {gen.wcet.worst_case_flops}")
+    gen = sol.generate_c99(prefix="di_mpc", scalar="f32", u_indices=[0], out_dir="./gen_c")
+    print(f"C99 Flash est.: {gen.wcet.flash_bytes_total:,} B | Worst-case FLOPs: {gen.wcet.worst_case_flops}")
 ```
 
 ## Other Languages

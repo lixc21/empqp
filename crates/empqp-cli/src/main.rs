@@ -21,8 +21,8 @@
 //! - `verify`: Executes standalone independent [`verify_solution_with_config`].
 //! - `fair-audit`: Runs [`audit_external_tier_a`], optional [`compute_tier_b_distinct_laws`] when
 //!   `--tier-b` is requested, and [`build_fair_audit_row`].
-//! - `codegen-c`: Generates zero-dependency C99 embedded controllers (`bvh` or `tondel` OHDD)
-//!   with static WCET reports and optional strict C99 compiler verification (`--verify-cc`).
+//! - `codegen-c`: Generates zero-dependency C99 embedded controllers (`fast-bst`, `tondel` OHDD,
+//!   or `bvh`) with static WCET reports and optional strict C99 compiler verification (`--verify-cc`).
 //! - `eval-exact`: Benchmarks [`ExactSearchIndex`] across index modes with optional AMAC batching,
 //!   independent original-coordinate KKT verification, and offline static WCET certification.
 //! - `eval-cert-tree`: Builds and benchmarks [`empqp_online::CertifiedActiveSetTree`] with
@@ -51,12 +51,13 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use empqp_codegen_c::{
-    write_c99_files, CodegenIndexMode, CodegenOptions, OhddCodegenConfig, ScalarType, WcetReport,
-    DEFAULT_PREFIX, OHDD_MAX_DUAL_BRANCHES_LIMIT,
+    write_c99_files, CodegenBoundaryPolicy, CodegenIndexMode, CodegenOptions, OhddCodegenConfig,
+    ScalarType, WcetReport, DEFAULT_FAST_BST_MAX_NODES, DEFAULT_INLINE_NODE_LIMIT,
+    DEFAULT_LAW_DEDUP_TOL, DEFAULT_PREFIX, OHDD_MAX_DUAL_BRANCHES_LIMIT,
 };
 use empqp_core::types::{
     ExplicitSolution, FallbackPolicy, MpqpRaw, OutputOptions, ResourceLimits, SolveDiagnostics,
-    SolveSettings, SolveStatus, R_MIN,
+    SolveSettings, SolveStatus, R_MIN, R_MIN_FLOOR,
 };
 #[cfg(any(feature = "cuda", test))]
 use empqp_cuda::REGION_NONE;
@@ -76,7 +77,7 @@ use empqp_online::index::preprocess::INDEX_KKT_CERT_TOL;
 use empqp_online::{
     estimate_explicit_solution_bytes, truncate_top_k_solution_with_ranking, EvalPrecision,
     EvalStatus, ExactSearchIndex, ExplicitEvaluator, HybridEvaluator, HybridPath, HybridStats,
-    IndexBuildConfig, IndexMode, OnlineSolver, OnlineWorkspace, TopKRanking,
+    IndexBuildConfig, IndexMode, OnlineWorkspace, TopKRanking,
 };
 use empqp_verify::{
     audit_external_tier_a, build_fair_audit_row, compute_tier_b_distinct_laws,
@@ -88,24 +89,30 @@ pub(crate) const USAGE: &str = concat!(
     "empqp-cli ",
     env!("CARGO_PKG_VERSION"),
     "\n\
-  empqp-cli solve       <file.mpqpbin> [--radius 1e-7] [--timeout 60] [--threads 1]\n\
-                        [--max-mem <BYTES|KB|MB|GB>] [--max-regions <N>] [--decomp-budget <N>] [--sink <full|count|boundary|lipschitz>]\n\
+  empqp-cli solve       <file.mpqpbin> [--radius 1e-7] [--strict-radius-cut] [--timeout 60] [--threads 1]\n\
+                        [--max-mem <BYTES|KB|MB|GB>] [--max-regions <N>] [--decomp-budget <N>]\n\
+                        [--sink <full|count|boundary|lipschitz>] [--lip-rows 0,1,...]\n\
                         [--no-laws] [--duals] [--value-fn] [--verify] [--summary] [--out|--output sol.empqpsol]\n\
   empqp-cli bench       (--files f1,f2 | --dir <dir> | --all-suite <root> [--groups g1,g2])\n\
-                        [--radius 1e-7] [--timeout 30] [--threads 1] [--max-mem <BYTES|KB|MB|GB>] [--max-regions <N>] [--decomp-budget <N>]\n\
-                        [--sink <full|count|boundary|lipschitz>] [--no-laws] [--duals] [--value-fn]\n\
+                        [--radius 1e-7] [--strict-radius-cut] [--timeout 30] [--threads 1]\n\
+                        [--max-mem <BYTES|KB|MB|GB>] [--max-regions <N>] [--decomp-budget <N>]\n\
+                        [--sink <full|count|boundary|lipschitz>] [--lip-rows 0,1,...] [--no-laws] [--duals] [--value-fn]\n\
                         [--verify] [--summary] [--out|--output out.jsonl]\n\
   empqp-cli verify      <file.mpqpbin> <sol.empqpsol> [--timeout <secs>] [--threads 1]\n\
   empqp-cli fair-audit  <file.mpqpbin> <sol.empqpsol> [<ext.empqpsol|ext.json>] [--tier-b] [--out|--output out.jsonl]\n\
   empqp-cli codegen-c   <sol.empqpsol> --out-dir <dir> [--prefix <name>] [--scalar|--precision f64|f32]\n\
-                        [--index bvh|tondel] [--ohdd-dual <N>] [--ohdd-dag] [--u-indices 0,1,...] [--verify-cc]\n\
+                        [--storage-scalar f64|f32] [--index fast-bst|tondel|bvh]\n\
+                        [--boundary auto|strict|extrapolate|clamp] [--ohdd-dual <N>] [--ohdd-dag]\n\
+                        [--u-indices 0,1,...] [--clip-min v0,v1,...] [--clip-max v0,v1,...] [--clip-prune]\n\
+                        [--law-dedup-tol <f64>] [--inline-limit <N>] [--fast-bst-max-nodes <N>]\n\
+                        [--single-header] [--verify-cc]\n\
   empqp-cli eval-exact  <sol.empqpsol> [--prob <prob.mpqpbin>] [--mode pareto-slim|max-speed|tondel|ultra-slim]\n\
                         [--queries|--n-queries <N>] [--queries-file|--thetas <path.f64>] [--threads <T>] [--amac]\n\
                         [--verify-kkt] [--certify-wcet <N>] [--out|--output out.jsonl]\n\
   empqp-cli eval-cert-tree <prob.mpqpbin> [--max-iters <K>] [--max-leaves <N>] [--max-depth <D>]\n\
                         [--max-mem-mb <MB>] [--no-oblique] [--queries|--n-queries <N>]\n\
                         [--queries-file|--thetas <path.f64>] [--threads <T>] [--verify-kkt] [--out|--output out.jsonl]\n\
-  empqp-cli eval-hybrid <prob.mpqpbin> <sol.empqpsol> [--top-k <K>] [--ranking cross-exact|cross-0lp|cheb-exact|stored]\n\
+  empqp-cli eval-hybrid <prob.mpqpbin> <sol.empqpsol> [--top-k <K>] [--ranking cross-exact|cross-0lp|cross-zero-lp|cheb-exact|exact-cheb|stored|stored-radius]\n\
                         [--queries|--n-queries <N>] [--thetas|--queries-file <path.f64>] [--fallback online|explicit|nearest]\n\
                         [--precision fast53|adaptive|exact] [--threads <T>] [--out|--output out.jsonl]\n\
   empqp-cli cuda-bench  <sol.empqpsol> [--prob <prob.mpqpbin>] [--mode legacy|pareto-slim] [--precision f32|mixed|f64]\n\
@@ -120,12 +127,48 @@ pub(crate) const USAGE: &str = concat!(
     --max-mem <SIZE>       0 = unlimited; suffixes B/K/KB/KiB/M/MB/MiB/G/GB/GiB (1024-based, case-insensitive).\n\
     --max-regions <N>      0 = unlimited.\n\
     --decomp-budget <N>    0 = auto; >0 = force domain-decomposition leaf visited budget.\n\
+    --strict-radius-cut    Fail closed on ambiguous r_cut intervals (restores v1.0.0 strict mode).\n\
     --sink <KIND>          full (default) | count | boundary | lipschitz.\n\
+    --lip-rows <i0,...>    Unique primal row subset for --sink lipschitz (e.g. u0 rows).\n\
+    --index <MODE>         codegen-c index backend: fast-bst (default) | tondel | bvh.\n\
+    --boundary <POLICY>    codegen-c boundary policy: auto (default) | strict | extrapolate | clamp.\n\
+    --storage-scalar <T>   codegen-c Flash table storage precision: f64|f32 (mixed f64 compute + f32 storage).\n\
+    --clip-min/--clip-max  codegen-c output clip bounds (comma-separated floats; supports -inf/+inf).\n\
+    FastBst-only flags     --clip-prune, --law-dedup-tol <f64>, --inline-limit <N> (0 = table loop), --fast-bst-max-nodes <N>.\n\
     --certify-wcet <N>     eval-exact offline spatial B&B static WCET certifier (N = max splits; 0 = root bound)."
 );
 
 pub(crate) fn has_help_flag(args: &[String]) -> bool {
     args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+}
+
+/// Expand `--key=value` tokens into `["--key", "value"]` prior to subcommand parsing,
+/// stopping expansion after a standalone `--` separator and leaving positional args untouched.
+pub(crate) fn normalize_cli_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut passthrough = false;
+    for arg in args {
+        if passthrough {
+            out.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            passthrough = true;
+            out.push(arg.clone());
+            continue;
+        }
+        if arg.starts_with("--") {
+            if let Some((key, val)) = arg.split_once('=') {
+                if key.len() > 2 {
+                    out.push(key.to_string());
+                    out.push(val.to_string());
+                    continue;
+                }
+            }
+        }
+        out.push(arg.clone());
+    }
+    out
 }
 
 pub(crate) fn json_escape(s: &str) -> String {
@@ -301,12 +344,19 @@ pub(crate) fn parse_max_regions(val: &str, flag: &str) -> Result<Option<usize>, 
 
 fn validate_cli_options(
     sink: SinkKind,
+    has_lip_rows: bool,
     do_verify: bool,
     has_solve_out: bool,
     no_laws: bool,
     compute_duals: bool,
     compute_value_fn: bool,
 ) -> Result<(), String> {
+    if has_lip_rows && sink != SinkKind::Lipschitz {
+        return Err(format!(
+            "--lip-rows is only supported with --sink lipschitz (got --sink {})",
+            sink.as_str()
+        ));
+    }
     if sink != SinkKind::Full {
         if do_verify {
             return Err(format!(
@@ -349,6 +399,8 @@ pub(crate) fn build_settings(radius: f64, timeout: Option<f64>, threads: usize) 
         threads,
         None,
         None,
+        0,
+        false,
         SinkKind::Full,
         false,
         false,
@@ -363,6 +415,8 @@ pub(crate) fn build_settings_full(
     threads: usize,
     max_regions: Option<usize>,
     max_memory_bytes: Option<usize>,
+    decomp_budget: usize,
+    strict_radius_cut: bool,
     sink: SinkKind,
     no_laws: bool,
     compute_duals: bool,
@@ -387,7 +441,8 @@ pub(crate) fn build_settings_full(
             compute_value_fn,
             output_map: None,
         },
-        decomp_budget: 0,
+        decomp_budget,
+        strict_radius_cut,
     }
 }
 
@@ -405,7 +460,11 @@ pub(crate) enum SinkSummary {
     Lipschitz {
         max_spectral_norm: f64,
         max_frobenius_norm: f64,
+        max_l1_norm: f64,
+        max_linf_norm: f64,
         worst_region_idx: Option<usize>,
+        worst_cheb_center: Vec<f64>,
+        worst_active_set: Vec<u32>,
     },
 }
 
@@ -413,14 +472,18 @@ fn run_streaming_sink(
     raw: &MpqpRaw,
     settings: &SolveSettings,
     sink_kind: SinkKind,
-) -> (
-    SolveStatus,
-    usize,
-    SolveDiagnostics,
-    PhaseStats,
-    f64,
-    SinkSummary,
-) {
+    lip_rows: Option<&[usize]>,
+) -> Result<
+    (
+        SolveStatus,
+        usize,
+        SolveDiagnostics,
+        PhaseStats,
+        f64,
+        SinkSummary,
+    ),
+    String,
+> {
     match sink_kind {
         SinkKind::Count => {
             let mut sink = CountOnlySink::new();
@@ -431,7 +494,7 @@ fn run_streaming_sink(
                 min_radius_norm: sink.min_radius_norm,
                 max_radius_norm: sink.max_radius_norm,
             };
-            (status, sink.n_regions, diag, pstats, prep_s, summary)
+            Ok((status, sink.n_regions, diag, pstats, prep_s, summary))
         }
         SinkKind::Boundary => {
             let mut sink = BoundaryOnlySink::new(raw.p, settings.limits.max_memory_bytes);
@@ -441,18 +504,25 @@ fn run_streaming_sink(
                 total_halfspaces: sink.b_reg.len(),
                 sink_bytes: sink.current_bytes(),
             };
-            (status, sink.n_regions, diag, pstats, prep_s, summary)
+            Ok((status, sink.n_regions, diag, pstats, prep_s, summary))
         }
         SinkKind::Lipschitz => {
-            let mut sink = LipschitzSink::new(raw.n, raw.p);
+            let mut sink = match lip_rows {
+                Some(rows) => LipschitzSink::try_with_row_indices(raw.n, raw.p, rows.to_vec())?,
+                None => LipschitzSink::new(raw.n, raw.p),
+            };
             let (status, _class, diag, pstats, prep_s) =
                 solve_with_sink_prof(raw, settings, &mut sink);
             let summary = SinkSummary::Lipschitz {
                 max_spectral_norm: sink.max_spectral_norm,
                 max_frobenius_norm: sink.max_frobenius_norm,
+                max_l1_norm: sink.max_l1_norm,
+                max_linf_norm: sink.max_linf_norm,
                 worst_region_idx: sink.worst_region_idx,
+                worst_cheb_center: sink.worst_cheb_center_orig,
+                worst_active_set: sink.worst_active_set,
             };
-            (status, sink.n_regions, diag, pstats, prep_s, summary)
+            Ok((status, sink.n_regions, diag, pstats, prep_s, summary))
         }
         SinkKind::Full => unreachable!("run_streaming_sink called with SinkKind::Full"),
     }
@@ -503,11 +573,24 @@ pub(crate) fn format_jsonl(
         None => (d.max_kkt_residual, "null"),
     };
     format!(
-        "{{\"id\":{},\"status\":{},\"n_cr\":{},\"wall_s\":{},\"prep_s\":{},\"solve_s\":{},\"n_checked\":{},\"n_lp\":{},\"n_qr\":{},\"n_eft_ir\":{},\"n_thin\":{},\"inward_probes\":{},\"max_kkt\":{},\"verify_pass\":{},\"prof_str\":{}}}",
-        json_escape(id), json_escape(&sol.status.to_string()), sol.n_regions,
-        fmt_f64(wall_s), fmt_f64(prep_s), fmt_f64(solve_s),
-        d.n_candidates_checked, n_lp, d.n_qr_protected, d.n_eft_ir_calls, d.n_thin_traversed, d.inward_probes,
-        fmt_f64(max_kkt), vp, json_escape(&pstats.format_compact()),
+        "{{\"id\":{},\"status\":{},\"n_cr\":{},\"wall_s\":{},\"prep_s\":{},\"solve_s\":{},\"n_checked\":{},\"n_lp\":{},\"n_qr\":{},\"n_eft_ir\":{},\"n_thin\":{},\"n_ambig_kept\":{},\"n_ambig_thin\":{},\"inward_probes\":{},\"max_kkt\":{},\"verify_pass\":{},\"prof_str\":{}}}",
+        json_escape(id),
+        json_escape(&sol.status.to_string()),
+        sol.n_regions,
+        fmt_f64(wall_s),
+        fmt_f64(prep_s),
+        fmt_f64(solve_s),
+        d.n_candidates_checked,
+        n_lp,
+        d.n_qr_protected,
+        d.n_eft_ir_calls,
+        d.n_thin_traversed,
+        d.n_ambiguous_radius_kept,
+        d.n_ambiguous_radius_thin,
+        d.inward_probes,
+        fmt_f64(max_kkt),
+        vp,
+        json_escape(&pstats.format_compact()),
     )
 }
 
@@ -548,19 +631,38 @@ pub(crate) fn format_sink_jsonl(
         SinkSummary::Lipschitz {
             max_spectral_norm,
             max_frobenius_norm,
+            max_l1_norm,
+            max_linf_norm,
             worst_region_idx,
+            worst_cheb_center,
+            worst_active_set,
         } => {
             let worst =
                 worst_region_idx.map_or_else(|| "null".to_string(), |idx| idx.to_string());
+            let has_witness = !worst_cheb_center.is_empty() || !worst_active_set.is_empty();
+            let cheb_json = if worst_cheb_center.is_empty() {
+                "null".to_string()
+            } else {
+                let vals: Vec<String> = worst_cheb_center.iter().map(|&v| fmt_f64(v)).collect();
+                format!("[{}]", vals.join(","))
+            };
+            let active_json = if !has_witness {
+                "null".to_string()
+            } else {
+                let vals: Vec<String> = worst_active_set.iter().map(|v| v.to_string()).collect();
+                format!("[{}]", vals.join(","))
+            };
             format!(
-                ",\"sink\":\"lipschitz\",\"max_spectral_norm\":{},\"max_frobenius_norm\":{},\"worst_region_idx\":{worst}",
+                ",\"sink\":\"lipschitz\",\"max_spectral_norm\":{},\"max_frobenius_norm\":{},\"max_l1_norm\":{},\"max_linf_norm\":{},\"worst_region_idx\":{worst},\"worst_cheb_center\":{cheb_json},\"worst_active_set\":{active_json}",
                 fmt_f64(*max_spectral_norm),
                 fmt_f64(*max_frobenius_norm),
+                fmt_f64(*max_l1_norm),
+                fmt_f64(*max_linf_norm),
             )
         }
     };
     format!(
-        "{{\"id\":{},\"status\":{},\"n_cr\":{},\"wall_s\":{},\"prep_s\":{},\"solve_s\":{},\"n_checked\":{},\"n_lp\":{},\"n_qr\":{},\"n_eft_ir\":{},\"n_thin\":{},\"inward_probes\":{},\"max_kkt\":{},\"verify_pass\":null,\"prof_str\":{}{extra}}}",
+        "{{\"id\":{},\"status\":{},\"n_cr\":{},\"wall_s\":{},\"prep_s\":{},\"solve_s\":{},\"n_checked\":{},\"n_lp\":{},\"n_qr\":{},\"n_eft_ir\":{},\"n_thin\":{},\"n_ambig_kept\":{},\"n_ambig_thin\":{},\"inward_probes\":{},\"max_kkt\":{},\"verify_pass\":null,\"prof_str\":{}{extra}}}",
         json_escape(id),
         json_escape(&status.to_string()),
         n_regions,
@@ -572,6 +674,8 @@ pub(crate) fn format_sink_jsonl(
         diag.n_qr_protected,
         diag.n_eft_ir_calls,
         diag.n_thin_traversed,
+        diag.n_ambiguous_radius_kept,
+        diag.n_ambiguous_radius_thin,
         diag.inward_probes,
         fmt_f64(diag.max_kkt_residual),
         json_escape(&pstats.format_compact()),
@@ -643,13 +747,32 @@ pub(crate) fn format_solve_summary_sink(
         SinkSummary::Lipschitz {
             max_spectral_norm,
             max_frobenius_norm,
+            max_l1_norm,
+            max_linf_norm,
             worst_region_idx,
+            worst_cheb_center,
+            worst_active_set,
         } => {
             let worst = worst_region_idx.map_or_else(|| "none".to_string(), |idx| idx.to_string());
+            let has_witness = !worst_cheb_center.is_empty() || !worst_active_set.is_empty();
+            let cheb_str = if worst_cheb_center.is_empty() {
+                "none".to_string()
+            } else {
+                let vals: Vec<String> = worst_cheb_center.iter().map(|&v| fmt_f64(v)).collect();
+                format!("[{}]", vals.join(","))
+            };
+            let active_str = if !has_witness {
+                "none".to_string()
+            } else {
+                let vals: Vec<String> = worst_active_set.iter().map(|v| v.to_string()).collect();
+                format!("[{}]", vals.join(","))
+            };
             format!(
-                "sink=lipschitz max_spectral={} max_frobenius={} worst_region={worst}",
+                "sink=lipschitz max_spectral={} max_frobenius={} max_l1={} max_linf={} worst_region={worst} worst_cheb_center={cheb_str} worst_active_set={active_str}",
                 fmt_f64(*max_spectral_norm),
                 fmt_f64(*max_frobenius_norm),
+                fmt_f64(*max_l1_norm),
+                fmt_f64(*max_linf_norm),
             )
         }
     };
@@ -737,9 +860,9 @@ pub(crate) fn parse_radius(val: &str, flag: &str) -> Result<f64, String> {
     if !v.is_finite() {
         return Err(format!("non-finite float for {flag}: {val}"));
     }
-    if v < R_MIN {
+    if v < R_MIN_FLOOR {
         return Err(format!(
-            "radius for {flag} ({val}) must be >= R_MIN ({R_MIN:.3e})"
+            "radius for {flag} ({val}) must be >= R_MIN_FLOOR ({R_MIN_FLOOR:.3e})"
         ));
     }
     Ok(v)
@@ -754,12 +877,14 @@ pub(crate) fn parse_usize(val: &str, flag: &str) -> Result<usize, String> {
 pub(crate) struct SolveCliArgs {
     pub input: PathBuf,
     pub radius: f64,
+    pub strict_radius_cut: bool,
     pub timeout: Option<f64>,
     pub threads: usize,
     pub max_mem: Option<usize>,
     pub max_regions: Option<usize>,
     pub decomp_budget: usize,
     pub sink: SinkKind,
+    pub lip_rows: Option<Vec<usize>>,
     pub no_laws: bool,
     pub compute_duals: bool,
     pub compute_value_fn: bool,
@@ -769,15 +894,19 @@ pub(crate) struct SolveCliArgs {
 }
 
 pub(crate) fn parse_solve_args(args: &[String]) -> Result<SolveCliArgs, String> {
-    let (mut input, mut radius, mut timeout, mut threads) = (None, R_MIN, Some(60.0), 1usize);
-    let (mut max_mem, mut max_regions, mut decomp_budget, mut sink) =
-        (None, None, 0usize, SinkKind::Full);
+    let norm = normalize_cli_args(args);
+    let args = norm.as_slice();
+    let (mut input, mut radius, mut strict_radius_cut, mut timeout, mut threads) =
+        (None, R_MIN, false, Some(60.0), 1usize);
+    let (mut max_mem, mut max_regions, mut decomp_budget, mut sink, mut lip_rows) =
+        (None, None, 0usize, SinkKind::Full, None);
     let (mut no_laws, mut compute_duals, mut compute_value_fn) = (false, false, false);
     let (mut do_verify, mut summary, mut out_path) = (false, false, None);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--radius" => radius = parse_radius(&next_arg(args, &mut i, "--radius")?, "--radius")?,
+            "--strict-radius-cut" => strict_radius_cut = true,
             "--timeout" => {
                 timeout = parse_timeout(&next_arg(args, &mut i, "--timeout")?, "--timeout")?;
             }
@@ -798,6 +927,12 @@ pub(crate) fn parse_solve_args(args: &[String]) -> Result<SolveCliArgs, String> 
                 )?;
             }
             "--sink" => sink = parse_sink_kind(&next_arg(args, &mut i, "--sink")?, "--sink")?,
+            "--lip-rows" => {
+                lip_rows = Some(parse_u_indices(
+                    &next_arg(args, &mut i, "--lip-rows")?,
+                    "--lip-rows",
+                )?);
+            }
             "--no-laws" => no_laws = true,
             "--duals" => compute_duals = true,
             "--value-fn" => compute_value_fn = true,
@@ -821,6 +956,7 @@ pub(crate) fn parse_solve_args(args: &[String]) -> Result<SolveCliArgs, String> 
     let path = input.ok_or_else(|| format!("missing <file.mpqpbin>\n{USAGE}"))?;
     validate_cli_options(
         sink,
+        lip_rows.is_some(),
         do_verify,
         out_path.is_some(),
         no_laws,
@@ -830,12 +966,14 @@ pub(crate) fn parse_solve_args(args: &[String]) -> Result<SolveCliArgs, String> 
     Ok(SolveCliArgs {
         input: path,
         radius,
+        strict_radius_cut,
         timeout,
         threads,
         max_mem,
         max_regions,
         decomp_budget,
         sink,
+        lip_rows,
         no_laws,
         compute_duals,
         compute_value_fn,
@@ -853,18 +991,19 @@ pub(crate) fn cmd_solve(args: &[String]) -> Result<ExitCode, String> {
     let parsed = parse_solve_args(args)?;
     let raw = MpqpRaw::load_mpqpbin(&parsed.input)?;
     let eff_threads = resolve_cli_threads(parsed.threads);
-    let mut settings = build_settings_full(
+    let settings = build_settings_full(
         parsed.radius,
         parsed.timeout,
         eff_threads,
         parsed.max_regions,
         parsed.max_mem,
+        parsed.decomp_budget,
+        parsed.strict_radius_cut,
         parsed.sink,
         parsed.no_laws,
         parsed.compute_duals,
         parsed.compute_value_fn,
     );
-    settings.decomp_budget = parsed.decomp_budget;
     let id = file_id(&parsed.input);
 
     if parsed.sink == SinkKind::Full {
@@ -880,8 +1019,7 @@ pub(crate) fn cmd_solve(args: &[String]) -> Result<ExitCode, String> {
                 sol.save_empqpsol(out)?;
             }
         }
-        let verify_rep = parsed
-            .do_verify
+        let verify_rep = (parsed.do_verify && sol.status == SolveStatus::Solved)
             .then(|| verify_with_remaining_budget(&raw, &sol, parsed.timeout, wall_s, eff_threads));
         println!(
             "{}",
@@ -915,7 +1053,7 @@ pub(crate) fn cmd_solve(args: &[String]) -> Result<ExitCode, String> {
     } else {
         let t0 = Instant::now();
         let (status, n_regions, diag, pstats, prep_s, sink_summary) =
-            run_streaming_sink(&raw, &settings, parsed.sink);
+            run_streaming_sink(&raw, &settings, parsed.sink, parsed.lip_rows.as_deref())?;
         let wall_s = t0.elapsed().as_secs_f64();
         println!(
             "{}",
@@ -960,12 +1098,14 @@ pub(crate) struct BenchCliArgs {
     pub suite_opt: Option<PathBuf>,
     pub groups: Vec<String>,
     pub radius: f64,
+    pub strict_radius_cut: bool,
     pub timeout: Option<f64>,
     pub threads: usize,
     pub max_mem: Option<usize>,
     pub max_regions: Option<usize>,
     pub decomp_budget: usize,
     pub sink: SinkKind,
+    pub lip_rows: Option<Vec<usize>>,
     pub no_laws: bool,
     pub compute_duals: bool,
     pub compute_value_fn: bool,
@@ -975,11 +1115,13 @@ pub(crate) struct BenchCliArgs {
 }
 
 pub(crate) fn parse_bench_args(args: &[String]) -> Result<BenchCliArgs, String> {
+    let norm = normalize_cli_args(args);
+    let args = norm.as_slice();
     let (mut files, mut dir_opt, mut suite_opt) = (Vec::new(), None, None);
-    let (mut groups, mut radius, mut timeout, mut threads) =
-        (Vec::new(), R_MIN, Some(30.0), 1usize);
-    let (mut max_mem, mut max_regions, mut decomp_budget, mut sink) =
-        (None, None, 0usize, SinkKind::Full);
+    let (mut groups, mut radius, mut strict_radius_cut, mut timeout, mut threads) =
+        (Vec::new(), R_MIN, false, Some(30.0), 1usize);
+    let (mut max_mem, mut max_regions, mut decomp_budget, mut sink, mut lip_rows) =
+        (None, None, 0usize, SinkKind::Full, None);
     let (mut no_laws, mut compute_duals, mut compute_value_fn) = (false, false, false);
     let (mut do_verify, mut summary, mut out_path) = (false, false, None);
     let mut i = 0;
@@ -1006,6 +1148,7 @@ pub(crate) fn parse_bench_args(args: &[String]) -> Result<BenchCliArgs, String> 
                 }
             }
             "--radius" => radius = parse_radius(&next_arg(args, &mut i, "--radius")?, "--radius")?,
+            "--strict-radius-cut" => strict_radius_cut = true,
             "--timeout" => {
                 timeout = parse_timeout(&next_arg(args, &mut i, "--timeout")?, "--timeout")?;
             }
@@ -1026,6 +1169,12 @@ pub(crate) fn parse_bench_args(args: &[String]) -> Result<BenchCliArgs, String> 
                 )?;
             }
             "--sink" => sink = parse_sink_kind(&next_arg(args, &mut i, "--sink")?, "--sink")?,
+            "--lip-rows" => {
+                lip_rows = Some(parse_u_indices(
+                    &next_arg(args, &mut i, "--lip-rows")?,
+                    "--lip-rows",
+                )?);
+            }
             "--no-laws" => no_laws = true,
             "--duals" => compute_duals = true,
             "--value-fn" => compute_value_fn = true,
@@ -1041,6 +1190,7 @@ pub(crate) fn parse_bench_args(args: &[String]) -> Result<BenchCliArgs, String> 
     }
     validate_cli_options(
         sink,
+        lip_rows.is_some(),
         do_verify,
         false,
         no_laws,
@@ -1053,12 +1203,14 @@ pub(crate) fn parse_bench_args(args: &[String]) -> Result<BenchCliArgs, String> 
         suite_opt,
         groups,
         radius,
+        strict_radius_cut,
         timeout,
         threads,
         max_mem,
         max_regions,
         decomp_budget,
         sink,
+        lip_rows,
         no_laws,
         compute_duals,
         compute_value_fn,
@@ -1098,18 +1250,19 @@ pub(crate) fn cmd_bench(args: &[String]) -> Result<ExitCode, String> {
     };
 
     let eff_threads = resolve_cli_threads(parsed.threads);
-    let mut settings = build_settings_full(
+    let settings = build_settings_full(
         parsed.radius,
         parsed.timeout,
         eff_threads,
         parsed.max_regions,
         parsed.max_mem,
+        parsed.decomp_budget,
+        parsed.strict_radius_cut,
         parsed.sink,
         parsed.no_laws,
         parsed.compute_duals,
         parsed.compute_value_fn,
     );
-    settings.decomp_budget = parsed.decomp_budget;
     let do_verify = parsed.do_verify;
     let timeout = parsed.timeout;
     let mut stdout = io::stdout().lock();
@@ -1129,8 +1282,8 @@ pub(crate) fn cmd_bench(args: &[String]) -> Result<ExitCode, String> {
                     format!(",\"sink\":{}", json_escape(parsed.sink.as_str()))
                 };
                 format!(
-                    "{{\"id\":{},\"status\":\"LoadError\",\"n_cr\":0,\"wall_s\":0.0,\"prep_s\":0.0,\"solve_s\":0.0,\"n_checked\":0,\"n_lp\":0,\"n_qr\":0,\"n_eft_ir\":0,\"n_thin\":0,\"inward_probes\":0,\"max_kkt\":0.0,\"verify_pass\":{},\"prof_str\":\"\"{extra}}}",
-                    json_escape(&id), if do_verify { "false" } else { "null" }
+                    "{{\"id\":{},\"status\":\"LoadError\",\"n_cr\":0,\"wall_s\":0.0,\"prep_s\":0.0,\"solve_s\":0.0,\"n_checked\":0,\"n_lp\":0,\"n_qr\":0,\"n_eft_ir\":0,\"n_thin\":0,\"n_ambig_kept\":0,\"n_ambig_thin\":0,\"inward_probes\":0,\"max_kkt\":0.0,\"verify_pass\":null,\"prof_str\":\"\"{extra}}}",
+                    json_escape(&id),
                 )
             }
             Ok(raw) => {
@@ -1145,7 +1298,7 @@ pub(crate) fn cmd_bench(args: &[String]) -> Result<ExitCode, String> {
                     } else {
                         n_solve_fail += 1;
                     }
-                    let verify_rep = do_verify.then(|| {
+                    let verify_rep = (do_verify && sol.status == SolveStatus::Solved).then(|| {
                         let rep =
                             verify_with_remaining_budget(&raw, &sol, timeout, wall_s, eff_threads);
                         if rep.passed {
@@ -1175,31 +1328,47 @@ pub(crate) fn cmd_bench(args: &[String]) -> Result<ExitCode, String> {
                     format_jsonl(&id, &sol, &pstats, wall_s, prep_s, verify_rep.as_ref())
                 } else {
                     let t0 = Instant::now();
-                    let (status, n_regions, diag, pstats, prep_s, sink_summary) =
-                        run_streaming_sink(&raw, &settings, parsed.sink);
-                    let wall_s = t0.elapsed().as_secs_f64();
-                    total_wall_s += wall_s;
-                    total_cr = total_cr.saturating_add(n_regions);
-                    if status == SolveStatus::Solved {
-                        n_solved += 1;
-                    } else {
-                        n_solve_fail += 1;
+                    match run_streaming_sink(
+                        &raw,
+                        &settings,
+                        parsed.sink,
+                        parsed.lip_rows.as_deref(),
+                    ) {
+                        Ok((status, n_regions, diag, pstats, prep_s, sink_summary)) => {
+                            let wall_s = t0.elapsed().as_secs_f64();
+                            total_wall_s += wall_s;
+                            total_cr = total_cr.saturating_add(n_regions);
+                            if status == SolveStatus::Solved {
+                                n_solved += 1;
+                            } else {
+                                n_solve_fail += 1;
+                            }
+                            worst_kkt = if worst_kkt.is_nan() || diag.max_kkt_residual.is_nan() {
+                                f64::NAN
+                            } else {
+                                worst_kkt.max(diag.max_kkt_residual)
+                            };
+                            format_sink_jsonl(
+                                &id,
+                                &status,
+                                n_regions,
+                                &diag,
+                                &pstats,
+                                wall_s,
+                                prep_s,
+                                &sink_summary,
+                            )
+                        }
+                        Err(err) => {
+                            n_solve_fail += 1;
+                            eprintln!("SINK ERROR [{id}]: {err}");
+                            let extra = format!(",\"sink\":{}", json_escape(parsed.sink.as_str()));
+                            format!(
+                                "{{\"id\":{},\"status\":\"InvalidInput\",\"n_cr\":0,\"wall_s\":0.0,\"prep_s\":0.0,\"solve_s\":0.0,\"n_checked\":0,\"n_lp\":0,\"n_qr\":0,\"n_eft_ir\":0,\"n_thin\":0,\"n_ambig_kept\":0,\"n_ambig_thin\":0,\"inward_probes\":0,\"max_kkt\":0.0,\"verify_pass\":null,\"prof_str\":\"\"{extra}}}",
+                                json_escape(&id),
+                            )
+                        }
                     }
-                    worst_kkt = if worst_kkt.is_nan() || diag.max_kkt_residual.is_nan() {
-                        f64::NAN
-                    } else {
-                        worst_kkt.max(diag.max_kkt_residual)
-                    };
-                    format_sink_jsonl(
-                        &id,
-                        &status,
-                        n_regions,
-                        &diag,
-                        &pstats,
-                        wall_s,
-                        prep_s,
-                        &sink_summary,
-                    )
                 }
             }
         };
@@ -1247,6 +1416,8 @@ pub(crate) struct VerifyCliArgs {
 }
 
 pub(crate) fn parse_verify_args(args: &[String]) -> Result<VerifyCliArgs, String> {
+    let norm = normalize_cli_args(args);
+    let args = norm.as_slice();
     let (mut pos_args, mut timeout, mut threads) = (Vec::new(), None, 1usize);
     let mut i = 0;
     while i < args.len() {
@@ -1739,11 +1910,21 @@ fn load_external_table(
 ) -> Result<ExternalTable, String> {
     if path.extension().and_then(|e| e.to_str()) == Some("json") {
         let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        parse_external_table_json(&text)
+        let tab = parse_external_table_json(&text)?;
+        if (tab.n, tab.p) != expected_dims {
+            return Err(format!(
+                "external table dimension mismatch: expected (n={}, p={}), got (n={}, p={})",
+                expected_dims.0, expected_dims.1, tab.n, tab.p
+            ));
+        }
+        Ok(tab)
     } else {
         let ext_sol = ExplicitSolution::load_empqpsol(path)?;
         if (ext_sol.n, ext_sol.p) != expected_dims {
-            return Ok(ExternalTable::new(ext_sol.n, ext_sol.p, Vec::new()));
+            return Err(format!(
+                "external solution dimension mismatch: expected (n={}, p={}), got (n={}, p={})",
+                expected_dims.0, expected_dims.1, ext_sol.n, ext_sol.p
+            ));
         }
         external_table_from_solution(&ext_sol)
     }
@@ -1754,6 +1935,8 @@ pub(crate) fn cmd_fair_audit(args: &[String]) -> Result<ExitCode, String> {
         println!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
     }
+    let norm = normalize_cli_args(args);
+    let args = norm.as_slice();
     let (mut pos_args, mut want_tier_b, mut out_path) = (Vec::new(), false, None);
     let mut i = 0;
     while i < args.len() {
@@ -1776,12 +1959,20 @@ pub(crate) fn cmd_fair_audit(args: &[String]) -> Result<ExitCode, String> {
 
     let raw = MpqpRaw::load_mpqpbin(&pos_args[0])?;
     let sol = ExplicitSolution::load_empqpsol(&pos_args[1])?;
+    if (sol.n, sol.p) != (raw.n, raw.p) {
+        return Err(format!(
+            "solution dimension mismatch: expected (n={}, p={}), got (n={}, p={})",
+            raw.n, raw.p, sol.n, sol.p
+        ));
+    }
+    if sol.n_regions > 0 && !sol.has_primal_laws() {
+        return Err(
+            "fair-audit requires materialized primal laws in <sol.empqpsol> (cannot audit a --no-laws solution)"
+                .to_string(),
+        );
+    }
     let ext_table = if pos_args.len() == 3 {
         load_external_table(&pos_args[2], (raw.n, raw.p))?
-    } else if (sol.n, sol.p) != (raw.n, raw.p) {
-        let mut self_tab = ExternalTable::new(sol.n, sol.p, Vec::new());
-        self_tab.n_eq = Some(raw.n_eq);
-        self_tab
     } else {
         let mut self_tab = external_table_from_solution(&sol)?;
         self_tab.n_eq = Some(raw.n_eq);
@@ -1791,7 +1982,13 @@ pub(crate) fn cmd_fair_audit(args: &[String]) -> Result<ExitCode, String> {
     let t0 = Instant::now();
     let tier_a = audit_external_tier_a(&raw, &sol, &ext_table);
     let tier_b = if want_tier_b {
-        Some(compute_tier_b_distinct_laws(&raw, &sol)?)
+        match compute_tier_b_distinct_laws(&raw, &sol) {
+            Ok(tb) => Some(tb),
+            Err(reason) => {
+                eprintln!("warning: skipping --tier-b: {reason}");
+                None
+            }
+        }
     } else {
         None
     };
@@ -1826,8 +2023,7 @@ pub(crate) fn cmd_fair_audit(args: &[String]) -> Result<ExitCode, String> {
     }
     Ok(match row.strict_status {
         AuditStatus::Pass => ExitCode::SUCCESS,
-        AuditStatus::Fail => ExitCode::from(1),
-        AuditStatus::Unknown => ExitCode::from(2),
+        AuditStatus::Fail | AuditStatus::Unknown => ExitCode::from(1),
     })
 }
 
@@ -1866,31 +2062,69 @@ pub(crate) fn parse_scalar_type(val: &str, flag: &str) -> Result<ScalarType, Str
     }
 }
 
+fn scalar_type_as_str(scalar: ScalarType) -> &'static str {
+    match scalar {
+        ScalarType::F64 => "f64",
+        ScalarType::F32 => "f32",
+    }
+}
+
 pub(crate) fn parse_codegen_index_mode(val: &str, flag: &str) -> Result<CodegenIndexMode, String> {
     match val.to_ascii_lowercase().as_str() {
-        "bvh" => Ok(CodegenIndexMode::Bvh),
+        "fast-bst" | "fast_bst" | "fastbst" | "fast" => Ok(CodegenIndexMode::FastBst),
         "tondel" | "tondel-ohdd" | "tondel_ohdd" | "ohdd" => Ok(CodegenIndexMode::TondelOhdd),
+        "bvh" => Ok(CodegenIndexMode::Bvh),
         _ => Err(format!(
-            "invalid value for {flag}: {val} (expected bvh|tondel)"
+            "invalid value for {flag}: {val} (expected fast-bst|tondel|bvh)"
         )),
     }
 }
 
 fn codegen_index_mode_as_str(mode: CodegenIndexMode) -> &'static str {
     match mode {
+        CodegenIndexMode::FastBst => "fast-bst",
         CodegenIndexMode::Bvh => "bvh",
         CodegenIndexMode::TondelOhdd => "tondel",
     }
 }
 
+pub(crate) fn parse_codegen_boundary_policy(
+    val: &str,
+    flag: &str,
+) -> Result<CodegenBoundaryPolicy, String> {
+    match val.to_ascii_lowercase().as_str() {
+        "auto" => Ok(CodegenBoundaryPolicy::Auto),
+        "strict" => Ok(CodegenBoundaryPolicy::Strict),
+        "extrapolate" => Ok(CodegenBoundaryPolicy::Extrapolate),
+        "clamp" | "clamp-domain" | "clamp_domain" => Ok(CodegenBoundaryPolicy::ClampDomain),
+        _ => Err(format!(
+            "invalid value for {flag}: {val} (expected auto|strict|extrapolate|clamp)"
+        )),
+    }
+}
+
+fn codegen_boundary_policy_as_str(policy: CodegenBoundaryPolicy) -> &'static str {
+    match policy {
+        CodegenBoundaryPolicy::Auto => "auto",
+        CodegenBoundaryPolicy::Strict => "strict",
+        CodegenBoundaryPolicy::Extrapolate => "extrapolate",
+        CodegenBoundaryPolicy::ClampDomain => "clamp",
+    }
+}
+
 pub(crate) fn parse_u_indices(val: &str, flag: &str) -> Result<Vec<usize>, String> {
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for tok in val.split(',') {
         let trimmed = tok.trim();
         if trimmed.is_empty() {
             return Err(format!("empty index in {flag}: {val}"));
         }
-        out.push(parse_usize(trimmed, flag)?);
+        let idx = parse_usize(trimmed, flag)?;
+        if !seen.insert(idx) {
+            return Err(format!("duplicate index {idx} in {flag}: {val}"));
+        }
+        out.push(idx);
     }
     if out.is_empty() {
         return Err(format!("empty index list for {flag}"));
@@ -1898,28 +2132,71 @@ pub(crate) fn parse_u_indices(val: &str, flag: &str) -> Result<Vec<usize>, Strin
     Ok(out)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) fn parse_clip_bounds(val: &str, flag: &str) -> Result<Vec<f64>, String> {
+    let mut out = Vec::new();
+    for tok in val.split(',') {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            return Err(format!("empty bound in {flag}: {val}"));
+        }
+        let v = parse_f64(trimmed, flag)?;
+        if v.is_nan() {
+            return Err(format!("NaN is not allowed for {flag}: {val}"));
+        }
+        out.push(v);
+    }
+    if out.is_empty() {
+        return Err(format!("empty bound list for {flag}"));
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CodegenCCliArgs {
     pub sol_path: PathBuf,
     pub out_dir: PathBuf,
     pub prefix: String,
     pub scalar: ScalarType,
+    pub storage_scalar: Option<ScalarType>,
     pub index_mode: CodegenIndexMode,
+    pub boundary_policy: CodegenBoundaryPolicy,
     pub ohdd_dual: usize,
     pub ohdd_dag: bool,
     pub u_indices: Option<Vec<usize>>,
+    pub clip_min: Option<Vec<f64>>,
+    pub clip_max: Option<Vec<f64>>,
+    pub clip_prune: bool,
+    pub law_dedup_tol: f64,
+    pub inline_limit: usize,
+    pub fast_bst_max_nodes: usize,
+    pub single_header: bool,
     pub verify_cc: bool,
 }
 
 pub(crate) fn parse_codegen_c_args(args: &[String]) -> Result<CodegenCCliArgs, String> {
+    let norm = normalize_cli_args(args);
+    let args = norm.as_slice();
     let mut sol_path: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut prefix = DEFAULT_PREFIX.to_string();
     let mut scalar = ScalarType::F64;
-    let mut index_mode = CodegenIndexMode::Bvh;
+    let mut storage_scalar: Option<ScalarType> = None;
+    let mut index_mode = CodegenIndexMode::FastBst;
+    let mut boundary_policy = CodegenBoundaryPolicy::Auto;
     let mut ohdd_dual: usize = 0;
+    let mut ohdd_dual_set = false;
     let mut ohdd_dag = false;
     let mut u_indices: Option<Vec<usize>> = None;
+    let mut clip_min: Option<Vec<f64>> = None;
+    let mut clip_max: Option<Vec<f64>> = None;
+    let mut clip_prune = false;
+    let mut law_dedup_tol = DEFAULT_LAW_DEDUP_TOL;
+    let mut law_dedup_tol_set = false;
+    let mut inline_limit = DEFAULT_INLINE_NODE_LIMIT;
+    let mut inline_limit_set = false;
+    let mut fast_bst_max_nodes = DEFAULT_FAST_BST_MAX_NODES;
+    let mut fast_bst_max_nodes_set = false;
+    let mut single_header = false;
     let mut verify_cc = false;
     let mut i = 0;
     while i < args.len() {
@@ -1930,12 +2207,25 @@ pub(crate) fn parse_codegen_c_args(args: &[String]) -> Result<CodegenCCliArgs, S
                 let flag = args[i].clone();
                 scalar = parse_scalar_type(&next_arg(args, &mut i, &flag)?, &flag)?;
             }
+            "--storage-scalar" => {
+                storage_scalar = Some(parse_scalar_type(
+                    &next_arg(args, &mut i, "--storage-scalar")?,
+                    "--storage-scalar",
+                )?);
+            }
             "--index" => {
                 index_mode =
                     parse_codegen_index_mode(&next_arg(args, &mut i, "--index")?, "--index")?;
             }
+            "--boundary" => {
+                boundary_policy = parse_codegen_boundary_policy(
+                    &next_arg(args, &mut i, "--boundary")?,
+                    "--boundary",
+                )?;
+            }
             "--ohdd-dual" => {
                 ohdd_dual = parse_usize(&next_arg(args, &mut i, "--ohdd-dual")?, "--ohdd-dual")?;
+                ohdd_dual_set = true;
                 if ohdd_dual > OHDD_MAX_DUAL_BRANCHES_LIMIT {
                     return Err(format!(
                         "--ohdd-dual ({ohdd_dual}) exceeds limit {OHDD_MAX_DUAL_BRANCHES_LIMIT}"
@@ -1949,6 +2239,46 @@ pub(crate) fn parse_codegen_c_args(args: &[String]) -> Result<CodegenCCliArgs, S
                     "--u-indices",
                 )?);
             }
+            "--clip-min" => {
+                clip_min = Some(parse_clip_bounds(
+                    &next_arg(args, &mut i, "--clip-min")?,
+                    "--clip-min",
+                )?);
+            }
+            "--clip-max" => {
+                clip_max = Some(parse_clip_bounds(
+                    &next_arg(args, &mut i, "--clip-max")?,
+                    "--clip-max",
+                )?);
+            }
+            "--clip-prune" => clip_prune = true,
+            "--law-dedup-tol" => {
+                let raw = next_arg(args, &mut i, "--law-dedup-tol")?;
+                let v = parse_f64(&raw, "--law-dedup-tol")?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err(format!(
+                        "--law-dedup-tol must be finite and non-negative (got {raw})"
+                    ));
+                }
+                law_dedup_tol = if v == 0.0 { 0.0 } else { v };
+                law_dedup_tol_set = true;
+            }
+            "--inline-limit" => {
+                inline_limit =
+                    parse_usize(&next_arg(args, &mut i, "--inline-limit")?, "--inline-limit")?;
+                inline_limit_set = true;
+            }
+            "--fast-bst-max-nodes" => {
+                fast_bst_max_nodes = parse_usize(
+                    &next_arg(args, &mut i, "--fast-bst-max-nodes")?,
+                    "--fast-bst-max-nodes",
+                )?;
+                if fast_bst_max_nodes == 0 {
+                    return Err("--fast-bst-max-nodes must be >= 1".to_string());
+                }
+                fast_bst_max_nodes_set = true;
+            }
+            "--single-header" => single_header = true,
             "--verify-cc" => verify_cc = true,
             a if a.starts_with('-') => return Err(format!("unknown flag: {a}")),
             a => {
@@ -1962,18 +2292,35 @@ pub(crate) fn parse_codegen_c_args(args: &[String]) -> Result<CodegenCCliArgs, S
     }
     let sol_path = sol_path.ok_or_else(|| format!("missing <sol.empqpsol>\n{USAGE}"))?;
     let out_dir = out_dir.ok_or_else(|| format!("missing required --out-dir <dir>\n{USAGE}"))?;
-    if (ohdd_dual > 0 || ohdd_dag) && index_mode != CodegenIndexMode::TondelOhdd {
+    if (ohdd_dual_set || ohdd_dag) && index_mode != CodegenIndexMode::TondelOhdd {
         return Err("--ohdd-dual / --ohdd-dag require --index tondel".to_string());
+    }
+    if (law_dedup_tol_set || inline_limit_set || fast_bst_max_nodes_set)
+        && index_mode != CodegenIndexMode::FastBst
+    {
+        return Err(
+            "--law-dedup-tol / --inline-limit / --fast-bst-max-nodes require --index fast-bst"
+                .to_string(),
+        );
     }
     Ok(CodegenCCliArgs {
         sol_path,
         out_dir,
         prefix,
         scalar,
+        storage_scalar,
         index_mode,
+        boundary_policy,
         ohdd_dual,
         ohdd_dag,
         u_indices,
+        clip_min,
+        clip_max,
+        clip_prune,
+        law_dedup_tol,
+        inline_limit,
+        fast_bst_max_nodes,
+        single_header,
         verify_cc,
     })
 }
@@ -2019,6 +2366,7 @@ pub(crate) fn build_verify_cc_args(
     cc: &str,
     c_path: &Path,
     scalar: ScalarType,
+    storage_scalar: Option<ScalarType>,
 ) -> Vec<std::ffi::OsString> {
     let base = cc_compiler_stem(cc);
     if base == "cl" || base == "clang-cl" {
@@ -2041,10 +2389,11 @@ pub(crate) fn build_verify_cc_args(
             "-Wpedantic".into(),
             "-Wconversion".into(),
             "-Wshadow".into(),
+            "-Wfloat-equal".into(),
             "-Wstrict-prototypes".into(),
             "-fsyntax-only".into(),
         ];
-        if scalar == ScalarType::F32 {
+        if scalar == ScalarType::F32 || storage_scalar == Some(ScalarType::F32) {
             args.push("-Wdouble-promotion".into());
         }
         let safe_path = if !c_path.has_root() && c_path.to_string_lossy().starts_with(['-', '@']) {
@@ -2057,7 +2406,11 @@ pub(crate) fn build_verify_cc_args(
     }
 }
 
-fn verify_generated_c99(c_path: &Path, scalar: ScalarType) -> Result<String, String> {
+fn verify_generated_c99(
+    c_path: &Path,
+    scalar: ScalarType,
+    storage_scalar: Option<ScalarType>,
+) -> Result<String, String> {
     let mut candidates: Vec<String> = Vec::new();
     if let Ok(cc_env) = env::var("CC") {
         let t = cc_env.trim();
@@ -2073,7 +2426,7 @@ fn verify_generated_c99(c_path: &Path, scalar: ScalarType) -> Result<String, Str
 
     for cc in &candidates {
         let mut cmd = Command::new(cc);
-        cmd.args(build_verify_cc_args(cc, c_path, scalar));
+        cmd.args(build_verify_cc_args(cc, c_path, scalar, storage_scalar));
         match cmd.output() {
             Ok(out) => {
                 if out.status.success() {
@@ -2103,23 +2456,25 @@ fn verify_generated_c99(c_path: &Path, scalar: ScalarType) -> Result<String, Str
 
 pub(crate) fn format_codegen_c_jsonl(
     id: &str,
-    prefix: &str,
-    scalar: ScalarType,
+    opts: &CodegenOptions,
     header_path: &Path,
     source_path: &Path,
     wcet: &WcetReport,
     wall_s: f64,
 ) -> String {
-    let scalar_str = match scalar {
-        ScalarType::F64 => "f64",
-        ScalarType::F32 => "f32",
-    };
+    let scalar_str = scalar_type_as_str(opts.scalar);
+    let storage_scalar_str = scalar_type_as_str(opts.effective_storage_scalar());
+    let boundary_str =
+        codegen_boundary_policy_as_str(opts.boundary_policy.resolve(wcet.index_mode));
     format!(
-        "{{\"id\":{},\"prefix\":{},\"scalar\":{},\"index_mode\":{},\"header\":{},\"source\":{},\"n_regions\":{},\"n_bvh_nodes\":{},\"n_halfspaces\":{},\"n_out\":{},\"max_bvh_depth\":{},\"flash_bytes_total\":{},\"flash_bytes_bvh\":{},\"flash_bytes_ohdd\":{},\"flash_bytes_halfspaces\":{},\"flash_bytes_laws\":{},\"stack_bytes_est\":{},\"ohdd_max_depth\":{},\"ohdd_n_internal\":{},\"ohdd_n_leaves\":{},\"ohdd_n_planes\":{},\"ohdd_max_leaf_regions\":{},\"ohdd_max_leaf_halfspaces\":{},\"ohdd_max_dual_branches\":{},\"ohdd_dag_merges\":{},\"worst_case_halfspace_dots\":{},\"worst_case_flops\":{},\"wall_s\":{}}}",
+        "{{\"id\":{},\"prefix\":{},\"scalar\":{},\"storage_scalar\":{},\"index_mode\":{},\"boundary_policy\":{},\"single_header\":{},\"header\":{},\"source\":{},\"n_regions\":{},\"n_bvh_nodes\":{},\"n_halfspaces\":{},\"n_out\":{},\"max_bvh_depth\":{},\"flash_bytes_total\":{},\"flash_bytes_bvh\":{},\"flash_bytes_ohdd\":{},\"flash_bytes_halfspaces\":{},\"flash_bytes_laws\":{},\"stack_bytes_est\":{},\"ohdd_max_depth\":{},\"ohdd_n_internal\":{},\"ohdd_n_leaves\":{},\"ohdd_n_planes\":{},\"ohdd_max_leaf_regions\":{},\"ohdd_max_leaf_halfspaces\":{},\"ohdd_max_dual_branches\":{},\"ohdd_dag_merges\":{},\"fast_bst_n_unique_laws\":{},\"fast_bst_is_inlined\":{},\"fast_bst_pruned_saturated\":{},\"worst_case_halfspace_dots\":{},\"worst_case_flops\":{},\"wall_s\":{}}}",
         json_escape(id),
-        json_escape(prefix),
+        json_escape(&opts.prefix),
         json_escape(scalar_str),
+        json_escape(storage_scalar_str),
         json_escape(codegen_index_mode_as_str(wcet.index_mode)),
+        json_escape(boundary_str),
+        opts.single_header,
         json_escape(&header_path.display().to_string()),
         json_escape(&source_path.display().to_string()),
         wcet.n_regions,
@@ -2141,6 +2496,9 @@ pub(crate) fn format_codegen_c_jsonl(
         wcet.ohdd_max_leaf_halfspaces,
         wcet.ohdd_max_dual_branches,
         wcet.ohdd_dag_merges,
+        wcet.fast_bst_n_unique_laws,
+        wcet.fast_bst_is_inlined,
+        wcet.fast_bst_pruned_saturated,
         wcet.worst_case_halfspace_dots,
         wcet.worst_case_flops,
         fmt_f64(wall_s),
@@ -2153,11 +2511,19 @@ pub(crate) fn cmd_codegen_c(args: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let parsed = parse_codegen_c_args(args)?;
-    let sol = ExplicitSolution::load_empqpsol(&parsed.sol_path)?;
     let mut opts = CodegenOptions::default()
         .with_prefix(parsed.prefix.clone())
         .with_scalar(parsed.scalar)
-        .with_index_mode(parsed.index_mode);
+        .with_index_mode(parsed.index_mode)
+        .with_boundary_policy(parsed.boundary_policy)
+        .with_clip_prune_saturated(parsed.clip_prune)
+        .with_law_dedup_tol(parsed.law_dedup_tol)
+        .with_inline_node_limit(parsed.inline_limit)
+        .with_fast_bst_max_nodes(parsed.fast_bst_max_nodes)
+        .with_single_header(parsed.single_header);
+    if let Some(st) = parsed.storage_scalar {
+        opts = opts.with_storage_scalar(st);
+    }
     if parsed.index_mode == CodegenIndexMode::TondelOhdd {
         opts = opts.with_ohdd_config(
             OhddCodegenConfig::default()
@@ -2168,6 +2534,14 @@ pub(crate) fn cmd_codegen_c(args: &[String]) -> Result<ExitCode, String> {
     if let Some(indices) = parsed.u_indices {
         opts = opts.with_output_indices(indices);
     }
+    if let Some(mins) = parsed.clip_min {
+        opts = opts.with_output_clip_min(mins);
+    }
+    if let Some(maxs) = parsed.clip_max {
+        opts = opts.with_output_clip_max(maxs);
+    }
+    opts.validate().map_err(|e| e.to_string())?;
+    let sol = ExplicitSolution::load_empqpsol(&parsed.sol_path)?;
     let t0 = Instant::now();
     let gen = write_c99_files(&sol, &opts, &parsed.out_dir).map_err(|e| e.to_string())?;
     let wall_s = t0.elapsed().as_secs_f64();
@@ -2175,20 +2549,16 @@ pub(crate) fn cmd_codegen_c(args: &[String]) -> Result<ExitCode, String> {
     let h_path = parsed.out_dir.join(format!("{}.h", parsed.prefix));
     let c_path = parsed.out_dir.join(format!("{}.c", parsed.prefix));
     let cc_used = if parsed.verify_cc {
-        Some(verify_generated_c99(&c_path, parsed.scalar)?)
+        Some(verify_generated_c99(
+            &c_path,
+            parsed.scalar,
+            parsed.storage_scalar,
+        )?)
     } else {
         None
     };
     let id = file_id(&parsed.sol_path);
-    let mut line = format_codegen_c_jsonl(
-        &id,
-        &parsed.prefix,
-        parsed.scalar,
-        &h_path,
-        &c_path,
-        &gen.wcet,
-        wall_s,
-    );
+    let mut line = format_codegen_c_jsonl(&id, &opts, &h_path, &c_path, &gen.wcet, wall_s);
     if let Some(cc) = cc_used {
         if line.ends_with('}') {
             line.pop();
@@ -2257,11 +2627,11 @@ fn eval_precision_as_str(p: EvalPrecision) -> &'static str {
 pub(crate) fn parse_top_k_ranking(val: &str, flag: &str) -> Result<TopKRanking, String> {
     match val.to_ascii_lowercase().as_str() {
         "cross-exact" => Ok(TopKRanking::CrossPolytopeExact),
-        "cross-0lp" => Ok(TopKRanking::CrossPolytopeZeroLp),
-        "cheb-exact" => Ok(TopKRanking::ExactChebyshevRadius),
-        "stored" => Ok(TopKRanking::StoredRadius),
+        "cross-0lp" | "cross-zero-lp" => Ok(TopKRanking::CrossPolytopeZeroLp),
+        "cheb-exact" | "exact-cheb" => Ok(TopKRanking::ExactChebyshevRadius),
+        "stored" | "stored-radius" => Ok(TopKRanking::StoredRadius),
         _ => Err(format!(
-            "invalid value for {flag}: {val} (expected cross-exact|cross-0lp|cheb-exact|stored)"
+            "invalid value for {flag}: {val} (expected cross-exact|cross-0lp|cross-zero-lp|cheb-exact|exact-cheb|stored|stored-radius)"
         )),
     }
 }
@@ -2291,6 +2661,8 @@ pub(crate) struct EvalHybridCliArgs {
 }
 
 pub(crate) fn parse_eval_hybrid_args(args: &[String]) -> Result<EvalHybridCliArgs, String> {
+    let norm = normalize_cli_args(args);
+    let args = norm.as_slice();
     let mut pos_args: Vec<PathBuf> = Vec::new();
     let mut top_k: Option<usize> = None;
     let mut ranking = TopKRanking::CrossPolytopeExact;
@@ -2438,7 +2810,7 @@ pub(crate) fn cmd_eval_hybrid(args: &[String]) -> Result<ExitCode, String> {
     let mut iters = try_vec_with_capacity::<u32>(n_q, "eval-hybrid iters")?;
     let mut latencies_ns = try_vec_with_capacity::<u64>(n_q, "eval-hybrid latencies")?;
     let mut max_err = 0.0f64;
-    let mut max_kkt = 0.0f64;
+    let mut max_kkt: Option<f64> = None;
 
     let (
         build_s,
@@ -2449,6 +2821,7 @@ pub(crate) fn cmd_eval_hybrid(args: &[String]) -> Result<ExitCode, String> {
         hybrid_nn_bytes,
         batch_wall_ms,
         explicit_misses,
+        nearest_hits,
     ) = match parsed.fallback {
         HybridFallbackMode::Online => {
             let t_build = Instant::now();
@@ -2475,8 +2848,12 @@ pub(crate) fn cmd_eval_hybrid(args: &[String]) -> Result<ExitCode, String> {
                 latencies_ns.push(dt_ns);
                 paths.push(out.path);
                 iters.push(out.iterations.min(u32::MAX as usize) as u32);
-                if out.kkt_residual.is_finite() && out.kkt_residual > max_kkt {
-                    max_kkt = out.kkt_residual;
+                if matches!(out.path, HybridPath::WarmStart | HybridPath::ColdFallback) {
+                    max_kkt = Some(match max_kkt {
+                        None => out.kkt_residual,
+                        Some(cur) if cur.is_nan() || out.kkt_residual.is_nan() => f64::NAN,
+                        Some(cur) => cur.max(out.kkt_residual),
+                    });
                 }
                 if let Some(ref ev) = ref_eval {
                     if matches!(
@@ -2534,6 +2911,7 @@ pub(crate) fn cmd_eval_hybrid(args: &[String]) -> Result<ExitCode, String> {
                 mem.nn_hint_bytes,
                 wall_ms,
                 0usize,
+                0usize,
             )
         }
         HybridFallbackMode::ExplicitOnly | HybridFallbackMode::NearestRegion => {
@@ -2541,16 +2919,16 @@ pub(crate) fn cmd_eval_hybrid(args: &[String]) -> Result<ExitCode, String> {
             let (top_sol, _) = truncate_top_k_solution_with_ranking(&sol, top_k, parsed.ranking)?;
             let top_k_regions = top_sol.n_regions;
             let explicit_bytes = estimate_explicit_solution_bytes(&top_sol);
-            let online = OnlineSolver::from_raw(&raw)?;
             let (fb_pol, snap_tol) = if parsed.fallback == HybridFallbackMode::NearestRegion {
                 (FallbackPolicy::NearestRegion, f64::INFINITY)
             } else {
                 (FallbackPolicy::ExplicitOnly, 0.0)
             };
+            // Pass `online = None` so ExplicitOnly / NearestRegion NEVER invoke the cold online QP solver!
             let ev = ExplicitEvaluator::try_with_config(
                 top_sol,
                 fb_pol,
-                Some(online),
+                None,
                 1e-7,
                 snap_tol,
                 IndexBuildConfig::default(),
@@ -2564,23 +2942,32 @@ pub(crate) fn cmd_eval_hybrid(args: &[String]) -> Result<ExitCode, String> {
             let _ = ev.evaluate_into(&queries[..p], &mut z_cur, &mut ws);
 
             let mut misses = 0usize;
+            let mut nearest_hits = 0usize;
             for q in 0..n_q {
                 let th = &queries[q * p..(q + 1) * p];
                 let t0 = Instant::now();
+                // Enforce the full parameter domain (`[thmin, thmax]` and `G_th * theta <= h_th`)
+                // before explicit / nearest-region lookup (since `online = None` omits `G_th`).
+                if !in_raw_domain(&raw, th) {
+                    let dt_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    latencies_ns.push(dt_ns);
+                    iters.push(0);
+                    paths.push(HybridPath::OutOfDomain);
+                    continue;
+                }
                 let out = ev.evaluate_into(th, &mut z_cur, &mut ws);
                 let dt_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 latencies_ns.push(dt_ns);
                 iters.push(0);
                 let path = match out.status {
                     EvalStatus::HitExplicit => HybridPath::ExplicitHit,
-                    EvalStatus::HitNearestRegion => HybridPath::WarmStart,
+                    EvalStatus::HitNearestRegion => {
+                        nearest_hits += 1;
+                        HybridPath::OutOfDomain
+                    }
                     EvalStatus::HitOnlineFallback => HybridPath::ColdFallback,
                     EvalStatus::OutOfDomain => {
-                        if parsed.fallback == HybridFallbackMode::ExplicitOnly
-                            && in_raw_domain(&raw, th)
-                        {
-                            misses += 1;
-                        }
+                        misses += 1;
                         HybridPath::OutOfDomain
                     }
                     EvalStatus::Infeasible => HybridPath::Infeasible,
@@ -2630,6 +3017,7 @@ pub(crate) fn cmd_eval_hybrid(args: &[String]) -> Result<ExitCode, String> {
                 0usize,
                 wall_ms,
                 misses,
+                nearest_hits,
             )
         }
     };
@@ -2649,8 +3037,9 @@ pub(crate) fn cmd_eval_hybrid(args: &[String]) -> Result<ExitCode, String> {
     let total_ns: u128 = latencies_ns.iter().map(|&v| v as u128).sum();
     let mean_us = (total_ns as f64) / (n_q as f64) / 1000.0;
     latencies_ns.sort_unstable();
-    let p50_us = (latencies_ns[latencies_ns.len() / 2] as f64) / 1000.0;
-    let p99_idx = ((latencies_ns.len() - 1) * 99) / 100;
+    let last_idx = latencies_ns.len() - 1;
+    let p50_us = (latencies_ns[(last_idx * 50) / 100] as f64) / 1000.0;
+    let p99_idx = (last_idx * 99) / 100;
     let p99_us = (latencies_ns[p99_idx] as f64) / 1000.0;
     let max_us = (*latencies_ns.last().unwrap_or(&0) as f64) / 1000.0;
     let qps_per_sec = if batch_wall_ms > 0.0 {
@@ -2664,11 +3053,13 @@ pub(crate) fn cmd_eval_hybrid(args: &[String]) -> Result<ExitCode, String> {
     let warm_rate = (stats.warm_starts as f64) / denom;
     let cold_rate = (stats.cold_fallbacks as f64) / denom;
     let reported_infeasible = stats.infeasible;
-    let reported_out_of_domain = stats.out_of_domain.saturating_sub(explicit_misses);
+    let reported_out_of_domain = stats
+        .out_of_domain
+        .saturating_sub(explicit_misses.saturating_add(nearest_hits));
 
     let id = file_id(&parsed.raw_path);
     let line = format!(
-        "{{\"id\":{},\"n_regions_full\":{},\"top_k\":{},\"ranking\":{},\"fallback\":{},\"precision\":{},\"threads\":{},\"queries\":{},\"build_s\":{},\"full_bytes\":{},\"hybrid_total_bytes\":{},\"hybrid_explicit_bytes\":{},\"hybrid_bsp_bytes\":{},\"hybrid_nn_bytes\":{},\"ram_saving_pct\":{},\"explicit_ram_saving_pct\":{},\"hit_rate\":{},\"warm_rate\":{},\"cold_rate\":{},\"explicit_hits\":{},\"warm_starts\":{},\"cold_fallbacks\":{},\"misses\":{},\"infeasible\":{},\"out_of_domain\":{},\"numerical_errors\":{},\"mean_us\":{},\"p50_us\":{},\"p99_us\":{},\"max_us\":{},\"wall_ms\":{},\"qps_per_sec\":{},\"max_err\":{},\"max_kkt\":{}}}",
+        "{{\"id\":{},\"n_regions_full\":{},\"top_k\":{},\"ranking\":{},\"fallback\":{},\"precision\":{},\"threads\":{},\"queries\":{},\"build_s\":{},\"full_bytes\":{},\"hybrid_total_bytes\":{},\"hybrid_explicit_bytes\":{},\"hybrid_bsp_bytes\":{},\"hybrid_nn_bytes\":{},\"ram_saving_pct\":{},\"explicit_ram_saving_pct\":{},\"hit_rate\":{},\"warm_rate\":{},\"cold_rate\":{},\"explicit_hits\":{},\"nearest_hits\":{},\"warm_starts\":{},\"cold_fallbacks\":{},\"misses\":{},\"infeasible\":{},\"out_of_domain\":{},\"numerical_errors\":{},\"mean_us\":{},\"p50_us\":{},\"p99_us\":{},\"max_us\":{},\"wall_ms\":{},\"qps_per_sec\":{},\"max_err\":{},\"max_kkt\":{}}}",
         json_escape(&id),
         sol.n_regions,
         top_k_regions,
@@ -2689,6 +3080,7 @@ pub(crate) fn cmd_eval_hybrid(args: &[String]) -> Result<ExitCode, String> {
         fmt_f64(warm_rate),
         fmt_f64(cold_rate),
         stats.explicit_hits,
+        nearest_hits,
         stats.warm_starts,
         stats.cold_fallbacks,
         explicit_misses,
@@ -2702,7 +3094,7 @@ pub(crate) fn cmd_eval_hybrid(args: &[String]) -> Result<ExitCode, String> {
         fmt_f64(batch_wall_ms),
         fmt_f64(qps_per_sec),
         fmt_f64(max_err),
-        fmt_f64(max_kkt),
+        fmt_f64(max_kkt.unwrap_or(f64::NAN)),
     );
     write_jsonl_line(&line, parsed.out_path.as_deref())?;
     Ok(if stats.numerical_errors == 0 {
@@ -2795,6 +3187,8 @@ struct CudaBenchCliArgsFull {
 pub(crate) const MAX_CUDA_BENCH_ITERS: usize = 10_000_000;
 
 fn parse_cuda_bench_args_full(args: &[String]) -> Result<CudaBenchCliArgsFull, String> {
+    let norm = normalize_cli_args(args);
+    let args = norm.as_slice();
     let mut sol_path: Option<PathBuf> = None;
     let mut prob_path: Option<PathBuf> = None;
     let mut mode = CudaBenchMode::Legacy;

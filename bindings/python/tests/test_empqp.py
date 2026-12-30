@@ -19,6 +19,7 @@ import numpy as np  # noqa: E402
 import empqp  # noqa: E402
 from empqp import (  # noqa: E402
     ABI_VERSION_1_0,
+    ABI_VERSION_1_1,
     REGION_NONE,
     EmpqpError,
     ErrorCode,
@@ -107,7 +108,8 @@ def _make_dense_problem(*, with_output_map: bool = True) -> Problem:
 
 class TestEmpqpBindings(unittest.TestCase):
     def test_abi_version_and_struct_sizes(self) -> None:
-        self.assertEqual(abi_version(), ABI_VERSION_1_0)
+        self.assertEqual(ABI_VERSION_1_0, 0x0001_0000)
+        self.assertEqual(abi_version(), ABI_VERSION_1_1)
         self.assertEqual(ctypes.sizeof(_EmpqpSolveConfig), 64)
         self.assertEqual(ctypes.sizeof(_EmpqpSolveStats), 112)
         self.assertEqual(ctypes.sizeof(_EmpqpVerifyReport), 80)
@@ -325,9 +327,9 @@ class TestEmpqpBindings(unittest.TestCase):
             )
 
         with _make_dense_problem(with_output_map=False) as prob:
-            # Invalid radius < R_MIN
+            # Invalid radius < R_MIN_FLOOR (1e-10)
             with self.assertRaises(EmpqpError) as ctx:
-                prob.solve(radius=1e-9)
+                prob.solve(radius=1e-11)
             self.assertEqual(ctx.exception.code, ErrorCode.INVALID_ARG)
 
             # verify=True with COUNT_ONLY -> EMPQP_ERR_INVALID_ARG
@@ -366,7 +368,7 @@ class TestEmpqpBindings(unittest.TestCase):
             self.assertEqual(ctx.exception.code, ErrorCode.NULL)
 
     def test_online_fallback_jacobian_nearest_region_and_output_map(self) -> None:
-        self.assertEqual(empqp.__version__, "1.0.0")
+        self.assertEqual(empqp.__version__, "1.0.1")
         with _make_dense_problem(with_output_map=False) as prob:
             # Attach and verify dynamic output map setter.
             self.assertEqual(prob.ny, 0)

@@ -1078,7 +1078,10 @@ fn finalize_psd_cheb_and_kkt(
         assume_unit,
         r_cut,
     );
-    if cheb.status == ChebStatus::Optimal && cheb.r_lower_64 < 0.0 && cheb.r_upper_64 >= r_cut {
+    if cheb.status == ChebStatus::Optimal
+        && (cheb.r_lower_64 < 0.0 || (ws.strict_radius_cut && cheb.r_lower_64 < r_cut))
+        && cheb.r_upper_64 >= r_cut
+    {
         cheb = solve_chebyshev_ball_lp(
             &sys.a_rows,
             &sys.b_rhs,
@@ -1087,7 +1090,27 @@ fn finalize_psd_cheb_and_kkt(
             p_eff,
             assume_unit,
         );
-        if cheb.status == ChebStatus::Optimal
+        if ws.strict_radius_cut
+            && cheb.status == ChebStatus::Optimal
+            && cheb.r_lower_64 < r_cut
+            && cheb.r_upper_64 >= r_cut
+        {
+            crate::kkt_polish::tighten_cheb_r_upper_slices(
+                &sys.a_rows,
+                &sys.b_rhs,
+                &sys.row_err_norm,
+                sys.q_rows,
+                p_eff,
+                &mut cheb,
+            );
+            if cheb.r_lower_64 < r_cut && cheb.r_upper_64 >= r_cut {
+                return KktEvalResult::NumericalError(format!(
+                    "PSD/mpLP certified radius interval [r_lo={:.3e}, r_hi={:.3e}] renders r_cut={r_cut:.1e} ambiguous",
+                    cheb.r_lower_64, cheb.r_upper_64
+                ));
+            }
+        } else if !ws.strict_radius_cut
+            && cheb.status == ChebStatus::Optimal
             && cheb.radius.is_finite()
             && cheb.radius >= 0.0
             && cheb.radius < r_cut
@@ -1879,6 +1902,7 @@ fn make_infeas_psd(
             psd_max_inact_u_norm: f64::INFINITY,
             psd_max_inact_raw_err: f64::INFINITY,
             psd_inact_dropped_near_const: true,
+            ambiguous_radius_kept: false,
         },
         cheb: ChebLpResult {
             status: ChebStatus::Infeasible,

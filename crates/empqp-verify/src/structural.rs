@@ -16,7 +16,7 @@
 //!   and linear output maps at each region center using 106-bit EFT inner products.
 
 pub(crate) use empqp_core::eft::{eft_affine_eval, eft_affine_sub};
-use empqp_core::types::{ExplicitAuxData, ExplicitSolution, MpqpRaw, RegionFlags, R_MIN};
+use empqp_core::types::{ExplicitAuxData, ExplicitSolution, MpqpRaw, RegionFlags, R_MIN_FLOOR};
 
 use crate::types::{VerifyConfig, VerifyReport};
 
@@ -59,9 +59,9 @@ pub fn validate_structure(
         ));
     }
 
-    if !sol.min_norm_radius.is_finite() || sol.min_norm_radius < R_MIN {
+    if !sol.min_norm_radius.is_finite() || sol.min_norm_radius < R_MIN_FLOOR {
         err(format!(
-            "invalid min_norm_radius={} (must be finite and >= R_MIN={R_MIN:.1e})",
+            "invalid min_norm_radius={} (must be finite and >= R_MIN_FLOOR={R_MIN_FLOOR:.1e})",
             sol.min_norm_radius
         ));
     }

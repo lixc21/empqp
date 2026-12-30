@@ -2425,6 +2425,7 @@ pub(crate) fn dd_solve_and_assemble_tier2_with_opts(
     sys.a_rows.reserve(cap * p_eff);
     sys.b_rhs.reserve(cap);
     sys.row_err_norm.reserve(cap);
+    sys.row_raw_grad_norm.reserve(cap);
     sys.row_kinds.reserve(cap);
 
     let box_guard = 1.0 + ((p_eff + 8) as f64) * f64::EPSILON;
@@ -2603,6 +2604,7 @@ pub(crate) fn dd_solve_and_assemble_tier2_with_opts(
         sys.a_rows.extend_from_slice(&a_norm_buf);
         sys.b_rhs.push(b_norm);
         sys.row_err_norm.push(err_norm);
+        sys.row_raw_grad_norm.push(norm);
         sys.row_kinds.push(RowKind::Dual(act_r as u32));
     }
 
@@ -2824,6 +2826,7 @@ pub(crate) fn dd_solve_and_assemble_tier2_with_opts(
             sys.a_rows.extend_from_slice(&a_norm_buf);
             sys.b_rhs.push(b_norm);
             sys.row_err_norm.push(err_norm);
+            sys.row_raw_grad_norm.push(norm);
             sys.row_kinds.push(RowKind::Inactive(i as u32));
         }
     }
@@ -2843,6 +2846,7 @@ pub(crate) fn dd_solve_and_assemble_tier2_with_opts(
         sys.a_rows.clear();
         sys.b_rhs.clear();
         sys.row_err_norm.clear();
+        sys.row_raw_grad_norm.clear();
         sys.row_kinds.clear();
         return Some((sys, laws, true));
     }
@@ -2855,5 +2859,6 @@ pub(crate) fn dd_solve_and_assemble_tier2_with_opts(
         &mut sys.row_kinds,
     );
     sys.q_rows = sys.b_rhs.len();
+    sys.row_raw_grad_norm.resize(sys.q_rows, 1.0);
     Some((sys, laws, false))
 }

@@ -8,9 +8,9 @@ use empqp_offline::solve_with_settings;
 use empqp_online::{EvalStatus, ExplicitEvaluator, OnlineWorkspace};
 
 use crate::{
-    generate_c99, validate_prefix, write_c99_files, CodegenError, CodegenIndexMode, CodegenOptions,
-    OhddCodegenConfig, ScalarType, BVH_STACK_CAP, META_STRUCT_BYTES, OHDD_MAX_DEPTH_LIMIT,
-    OHDD_MAX_DUAL_BRANCHES_LIMIT,
+    generate_c99, validate_prefix, write_c99_files, CodegenBoundaryPolicy, CodegenError,
+    CodegenIndexMode, CodegenOptions, OhddCodegenConfig, ScalarType, BVH_STACK_CAP,
+    META_STRUCT_BYTES, OHDD_MAX_DEPTH_LIMIT, OHDD_MAX_DUAL_BRANCHES_LIMIT,
 };
 
 fn make_simple_2d_qp() -> MpqpRaw {
@@ -160,7 +160,9 @@ fn test_option_and_solution_validation() {
     assert!(matches!(
         generate_c99(
             &big_law,
-            &CodegenOptions::default().with_scalar(ScalarType::F32)
+            &CodegenOptions::default()
+                .with_index_mode(CodegenIndexMode::Bvh)
+                .with_scalar(ScalarType::F32)
         ),
         Err(CodegenError::ScalarOverflow { field: "g_hat", .. })
     ));
@@ -172,6 +174,7 @@ fn test_misra_zero_heap_zero_libm_contracts() {
 
     for scalar in [ScalarType::F64, ScalarType::F32] {
         let opts = CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
             .with_prefix("ecu_mpc")
             .with_scalar(scalar)
             .with_output_indices(vec![0]);
@@ -224,10 +227,16 @@ fn test_misra_zero_heap_zero_libm_contracts() {
 #[test]
 fn test_output_projection_saves_law_flash() {
     let sol = solve_simple();
-    let full = generate_c99(&sol, &CodegenOptions::default()).unwrap();
+    let full = generate_c99(
+        &sol,
+        &CodegenOptions::default().with_index_mode(CodegenIndexMode::Bvh),
+    )
+    .unwrap();
     let proj = generate_c99(
         &sol,
-        &CodegenOptions::default().with_output_indices(vec![0]),
+        &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_output_indices(vec![0]),
     )
     .unwrap();
 
@@ -264,7 +273,13 @@ fn test_zero_halfspace_unconstrained_region() {
         diagnostics: SolveDiagnostics::default(),
     };
 
-    let gen = generate_c99(&sol, &CodegenOptions::default().with_prefix("uncon")).unwrap();
+    let gen = generate_c99(
+        &sol,
+        &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_prefix("uncon"),
+    )
+    .unwrap();
     assert_eq!(gen.wcet.n_regions, 1);
     assert_eq!(gen.wcet.n_halfspaces, 0);
     assert_eq!(gen.wcet.max_bvh_depth, 1);
@@ -312,7 +327,13 @@ fn test_wcet_worst_case_flops_adversarial_counterexamples() {
         aux: None,
         diagnostics: SolveDiagnostics::default(),
     };
-    let g1 = generate_c99(&sol1, &CodegenOptions::default().with_prefix("wcet_f64")).unwrap();
+    let g1 = generate_c99(
+        &sol1,
+        &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_prefix("wcet_f64"),
+    )
+    .unwrap();
     assert!(
         g1.wcet.worst_case_flops >= 68,
         "F64 unconstrained WCET FLOPs {} < 68",
@@ -351,6 +372,7 @@ fn test_wcet_worst_case_flops_adversarial_counterexamples() {
     let g4 = generate_c99(
         &sol4,
         &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
             .with_prefix("wcet_f32")
             .with_scalar(ScalarType::F32)
             .with_max_bvh_leaf_size(1),
@@ -391,6 +413,7 @@ fn test_f32_fbbt_lp_counterexamples_a_and_b() {
         diagnostics: SolveDiagnostics::default(),
     };
     let opts_a = CodegenOptions::default()
+        .with_index_mode(CodegenIndexMode::Bvh)
         .with_prefix("ce_a")
         .with_scalar(ScalarType::F32);
     let prep_a = crate::bvh::PreparedController::build(&sol_a, &opts_a).unwrap();
@@ -429,6 +452,7 @@ fn test_f32_fbbt_lp_counterexamples_a_and_b() {
         diagnostics: SolveDiagnostics::default(),
     };
     let opts_b = CodegenOptions::default()
+        .with_index_mode(CodegenIndexMode::Bvh)
         .with_prefix("ce_b")
         .with_scalar(ScalarType::F32);
     let prep_b = crate::bvh::PreparedController::build(&sol_b, &opts_b).unwrap();
@@ -475,7 +499,9 @@ fn test_full_106bit_g_hat_eft_centering() {
         aux: None,
         diagnostics: SolveDiagnostics::default(),
     };
-    let opts = CodegenOptions::default().with_prefix("eft_ctr");
+    let opts = CodegenOptions::default()
+        .with_index_mode(CodegenIndexMode::Bvh)
+        .with_prefix("eft_ctr");
     let prep = crate::bvh::PreparedController::build(&sol, &opts).unwrap();
     let mid0 = 0.5 * (prep.leaf_bounds()[0] + prep.leaf_bounds()[1]);
     let expected = (c0 * delta_f) + (f0 * mid0);
@@ -546,7 +572,9 @@ fn test_domain_overflow_and_hypot_norm_bounds() {
     };
     let prep = crate::bvh::PreparedController::build(
         &sol_hypot,
-        &CodegenOptions::default().with_prefix("hypot_ok"),
+        &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_prefix("hypot_ok"),
     )
     .unwrap();
     match &prep.halfspaces {
@@ -976,6 +1004,7 @@ fn test_ohdd_misra_contracts_wcet_and_single_leaf() {
         let gen_bvh = generate_c99(
             &sol,
             &CodegenOptions::default()
+                .with_index_mode(CodegenIndexMode::Bvh)
                 .with_prefix("cmp_bvh")
                 .with_scalar(scalar),
         )
@@ -1471,6 +1500,7 @@ fn test_ohdd_non_associative_sign_flip_oblique_split() {
         let bvh_prep = crate::bvh::PreparedController::build(
             &sol,
             &CodegenOptions::default()
+                .with_index_mode(CodegenIndexMode::Bvh)
                 .with_prefix("rt1_bvh")
                 .with_scalar(scalar),
         )
@@ -1678,6 +1708,7 @@ fn test_ohdd_f32_quantized_split_and_thin_boundary_infeasible_neighbor() {
     let bvh_prep = crate::bvh::PreparedController::build(
         &sol,
         &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
             .with_prefix("rt3_bvh")
             .with_scalar(ScalarType::F32),
     )
@@ -1947,6 +1978,7 @@ fn test_ohdd_dual_branch_tiebreak_parity_shared_facet_and_overlap() {
             let bvh_prep = crate::bvh::PreparedController::build(
                 sol,
                 &CodegenOptions::default()
+                    .with_index_mode(CodegenIndexMode::Bvh)
                     .with_prefix("tie_bvh")
                     .with_scalar(scalar),
             )
@@ -2006,7 +2038,13 @@ fn test_ohdd_wcet_exact_eft_flops_and_index_bounds() {
         aux: None,
         diagnostics: SolveDiagnostics::default(),
     };
-    let g_bvh = generate_c99(&sol1, &CodegenOptions::default().with_prefix("eft_bvh")).unwrap();
+    let g_bvh = generate_c99(
+        &sol1,
+        &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_prefix("eft_bvh"),
+    )
+    .unwrap();
     assert_eq!(g_bvh.wcet.worst_case_flops, 152);
 
     let g_ohdd = generate_c99(
@@ -2048,6 +2086,7 @@ fn test_ohdd_wcet_exact_eft_flops_and_index_bounds() {
     let g_f32_bvh = generate_c99(
         &sol_f32,
         &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
             .with_prefix("f32_bvh")
             .with_scalar(ScalarType::F32),
     )
@@ -2247,7 +2286,9 @@ fn test_codegen_c99_prefix_theta_scale_size_t_pragma_and_ohdd_dag() {
     sol_neg.theta_scale[1] = 0.0;
     let prep_frozen = crate::bvh::PreparedController::build(
         &sol_neg,
-        &CodegenOptions::default().with_prefix("froz_ok"),
+        &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_prefix("froz_ok"),
     )
     .expect("frozen dim must succeed");
     assert!(
@@ -2261,7 +2302,13 @@ fn test_codegen_c99_prefix_theta_scale_size_t_pragma_and_ohdd_dag() {
     // 3. Emitted C99 guards `#pragma STDC FP_CONTRACT OFF` for Clang/non-GCC (so GCC `-Wall -Werror`
     //    never triggers `-Wunknown-pragmas`) and emits `t_hat` finiteness guards in both
     //    `normalize_and_check_domain` and `eval_region`.
-    let g_froz = generate_c99(&sol_neg, &CodegenOptions::default().with_prefix("froz_ok")).unwrap();
+    let g_froz = generate_c99(
+        &sol_neg,
+        &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_prefix("froz_ok"),
+    )
+    .unwrap();
     assert!(g_froz
         .source_c
         .contains("#elif defined(__clang__) || !defined(__GNUC__)\n#pragma STDC FP_CONTRACT OFF"));
@@ -2271,7 +2318,7 @@ fn test_codegen_c99_prefix_theta_scale_size_t_pragma_and_ohdd_dag() {
     assert_eq!(
         g_froz
             .source_c
-            .matches("if (!((t_hat[j] - t_hat[j]) == 0.0))")
+            .matches("if (s_froz_ok_is_finite(t_hat[j]) == 0U)")
             .count(),
         2,
         "both normalize_and_check_domain and eval_region must check t_hat finiteness"
@@ -2297,6 +2344,10 @@ fn test_codegen_c99_prefix_theta_scale_size_t_pragma_and_ohdd_dag() {
                 hs_off_u16: false,
                 hs_payload_bytes: 1_000_000 * 5_001 * 4,
                 provably_finite_dots: true,
+                storage_scalar: ScalarType::F32,
+                boundary_policy: CodegenBoundaryPolicy::Strict,
+                extra_domain_bytes: 0,
+                extra_clip_bytes: 0,
             },
         );
         assert!(matches!(ovf_bvh, Err(CodegenError::InvalidDimensions(_))));
@@ -2413,6 +2464,7 @@ fn test_codegen_high_param_dim_33_and_36_multi_region_bvh_and_ohdd() {
                         let (c_st, _c_reg, z_c) = match mode {
                             CodegenIndexMode::Bvh => simulate_bvh_c99(&prep, pt),
                             CodegenIndexMode::TondelOhdd => simulate_ohdd_c99(&prep, pt),
+                            CodegenIndexMode::FastBst => unreachable!(),
                         };
                         assert!(c_st == 0 || c_st == 1, "p={p} {mode:?} missed probe");
                         for i in 0..n {
@@ -2657,6 +2709,7 @@ fn test_output_indices_duplicates_permutations_and_u32_promotion() {
         let (st, _reg, z_c) = match mode {
             CodegenIndexMode::Bvh => simulate_bvh_c99(&prep, probe),
             CodegenIndexMode::TondelOhdd => simulate_ohdd_c99(&prep, probe),
+            CodegenIndexMode::FastBst => unreachable!(),
         };
         assert_eq!(st, 0);
         assert_eq!(z_c.len(), 2);
@@ -2719,6 +2772,7 @@ fn test_output_indices_duplicates_permutations_and_u32_promotion() {
     let gen_bvh = generate_c99(
         &big_sol,
         &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
             .with_prefix("big_u32_bvh")
             .with_scalar(ScalarType::F32),
     )
@@ -2849,4 +2903,930 @@ fn test_ohdd_multi_node_u16_to_u32_leaf_bit_boundary() {
     assert!(gen_u32
         .source_c
         .contains("sizeof(ohdd_u32_edge_ohdd_node_t) == 12U"));
+}
+
+/// Classic discrete double-integrator MPC (`x_{k+1} = [1 1; 0 1] x_k + [0.5; 1] u_k`, `|u_k| <= 1`).
+fn make_double_integrator_mpc(horizon: usize, r_weight: f64, theta_box: [f64; 2]) -> MpqpRaw {
+    let n = horizon;
+    let p = 2usize;
+    let m = 2 * n;
+    // Compute A^k and A^{k-1-j} B for k = 1..=n
+    let mut sx = vec![0.0_f64; 2 * n * 2]; // (2n x 2)
+    let mut su = vec![0.0_f64; 2 * n * n]; // (2n x n)
+    for k in 1..=n {
+        let kf = k as f64;
+        // A^k = [1, k; 0, 1]
+        let row0 = 2 * (k - 1);
+        let row1 = row0 + 1;
+        sx[row0 * 2] = 1.0;
+        sx[row0 * 2 + 1] = kf;
+        sx[row1 * 2] = 0.0;
+        sx[row1 * 2 + 1] = 1.0;
+        for j in 0..k {
+            let d = (k - 1 - j) as f64;
+            // A^d * [0.5; 1.0] = [0.5 + d; 1.0]
+            su[row0 * n + j] = 0.5 + d;
+            su[row1 * n + j] = 1.0;
+        }
+    }
+    // Q = I_2 (terminal weight 2.0 * I_2 for nice multi-region conditioning), R = r_weight * I_n
+    let mut h = vec![0.0_f64; n * n];
+    let mut f_th = vec![0.0_f64; n * p];
+    for r_row in 0..(2 * n) {
+        let q_w = if r_row >= 2 * (n - 1) { 2.0 } else { 1.0 };
+        for i in 0..n {
+            let sui = su[r_row * n + i];
+            for j in 0..n {
+                h[i * n + j] += q_w * sui * su[r_row * n + j];
+            }
+            for t in 0..p {
+                f_th[i * p + t] += q_w * sui * sx[r_row * p + t];
+            }
+        }
+    }
+    for i in 0..n {
+        h[i * n + i] += r_weight;
+    }
+    let mut a = vec![0.0_f64; m * n];
+    let b = vec![1.0_f64; m];
+    for i in 0..n {
+        a[(2 * i) * n + i] = 1.0;
+        a[(2 * i + 1) * n + i] = -1.0;
+    }
+    MpqpRaw {
+        n,
+        m,
+        p,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0x03,
+        h,
+        f: vec![0.0; n],
+        f_th,
+        a,
+        b,
+        b_th: vec![0.0; m * p],
+        thmin: vec![-theta_box[0], -theta_box[1]],
+        thmax: vec![theta_box[0], theta_box[1]],
+        ath: vec![],
+        bth: vec![],
+        eq: vec![],
+        meta_json: String::new(),
+    }
+}
+
+#[test]
+fn test_fast_bst_default_mode_options_and_contracts() {
+    let opts_def = CodegenOptions::default();
+    assert_eq!(opts_def.index_mode, CodegenIndexMode::FastBst);
+    assert_eq!(opts_def.boundary_policy, CodegenBoundaryPolicy::Auto);
+    assert_eq!(
+        opts_def.effective_boundary_policy(),
+        CodegenBoundaryPolicy::Extrapolate
+    );
+    assert_eq!(
+        CodegenBoundaryPolicy::Auto.resolve(CodegenIndexMode::TondelOhdd),
+        CodegenBoundaryPolicy::Strict
+    );
+    assert_eq!(
+        CodegenBoundaryPolicy::Auto.resolve(CodegenIndexMode::Bvh),
+        CodegenBoundaryPolicy::Strict
+    );
+
+    let sol = solve_simple();
+
+    // Blocker-2: FastBst + Strict MUST be rejected fail-closed!
+    assert!(matches!(
+        generate_c99(
+            &sol,
+            &CodegenOptions::default().with_boundary_policy(CodegenBoundaryPolicy::Strict)
+        ),
+        Err(CodegenError::InvalidOption(_))
+    ));
+    // Blocker-1: fast_bst_max_nodes == 0 MUST be rejected!
+    assert!(matches!(
+        generate_c99(&sol, &CodegenOptions::default().with_fast_bst_max_nodes(0)),
+        Err(CodegenError::InvalidOption(_))
+    ));
+    // Minor-3: raw f64 min > max must be rejected BEFORE f32 quantization collapses them!
+    assert!(matches!(
+        generate_c99(
+            &sol,
+            &CodegenOptions::default()
+                .with_scalar(ScalarType::F32)
+                .with_output_clip(vec![1.0 + 1.0e-8, -1.0], vec![1.0, 1.0])
+        ),
+        Err(CodegenError::InvalidOption(_))
+    ));
+
+    // Invalid option checks for new v1.0.1 options.
+    assert!(matches!(
+        generate_c99(
+            &sol,
+            &CodegenOptions::default()
+                .with_scalar(ScalarType::F32)
+                .with_storage_scalar(ScalarType::F64)
+        ),
+        Err(CodegenError::InvalidOption(_))
+    ));
+    assert!(matches!(
+        generate_c99(&sol, &CodegenOptions::default().with_law_dedup_tol(-1.0e-5)),
+        Err(CodegenError::InvalidOption(_))
+    ));
+    assert!(matches!(
+        generate_c99(
+            &sol,
+            &CodegenOptions::default().with_law_dedup_tol(f64::NAN)
+        ),
+        Err(CodegenError::InvalidOption(_))
+    ));
+    assert!(matches!(
+        generate_c99(
+            &sol,
+            &CodegenOptions::default().with_output_clip_min(vec![-1.0]) // wrong len != 2
+        ),
+        Err(CodegenError::InvalidOption(_))
+    ));
+    assert!(matches!(
+        generate_c99(
+            &sol,
+            &CodegenOptions::default().with_output_clip_min(vec![f64::INFINITY, -1.0])
+        ),
+        Err(CodegenError::InvalidOption(_))
+    ));
+    assert!(matches!(
+        generate_c99(
+            &sol,
+            &CodegenOptions::default().with_output_clip_max(vec![f64::NEG_INFINITY, 1.0])
+        ),
+        Err(CodegenError::InvalidOption(_))
+    ));
+    assert!(matches!(
+        generate_c99(
+            &sol,
+            &CodegenOptions::default().with_output_clip(vec![2.0, -1.0], vec![1.0, 1.0])
+        ),
+        Err(CodegenError::InvalidOption(_))
+    ));
+    assert!(matches!(
+        generate_c99(
+            &sol,
+            &CodegenOptions::default().with_clip_prune_saturated(true) // missing clip bounds
+        ),
+        Err(CodegenError::InvalidOption(_))
+    ));
+    assert!(matches!(
+        generate_c99(
+            &sol,
+            &CodegenOptions::default()
+                .with_index_mode(CodegenIndexMode::Bvh)
+                .with_output_clip(vec![-1.0, -1.0], vec![1.0, 1.0])
+                .with_clip_prune_saturated(true)
+        ),
+        Err(CodegenError::InvalidOption(_))
+    ));
+
+    // Check FastBst Mode A (inline) and Mode B (table) C99 contracts + determinism.
+    for (inline_lim, expect_inlined) in [(128usize, true), (0usize, false)] {
+        for scalar in [ScalarType::F64, ScalarType::F32] {
+            let opts = CodegenOptions::default()
+                .with_prefix("fbst_ctrl")
+                .with_scalar(scalar)
+                .with_inline_node_limit(inline_lim);
+            let gen1 = generate_c99(&sol, &opts).unwrap();
+            let gen2 = generate_c99(&sol, &opts).unwrap();
+            assert_eq!(gen1, gen2, "FastBst must be bit-deterministic");
+
+            assert_eq!(gen1.wcet.index_mode, CodegenIndexMode::FastBst);
+            assert_eq!(gen1.wcet.fast_bst_is_inlined, expect_inlined);
+            assert!(gen1.wcet.fast_bst_n_unique_laws >= 1);
+            assert!(gen1.wcet.fast_bst_n_unique_laws <= sol.n_regions);
+            assert_eq!(gen1.wcet.worst_case_halfspace_dots, 0);
+            assert_eq!(gen1.wcet.flash_bytes_bvh, 0);
+            assert_eq!(gen1.wcet.flash_bytes_halfspaces, 0);
+
+            // FastBst MUST NOT emit FP_CONTRACT OFF (allow native FMA!).
+            assert!(!gen1.source_c.contains("FP_CONTRACT OFF"));
+            assert!(!gen1.source_c.contains("fp_contract(off)"));
+            assert!(gen1.header_h.contains("EMPQP_CG_EXTRAPOLATED  = 4"));
+            assert!(gen1.header_h.contains("fbst_ctrl_eval_fast"));
+            assert!(gen1.header_h.contains("EMPQP_CG_RESTRICT"));
+
+            for src in [&gen1.header_h, &gen1.source_c] {
+                assert!(!src.contains("<stdlib.h>"));
+                assert!(!src.contains("<math.h>"));
+                assert!(!src.contains("malloc"));
+                assert!(!src.contains("NaN"));
+                assert!(!src.contains("INFINITY"));
+                assert!(!src.contains("[0U] = {"));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_fast_bst_eval_parity_inline_table_and_mixed_precision() {
+    let sol9 = solve_with_settings(&make_box_qp_9cr(), &SolveSettings::default());
+    let sol4d = solve_with_settings(&make_4d_multiregion_qp(), &SolveSettings::default());
+
+    for (tag, sol) in [("nr9", &sol9), ("nr50plus", &sol4d)] {
+        let eval_ref = ExplicitEvaluator::new(sol.clone());
+        let mut ws = OnlineWorkspace::default();
+        let mut z_rust = vec![0.0; sol.n];
+        let mut probes: Vec<Vec<f64>> = (0..sol.n_regions)
+            .map(|r| sol.region_cheb_center(r).to_vec())
+            .collect();
+        let mut rng = 0x517C_C1B7_2722_0A95_u64;
+        for _ in 0..800 {
+            let mut pt = vec![0.0; sol.p];
+            for j in 0..sol.p {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = 2.0 * (((rng >> 11) as f64) / ((1u64 << 53) as f64)) - 1.0;
+                pt[j] = sol.theta_center[j] + u * sol.theta_scale[j];
+            }
+            probes.push(pt);
+        }
+
+        // Inline F64, Table F64, and Mixed F64-compute + F32-storage!
+        for (cfg_name, opts, z_tol) in [
+            (
+                "inline_f64",
+                CodegenOptions::default()
+                    .with_prefix("fb_in")
+                    .with_inline_node_limit(256),
+                1.0e-10,
+            ),
+            (
+                "table_f64",
+                CodegenOptions::default()
+                    .with_prefix("fb_tb")
+                    .with_inline_node_limit(0),
+                1.0e-10,
+            ),
+            (
+                "mixed_f64_f32store",
+                CodegenOptions::default()
+                    .with_prefix("fb_mx")
+                    .with_scalar(ScalarType::F64)
+                    .with_storage_scalar(ScalarType::F32)
+                    .with_inline_node_limit(0),
+                1.0e-4,
+            ),
+        ] {
+            let prep = crate::bvh::PreparedController::build(sol, &opts).unwrap();
+            let crate::bvh::PreparedIndex::FastBst(ref fbst) = prep.index else {
+                panic!("expected FastBst");
+            };
+            let mut max_err = 0.0_f64;
+            for pt in &probes {
+                let r_out = eval_ref.evaluate_into(pt, &mut z_rust, &mut ws);
+                assert_eq!(r_out.status, EvalStatus::HitExplicit);
+                let (_lid, z_fb) = fbst.eval_point(pt, &prep.dom_lo, &prep.dom_hi, None);
+                for i in 0..sol.n {
+                    max_err = max_err.max((z_fb[i] - z_rust[i]).abs());
+                }
+            }
+            assert!(
+                max_err <= z_tol,
+                "{tag} ({cfg_name}): max_err={max_err:.3e} > {z_tol:.3e}"
+            );
+        }
+
+        // Verify mixed precision strictly reduces table Flash vs full F64 storage.
+        let g_f64 = generate_c99(
+            sol,
+            &CodegenOptions::default()
+                .with_prefix("fl_f64")
+                .with_inline_node_limit(0),
+        )
+        .unwrap();
+        let g_mix = generate_c99(
+            sol,
+            &CodegenOptions::default()
+                .with_prefix("fl_mix")
+                .with_scalar(ScalarType::F64)
+                .with_storage_scalar(ScalarType::F32)
+                .with_inline_node_limit(0),
+        )
+        .unwrap();
+        assert!(
+            g_mix.wcet.flash_bytes_laws < g_f64.wcet.flash_bytes_laws,
+            "{tag}: mixed F32 storage must shrink law Flash ({} vs {})",
+            g_mix.wcet.flash_bytes_laws,
+            g_f64.wcet.flash_bytes_laws
+        );
+        assert!(g_mix.wcet.flash_bytes_total < g_f64.wcet.flash_bytes_total);
+    }
+}
+
+#[test]
+fn test_fast_bst_clip_prune_saturated_accept_and_reject() {
+    // 1. Accept case: 1D-input double-integrator MPC (N=5, u0 in [-1, 1], output_indices=[0]).
+    //    Unsaturated laws extrapolate cleanly past ±1 so clipping recovers exact control everywhere!
+    let raw_mpc = make_double_integrator_mpc(5, 0.2, [6.0, 4.0]);
+    let sol_mpc = solve_with_settings(&raw_mpc, &SolveSettings::default());
+    assert_eq!(sol_mpc.status, SolveStatus::Solved);
+    assert!(sol_mpc.n_regions >= 15);
+
+    let g_unpruned = generate_c99(
+        &sol_mpc,
+        &CodegenOptions::default()
+            .with_prefix("mpc_unp")
+            .with_output_indices(vec![0]),
+    )
+    .unwrap();
+    let opts_pruned = CodegenOptions::default()
+        .with_prefix("mpc_pru")
+        .with_output_indices(vec![0])
+        .with_output_clip(vec![-1.0], vec![1.0])
+        .with_clip_prune_saturated(true);
+    let g_pruned = generate_c99(&sol_mpc, &opts_pruned)
+        .expect("1D-input double integrator MPC clip_prune_saturated must verify and succeed");
+    assert!(
+        g_pruned.wcet.fast_bst_pruned_saturated >= 2,
+        "expected >= 2 saturated regions pruned, got {}",
+        g_pruned.wcet.fast_bst_pruned_saturated
+    );
+    assert!(
+        g_pruned.wcet.fast_bst_n_unique_laws < g_unpruned.wcet.fast_bst_n_unique_laws,
+        "pruning must reduce unique laws ({} vs {})",
+        g_pruned.wcet.fast_bst_n_unique_laws,
+        g_unpruned.wcet.fast_bst_n_unique_laws
+    );
+
+    // 2. Coupled 2-output QP with non-box constraint `z0 + z1 <= 1.2` and box clip `[-1, 1]^2`:
+    //    Major-2's finite-clip-bound filter MUST keep the `(1.0, 0.2)` / `(0.2, 1.0)` vertices
+    //    unpruned, while pruning ONLY the 3 box corners `(-1,-1),(1,-1),(-1,1)` whose equivalence
+    //    is strictly LP-certified! Verify 100% parity against Exact ExplicitEvaluator!
+    let raw_coupled = MpqpRaw {
+        n: 2,
+        m: 5,
+        p: 2,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0x03,
+        h: vec![2.0, 1.5, 1.5, 2.0],
+        f: vec![0.0, 0.0],
+        f_th: vec![-2.0, 0.0, 0.0, -2.0],
+        a: vec![
+            1.0, 0.0, // z0 <= 1
+            -1.0, 0.0, // -z0 <= 1
+            0.0, 1.0, // z1 <= 1
+            0.0, -1.0, // -z1 <= 1
+            1.0, 1.0, // z0 + z1 <= 1.2
+        ],
+        b: vec![1.0, 1.0, 1.0, 1.0, 1.2],
+        b_th: vec![0.0; 10],
+        thmin: vec![-3.0, -3.0],
+        thmax: vec![3.0, 3.0],
+        ath: vec![],
+        bth: vec![],
+        eq: vec![],
+        meta_json: String::new(),
+    };
+    let sol_coupled = solve_with_settings(&raw_coupled, &SolveSettings::default());
+    assert_eq!(sol_coupled.status, SolveStatus::Solved);
+    let opts_coupled = CodegenOptions::default()
+        .with_prefix("cpl_prune")
+        .with_output_clip(vec![-1.0, -1.0], vec![1.0, 1.0])
+        .with_clip_prune_saturated(true);
+    let prep_coupled = crate::bvh::PreparedController::build(&sol_coupled, &opts_coupled)
+        .expect("LP-certified box-corner pruning on raw_coupled must succeed");
+    assert_eq!(prep_coupled.wcet.fast_bst_pruned_saturated, 3);
+    let crate::bvh::PreparedIndex::FastBst(ref fbst_cpl) = prep_coupled.index else {
+        panic!("expected FastBst");
+    };
+    let eval_cpl = ExplicitEvaluator::new(sol_coupled.clone());
+    let mut ws_cpl = OnlineWorkspace::default();
+    let mut z_cpl = vec![0.0; 2];
+    let mut rng_cpl = 0xCAFE_BABE_1234_5678_u64;
+    for _ in 0..1000 {
+        let mut pt = [0.0; 2];
+        for v in &mut pt {
+            rng_cpl = rng_cpl
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *v = 3.0 * (2.0 * (((rng_cpl >> 11) as f64) / ((1u64 << 53) as f64)) - 1.0);
+        }
+        let st = eval_cpl.evaluate_into(&pt, &mut z_cpl, &mut ws_cpl);
+        assert_eq!(st.status, EvalStatus::HitExplicit);
+        let (_, z_b) = fbst_cpl.eval_point(
+            &pt,
+            &prep_coupled.dom_lo,
+            &prep_coupled.dom_hi,
+            prep_coupled.output_clip.as_ref(),
+        );
+        assert!(
+            (z_b[0] - z_cpl[0]).abs() <= 1.0e-9 && (z_b[1] - z_cpl[1]).abs() <= 1.0e-9,
+            "LP-certified coupled pruning mismatch at {pt:?}: got {z_b:?}, expected {z_cpl:?}"
+        );
+    }
+
+    // 3. Reject case: saturated region touching finite `clip_max = 1.0` where the extrapolating
+    //    neighbor agrees at the Chebyshev center (`2.5 >= 1.0`), YET violates `clip_max` at the
+    //    bottom-left corner `(0, -1)` (`1.0 - 0.4 = 0.6 < 1.0`)! Exact LP polyhedral coverage
+    //    proof MUST catch the corner violation and reject with `InvalidOption`!
+    let sol_corner_fail = ExplicitSolution {
+        status: SolveStatus::Solved,
+        problem_class: ProblemClass::StrictConvexQp,
+        n: 1,
+        m: 4,
+        p: 2,
+        min_norm_radius: R_MIN,
+        theta_center: vec![0.0, 0.0],
+        theta_scale: vec![1.0, 1.0],
+        n_regions: 2,
+        region_halfspace_offsets: vec![0, 4, 8],
+        a_reg: vec![
+            // R0: x in [-1, 0], y in [-1, 1] -> u = 1.0 + 3.0*x + 0.4*y
+            1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0,
+            // R1: x in [0, 1], y in [-1, 1] -> saturated constant u = 1.0 (touches clip_max = 1.0!)
+            -1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, -1.0,
+        ],
+        b_reg: vec![0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0],
+        cheb_centers: vec![-0.5, 0.0, 0.5, 0.0],
+        cheb_radii_norm: vec![0.5, 0.5],
+        region_flags: vec![0, 0],
+        active_offsets: vec![0, 0, 0],
+        active_indices: vec![],
+        f_z: vec![3.0, 0.4, 0.0, 0.0],
+        g_z: vec![1.0, 1.0],
+        aux: None,
+        diagnostics: SolveDiagnostics::default(),
+    };
+    let err_corner = generate_c99(
+        &sol_corner_fail,
+        &CodegenOptions::default()
+            .with_prefix("bad_corner")
+            .with_output_clip(vec![-1.0], vec![1.0])
+            .with_clip_prune_saturated(true),
+    );
+    assert!(
+        matches!(err_corner, Err(CodegenError::InvalidOption(_))),
+        "corner-violating clip_prune_saturated MUST be rejected by LP proof (got {:?})",
+        err_corner.map(|g| g.wcet)
+    );
+}
+
+#[test]
+fn test_fast_bst_review_regression_blockers_and_majors() {
+    // -----------------------------------------------------------------------
+    // 1. Blocker-1: Overlapping regions with distinct laws MUST fail closed
+    //    with `FastBstSeparationFailed` (NEVER silently pick `dominant_law`),
+    //    and `fast_bst_max_nodes` hard cap MUST fail closed!
+    // -----------------------------------------------------------------------
+    let sol_overlap = make_manual_2d_solution(&[
+        (
+            vec![
+                ([1.0, 0.0], 0.5),
+                ([-1.0, 0.0], 0.5),
+                ([0.0, 1.0], 0.5),
+                ([0.0, -1.0], 0.5),
+            ],
+            [0.0, 0.0],
+            0.5,
+            1.0, // law g = 1.0
+        ),
+        (
+            vec![
+                ([1.0, 0.0], 0.5),
+                ([-1.0, 0.0], 0.5),
+                ([0.0, 1.0], 0.5),
+                ([0.0, -1.0], 0.5),
+            ],
+            [0.0, 0.0],
+            0.4,
+            5.0, // identical polytope, DIFFERENT law g = 5.0 -> inseparable!
+        ),
+    ]);
+    let err_sep = generate_c99(
+        &sol_overlap,
+        &CodegenOptions::default().with_prefix("ov_fb"),
+    );
+    assert!(
+        matches!(err_sep, Err(CodegenError::FastBstSeparationFailed(_))),
+        "overlapping distinct-law regions must fail with FastBstSeparationFailed, got {:?}",
+        err_sep.map(|g| g.wcet)
+    );
+
+    let sol9 = solve_with_settings(&make_box_qp_9cr(), &SolveSettings::default());
+    let err_cap = generate_c99(
+        &sol9,
+        &CodegenOptions::default()
+            .with_prefix("cap_fb")
+            .with_fast_bst_max_nodes(1),
+    );
+    assert!(
+        matches!(err_cap, Err(CodegenError::FastBstSeparationFailed(_))),
+        "exceeding fast_bst_max_nodes must fail with FastBstSeparationFailed, got {:?}",
+        err_cap.map(|g| g.wcet)
+    );
+
+    // -----------------------------------------------------------------------
+    // 2. Blocker-3: Non-shifted (`use_shift == false`) coordinate offset (`c_eff = [500, 500]`)
+    //    with a tiny `5e-14` normal perturbation MUST snap `a_phys` BEFORE computing `b_phys_raw`
+    //    so there is ZERO `a_j * c_eff[j]` (= `2.5e-11`) shift bias!
+    // -----------------------------------------------------------------------
+    let cx = 500.0_f64;
+    let cy = 500.0_f64;
+    let eps_n = 5.0e-14_f64;
+    let b_left = cx + eps_n * cy; // plane `1*x + 5e-14*y <= cx + 5e-14*cy` passes through `(cx, cy)`!
+    let sol_shift = ExplicitSolution {
+        status: SolveStatus::Solved,
+        problem_class: ProblemClass::StrictConvexQp,
+        n: 1,
+        m: 4,
+        p: 2,
+        min_norm_radius: R_MIN,
+        theta_center: vec![cx, cy],
+        theta_scale: vec![1.0, 1.0],
+        n_regions: 2,
+        region_halfspace_offsets: vec![0, 4, 8],
+        a_reg: vec![
+            // R0: x + 5e-14*y <= b_left, x >= cx-1, y in [cy-1, cy+1]
+            1.0, eps_n, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0,
+            // R1: -x - 5e-14*y <= -b_left, x <= cx+1, y in [cy-1, cy+1]
+            -1.0, -eps_n, 1.0, 0.0, 0.0, 1.0, 0.0, -1.0,
+        ],
+        b_reg: vec![
+            b_left,
+            -(cx - 1.0),
+            cy + 1.0,
+            -(cy - 1.0),
+            -b_left,
+            cx + 1.0,
+            cy + 1.0,
+            -(cy - 1.0),
+        ],
+        cheb_centers: vec![cx - 0.5, cy, cx + 0.5, cy],
+        cheb_radii_norm: vec![0.5, 0.5],
+        region_flags: vec![0, 0],
+        active_offsets: vec![0, 0, 0],
+        active_indices: vec![],
+        f_z: vec![0.0, 0.0, 0.0, 0.0],
+        g_z: vec![-1.0, 1.0],
+        aux: None,
+        diagnostics: SolveDiagnostics::default(),
+    };
+    let prep_shift = crate::bvh::PreparedController::build(
+        &sol_shift,
+        &CodegenOptions::default().with_prefix("sh_fb"),
+    )
+    .unwrap();
+    let crate::bvh::PreparedIndex::FastBst(ref fbst_shift) = prep_shift.index else {
+        panic!("expected FastBst");
+    };
+    assert!(
+        !fbst_shift.use_shift,
+        "test must exercise !use_shift denormalize_plane_eft path"
+    );
+    // Points just `1e-11` (< 2.5e-11 old bias!) to either side of `x = cx` MUST classify cleanly!
+    let (_, zl) = fbst_shift.eval_point(
+        &[cx - 1.0e-11, cy],
+        &prep_shift.dom_lo,
+        &prep_shift.dom_hi,
+        None,
+    );
+    let (_, zr) = fbst_shift.eval_point(
+        &[cx + 1.0e-11, cy],
+        &prep_shift.dom_lo,
+        &prep_shift.dom_hi,
+        None,
+    );
+    assert_eq!(zl[0], -1.0, "left of shifted snapped plane failed");
+    assert_eq!(zr[0], 1.0, "right of shifted snapped plane failed");
+
+    // -----------------------------------------------------------------------
+    // 3. Major-1: Scale-invariant normalized `law_dedup_tol` and `reg_is_saturated`
+    //    under extreme theta scales (`1e6` and `1e-6`) and large coefficients (`1e12`).
+    // -----------------------------------------------------------------------
+    for &(scale_th, slope_diff_norm, expect_merged) in &[
+        // Normalized slope difference `|df_hat| = 1e-10 <= 1e-9` even though physical slope is `1e-4` (scale=1e-6)!
+        (1.0e-6_f64, 1.0e-10_f64, true),
+        // Normalized slope difference `|df_hat| = 1e-3 > 1e-9` even though physical slope is `1e-9` (scale=1e6)!
+        (1.0e6_f64, 1.0e-3_f64, false),
+    ] {
+        let phys_slope = slope_diff_norm / scale_th;
+        let sol_sc = ExplicitSolution {
+            status: SolveStatus::Solved,
+            problem_class: ProblemClass::StrictConvexQp,
+            n: 1,
+            m: 2,
+            p: 1,
+            min_norm_radius: R_MIN,
+            theta_center: vec![0.0],
+            theta_scale: vec![scale_th],
+            n_regions: 2,
+            region_halfspace_offsets: vec![0, 2, 4],
+            a_reg: vec![1.0, -1.0, -1.0, 1.0],
+            b_reg: vec![0.0, scale_th, 0.0, scale_th],
+            cheb_centers: vec![-0.5 * scale_th, 0.5 * scale_th],
+            cheb_radii_norm: vec![0.5, 0.5],
+            region_flags: vec![0, 0],
+            active_offsets: vec![0, 0, 0],
+            active_indices: vec![],
+            f_z: vec![0.0, phys_slope],
+            g_z: vec![1.0, 1.0],
+            aux: None,
+            diagnostics: SolveDiagnostics::default(),
+        };
+        let gen = generate_c99(&sol_sc, &CodegenOptions::default().with_prefix("sc_fb")).unwrap();
+        if expect_merged {
+            assert_eq!(
+                gen.wcet.fast_bst_n_unique_laws, 1,
+                "scale={scale_th:e}: normalized diff={slope_diff_norm:e} should deduplicate to 1 law"
+            );
+        } else {
+            assert_eq!(
+                gen.wcet.fast_bst_n_unique_laws, 2,
+                "scale={scale_th:e}: normalized diff={slope_diff_norm:e} must keep 2 distinct laws"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Major-2:
+    //    (a) Single-sided clip (`u_max = [1.0]`, `u_min = [-inf]`) prunes ONLY
+    //        the `+1.0` saturated regions and preserves `-1.0` regions accurately!
+    //    (b) Tiny-output scaled problem (`u ~ 1e-7`) where absolute `1e-6` would
+    //        falsely accept a wrong law -> relative tolerance rejects!
+    // -----------------------------------------------------------------------
+    let raw_mpc = make_double_integrator_mpc(5, 0.2, [6.0, 4.0]);
+    let sol_mpc = solve_with_settings(&raw_mpc, &SolveSettings::default());
+    let opts_one_sided = CodegenOptions::default()
+        .with_prefix("one_side")
+        .with_output_indices(vec![0])
+        .with_output_clip(vec![f64::NEG_INFINITY], vec![1.0])
+        .with_clip_prune_saturated(true);
+    let prep_one = crate::bvh::PreparedController::build(&sol_mpc, &opts_one_sided)
+        .expect("single-sided clip_prune_saturated must succeed cleanly");
+    assert!(prep_one.wcet.fast_bst_pruned_saturated >= 1);
+    let crate::bvh::PreparedIndex::FastBst(ref fbst_one) = prep_one.index else {
+        panic!("expected FastBst");
+    };
+    let eval_mpc = ExplicitEvaluator::new(sol_mpc.clone());
+    let mut ws = OnlineWorkspace::default();
+    let mut z_ref = vec![0.0; sol_mpc.n];
+    // Verify BOTH +1.0 and -1.0 saturated regions match exact solution to `< 1e-9`!
+    for r in 0..sol_mpc.n_regions {
+        let ctr = sol_mpc.region_cheb_center(r);
+        let st = eval_mpc.evaluate_into(ctr, &mut z_ref, &mut ws);
+        assert_eq!(st.status, EvalStatus::HitExplicit);
+        let (_, z_bst) = fbst_one.eval_point(
+            ctr,
+            &prep_one.dom_lo,
+            &prep_one.dom_hi,
+            prep_one.output_clip.as_ref(),
+        );
+        assert!(
+            (z_bst[0] - z_ref[0]).abs() <= 1.0e-9,
+            "single-sided clip mismatch on region {r}: got {}, expected {}",
+            z_bst[0],
+            z_ref[0]
+        );
+    }
+
+    // Tiny-output (`1e-7`) non-equivalent saturated region: R0 has u = 1e-7 (linear slope `1e-7 * x`),
+    // R1 (`x in [0, 1]`) has saturated constant u = 1e-7, EXCEPT on `x in [0, 1]` the neighbor R0
+    // extrapolates `u = -1e-7 * x` (< 0 << 1e-7)! An absolute `1e-6` tol would pass, but relative tol MUST reject!
+    let sol_tiny = ExplicitSolution {
+        status: SolveStatus::Solved,
+        problem_class: ProblemClass::StrictConvexQp,
+        n: 1,
+        m: 2,
+        p: 1,
+        min_norm_radius: R_MIN,
+        theta_center: vec![0.0],
+        theta_scale: vec![1.0],
+        n_regions: 2,
+        region_halfspace_offsets: vec![0, 2, 4],
+        a_reg: vec![1.0, -1.0, -1.0, 1.0],
+        b_reg: vec![0.0, 1.0, 0.0, 1.0],
+        cheb_centers: vec![-0.5, 0.5],
+        cheb_radii_norm: vec![0.5, 0.5],
+        region_flags: vec![0, 0],
+        active_offsets: vec![0, 0, 0],
+        active_indices: vec![],
+        f_z: vec![-1.0e-7, 0.0],
+        g_z: vec![0.0, 1.0e-7],
+        aux: None,
+        diagnostics: SolveDiagnostics::default(),
+    };
+    let err_tiny = generate_c99(
+        &sol_tiny,
+        &CodegenOptions::default()
+            .with_prefix("tiny_pru")
+            .with_law_dedup_tol(1.0e-12)
+            .with_output_clip(vec![-1.0e-7], vec![1.0e-7])
+            .with_clip_prune_saturated(true),
+    );
+    assert!(
+        matches!(err_tiny, Err(CodegenError::InvalidOption(_))),
+        "tiny-output non-equivalent pruning must be rejected by relative LP proof, got {:?}",
+        err_tiny.map(|g| g.wcet)
+    );
+
+    // -----------------------------------------------------------------------
+    // 5. Major-4: Sound WCET bounds under `Bvh + Extrapolate`, `TondelOhdd + Extrapolate`,
+    //    and `FastBst` finiteness-check FLOP accounting.
+    // -----------------------------------------------------------------------
+    let w_bvh_s = generate_c99(
+        &sol9,
+        &CodegenOptions::default()
+            .with_prefix("wb_s")
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_boundary_policy(CodegenBoundaryPolicy::Strict),
+    )
+    .unwrap()
+    .wcet;
+    let w_bvh_e = generate_c99(
+        &sol9,
+        &CodegenOptions::default()
+            .with_prefix("wb_e")
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_boundary_policy(CodegenBoundaryPolicy::Extrapolate),
+    )
+    .unwrap()
+    .wcet;
+    assert!(w_bvh_e.worst_case_halfspace_dots > w_bvh_s.worst_case_halfspace_dots);
+    assert!(w_bvh_e.worst_case_flops > w_bvh_s.worst_case_flops);
+
+    let w_oh_s = generate_c99(
+        &sol9,
+        &CodegenOptions::default()
+            .with_prefix("wo_s")
+            .with_index_mode(CodegenIndexMode::TondelOhdd)
+            .with_boundary_policy(CodegenBoundaryPolicy::Strict),
+    )
+    .unwrap()
+    .wcet;
+    let w_oh_e = generate_c99(
+        &sol9,
+        &CodegenOptions::default()
+            .with_prefix("wo_e")
+            .with_index_mode(CodegenIndexMode::TondelOhdd)
+            .with_boundary_policy(CodegenBoundaryPolicy::Extrapolate),
+    )
+    .unwrap()
+    .wcet;
+    assert!(w_oh_e.worst_case_halfspace_dots > w_oh_s.worst_case_halfspace_dots);
+    assert!(w_oh_e.worst_case_flops > w_oh_s.worst_case_flops);
+
+    // FastBst single-constant-law controller still accounts for `p + n_out` finiteness FLOPs in `_eval`.
+    let w_fb_1 = generate_c99(
+        &make_manual_2d_solution(&[(
+            vec![
+                ([1.0, 0.0], 1.0),
+                ([-1.0, 0.0], 1.0),
+                ([0.0, 1.0], 1.0),
+                ([0.0, -1.0], 1.0),
+            ],
+            [0.0, 0.0],
+            1.0,
+            2.0,
+        )]),
+        &CodegenOptions::default().with_prefix("wfb_1"),
+    )
+    .unwrap()
+    .wcet;
+    assert!(
+        w_fb_1.worst_case_flops >= 3, // p=2 + n_out=1 finiteness subtractions
+        "FastBst WCET must include p + n_out finiteness checks, got {}",
+        w_fb_1.worst_case_flops
+    );
+}
+
+#[test]
+fn test_round2_codegen_contract_invariants() {
+    let raw = make_box_qp_9cr();
+    let sol = solve_with_settings(&raw, &SolveSettings::default());
+    assert_eq!(sol.status, SolveStatus::Solved);
+
+    // Verify across FastBst (inline + table), TondelOhdd, and Bvh that:
+    // 1. `theta == NULL` zero-fills `z_out`/`fz_out` and resets `*region_id_out = REGION_NONE`;
+    // 2. `output_clip` runs strictly AFTER `vec_all_finite(z_out)` in `_eval`, `_eval_fast`,
+    //    `_eval_with_jacobian`, and `_eval_region` (never clamping intermediate `±Inf` to `OK`).
+    for (tag, opts) in [
+        (
+            "fb_inl",
+            CodegenOptions::default()
+                .with_prefix("r2_fb_inl")
+                .with_output_clip(vec![-0.5, -0.5], vec![0.5, 0.5]),
+        ),
+        (
+            "fb_tbl",
+            CodegenOptions::default()
+                .with_prefix("r2_fb_tbl")
+                .with_inline_node_limit(0)
+                .with_output_clip(vec![-0.5, -0.5], vec![0.5, 0.5]),
+        ),
+        (
+            "ohdd",
+            CodegenOptions::default()
+                .with_prefix("r2_ohdd")
+                .with_index_mode(CodegenIndexMode::TondelOhdd)
+                .with_boundary_policy(CodegenBoundaryPolicy::Extrapolate)
+                .with_output_clip(vec![-0.5, -0.5], vec![0.5, 0.5]),
+        ),
+        (
+            "bvh",
+            CodegenOptions::default()
+                .with_prefix("r2_bvh")
+                .with_index_mode(CodegenIndexMode::Bvh)
+                .with_boundary_policy(CodegenBoundaryPolicy::Extrapolate)
+                .with_output_clip(vec![-0.5, -0.5], vec![0.5, 0.5]),
+        ),
+    ] {
+        let g = generate_c99(&sol, &opts).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        let pfx = &opts.prefix;
+        let eval_fn = g
+            .source_c
+            .split(&format!("empqp_cg_status_t {pfx}_eval("))
+            .nth(1)
+            .expect("missing _eval");
+        let eval_body = eval_fn
+            .split(&format!("\nempqp_cg_status_t {pfx}_"))
+            .next()
+            .expect("eval body");
+        let fin_pos = eval_body
+            .find(&format!("s_{pfx}_vec_all_finite(z_out"))
+            .expect("eval must check z_out finiteness");
+        let clip_pos = eval_body
+            .find(&format!("s_{pfx}_clip_out(z_out)"))
+            .expect("eval must call clip_out");
+        assert!(
+            fin_pos < clip_pos,
+            "{tag}: _eval must check finiteness BEFORE clipping"
+        );
+        assert!(
+            eval_body.contains("if (z_out != NULL)"),
+            "{tag}: _eval must zero-fill z_out when theta == NULL"
+        );
+        if tag.starts_with("fb_") {
+            // FastBst eval_core must NOT clip internally (so overflow cannot hide behind clip!).
+            let core_fn = g
+                .source_c
+                .split(&format!("s_{pfx}_eval_core("))
+                .nth(1)
+                .expect("missing eval_core");
+            let core_body = core_fn.split("static ").next().unwrap_or(core_fn);
+            assert!(
+                !core_body.contains(&format!("s_{pfx}_clip_out")),
+                "{tag}: eval_core must return raw unclipped outputs"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_round3_eval_region_clamps_domain_and_tondel_stack_est() {
+    let raw = make_box_qp_9cr();
+    let sol = solve_with_settings(&raw, &SolveSettings::default());
+    assert_eq!(sol.status, SolveStatus::Solved);
+    for (tag, opts) in [
+        (
+            "fb_clamp",
+            CodegenOptions::default()
+                .with_prefix("fb_rc")
+                .with_index_mode(CodegenIndexMode::FastBst)
+                .with_boundary_policy(CodegenBoundaryPolicy::ClampDomain),
+        ),
+        (
+            "ohdd_clamp",
+            CodegenOptions::default()
+                .with_prefix("oh_rc")
+                .with_index_mode(CodegenIndexMode::TondelOhdd)
+                .with_boundary_policy(CodegenBoundaryPolicy::ClampDomain),
+        ),
+        (
+            "bvh_clamp",
+            CodegenOptions::default()
+                .with_prefix("bv_rc")
+                .with_index_mode(CodegenIndexMode::Bvh)
+                .with_boundary_policy(CodegenBoundaryPolicy::ClampDomain),
+        ),
+    ] {
+        let g = generate_c99(&sol, &opts).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        let pfx = &opts.prefix;
+        let er_fn = g
+            .source_c
+            .split(&format!("empqp_cg_status_t {pfx}_eval_region("))
+            .nth(1)
+            .expect("missing _eval_region");
+        assert!(
+            er_fn.contains(&format!("s_{pfx}_dom_lo["))
+                && er_fn.contains(&format!("s_{pfx}_dom_hi["))
+                && er_fn.contains("EMPQP_CG_EXTRAPOLATED : EMPQP_CG_OK"),
+            "{tag}: _eval_region must clamp theta under ClampDomain and report EXTRAPOLATED"
+        );
+        if tag == "ohdd_clamp" {
+            assert!(
+                g.wcet.stack_bytes_est >= 512,
+                "tondel stack_bytes_est ({}) should conservatively cover -O0 call chain",
+                g.wcet.stack_bytes_est
+            );
+        }
+    }
 }

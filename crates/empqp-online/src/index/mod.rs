@@ -109,6 +109,12 @@ pub(crate) struct T1RejectedSet {
 }
 
 impl T1RejectedSet {
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_allocated(&self) -> bool {
+        !self.slots.is_empty()
+    }
+
     #[inline]
     pub fn ensure_allocated(&mut self) {
         if self.slots.len() != 512 {
@@ -246,7 +252,9 @@ pub struct IndexBuildConfig {
     pub hot_k: Option<usize>,
     /// Optional override for L3-Hot capacity (`None` => auto: `6144` or `8192`).
     pub hot_l3_k: Option<usize>,
-    /// Optional override for offline distillation probe count (`0` => auto).
+    /// Optional override for offline distillation probe count (`0` => auto: skips `SuperTree`
+    /// for `nr <= 512` in `ParetoSlim`/`UltraSlim` and `nr <= 256` in `MaxSpeed`; setting a
+    /// positive count `> 0` forces `SuperTree` construction for any `nr > 1` outside `TondelOhdd`).
     pub n_offline_probes: usize,
     /// Maximum facets per cold region encoded into [`ColdHrepI8`] (`0` => all, up to 120).
     pub cold_i8_max_facets: usize,
@@ -794,23 +802,50 @@ impl ExactSearchIndex {
             None
         };
 
-        // Resolve mode-dependent k-DOP BVH settings.
-        // Always retain a lightweight `AxesOnly` BVH fallback for `TondelOhdd` (regardless of
-        // `nr`, `max_dual_branches`, or `plane_precision`) so zero-dual-branch truncation or
-        // quantized plane rounding can NEVER drop a valid query to a false miss.
+        // Decide whether Tier-1 `SuperTree` offline probe distillation is active.
+        // Small/medium partitions (`<= 512` for `ParetoSlim`/`UltraSlim`, `<= 256` for `MaxSpeed`)
+        // are served directly by the 2-level 8-way `KdopBvh` + `ParetoHotAtlas` unless the caller
+        // explicitly requests probes (`cfg.n_offline_probes > 0` with `nr > 1`).
+        let supertree_auto_min_nr = match cfg.mode {
+            IndexMode::ParetoSlim | IndexMode::UltraSlim => 512,
+            IndexMode::MaxSpeed => 256,
+            IndexMode::TondelOhdd => usize::MAX,
+        };
+        let use_supertree = cfg.mode != IndexMode::TondelOhdd
+            && (nr > supertree_auto_min_nr || (cfg.n_offline_probes > 0 && nr > 1));
+
+        // Resolve mode-dependent k-DOP BVH settings (strictly decoupled from `use_supertree` and
+        // `cfg.n_offline_probes` so oblique / rotated high-dimensional partitions in `nr = 65..512`
+        // retain tight `AntipodalKmeans` k-DOP pruning and WCET bounds while pure axis-aligned
+        // partitions automatically collapse to `AxesOnly` inside `select_kdop_directions`).
+        let auto_kdop_small_med = |nr: usize, p: usize| -> (usize, KdopDirectionSelector) {
+            if nr <= 64 {
+                (p, KdopDirectionSelector::AxesOnly)
+            } else if nr <= 256 {
+                (
+                    (p + 4).max(p.saturating_mul(2)).clamp(8, 16).max(p),
+                    KdopDirectionSelector::AntipodalKmeans,
+                )
+            } else if nr <= 512 {
+                (
+                    (p + 6).max(p.saturating_mul(2)).clamp(12, 16).max(p),
+                    KdopDirectionSelector::AntipodalKmeans,
+                )
+            } else {
+                (16.max(p), KdopDirectionSelector::AntipodalKmeans)
+            }
+        };
         let (k_dirs, selector, qmode, leaf_filter, leaf_size) = match cfg.mode {
             IndexMode::ParetoSlim => {
-                let sel = if nr <= 64 {
-                    KdopDirectionSelector::AxesOnly
+                let (k_d, sel) = if cfg.kdop_k > 0 {
+                    let s = if cfg.kdop_k > p {
+                        KdopDirectionSelector::AntipodalKmeans
+                    } else {
+                        KdopDirectionSelector::AxesOnly
+                    };
+                    (cfg.kdop_k, s)
                 } else {
-                    KdopDirectionSelector::AntipodalKmeans
-                };
-                let k_d = if cfg.kdop_k > 0 {
-                    cfg.kdop_k
-                } else if nr <= 64 {
-                    p
-                } else {
-                    16
+                    auto_kdop_small_med(nr, p)
                 };
                 let qm = cfg.bvh_quant.unwrap_or(BvhQuant::I16);
                 let lf = cfg.bvh_leaf_filter.unwrap_or(BvhLeafFilter::I16Global);
@@ -824,23 +859,24 @@ impl ExactSearchIndex {
                 (k_d, sel, qm, lf, ls)
             }
             IndexMode::MaxSpeed => {
-                let sel = if nr <= 64 {
-                    KdopDirectionSelector::AxesOnly
-                } else {
-                    KdopDirectionSelector::AntipodalKmeans
-                };
-                let k_d = if cfg.kdop_k > 0 {
-                    cfg.kdop_k
-                } else if nr <= 64 {
-                    p
+                let (k_d, sel) = if cfg.kdop_k > 0 {
+                    let s = if cfg.kdop_k > p {
+                        KdopDirectionSelector::AntipodalKmeans
+                    } else {
+                        KdopDirectionSelector::AxesOnly
+                    };
+                    (cfg.kdop_k, s)
                 } else if nr <= 10_000 {
-                    16
-                } else if nr <= 100_000 {
-                    32
-                } else if nr <= 600_000 {
-                    64
+                    auto_kdop_small_med(nr, p)
                 } else {
-                    32
+                    let auto_k = if nr <= 100_000 {
+                        32
+                    } else if nr <= 600_000 {
+                        64
+                    } else {
+                        32
+                    };
+                    (auto_k.max(p), KdopDirectionSelector::AntipodalKmeans)
                 };
                 let qm = cfg.bvh_quant.unwrap_or(BvhQuant::I16);
                 let lf = cfg.bvh_leaf_filter.unwrap_or(BvhLeafFilter::I16Global);
@@ -858,17 +894,15 @@ impl ExactSearchIndex {
                 (k_d, sel, qm, lf, ls)
             }
             IndexMode::UltraSlim => {
-                let sel = if nr <= 64 {
-                    KdopDirectionSelector::AxesOnly
+                let (k_d, sel) = if cfg.kdop_k > 0 {
+                    let s = if cfg.kdop_k > p {
+                        KdopDirectionSelector::AntipodalKmeans
+                    } else {
+                        KdopDirectionSelector::AxesOnly
+                    };
+                    (cfg.kdop_k, s)
                 } else {
-                    KdopDirectionSelector::AntipodalKmeans
-                };
-                let k_d = if cfg.kdop_k > 0 {
-                    cfg.kdop_k
-                } else if nr <= 64 {
-                    p
-                } else {
-                    16
+                    auto_kdop_small_med(nr, p)
                 };
                 let qm = cfg.bvh_quant.unwrap_or(BvhQuant::U8Cw);
                 let lf = cfg.bvh_leaf_filter.unwrap_or(BvhLeafFilter::U8Local);
@@ -919,20 +953,25 @@ impl ExactSearchIndex {
         };
 
         // Deterministic offline domain probe generation & labeling for SuperTree & HotAtlas.
-        let use_supertree = matches!(
-            cfg.mode,
-            IndexMode::ParetoSlim | IndexMode::MaxSpeed | IndexMode::UltraSlim
-        ) && nr > 64;
-
         let (probe_qhat, probe_regs) = if use_supertree {
             let bvh_ref = bvh_opt.as_ref().expect("BVH built before SuperTree");
             let (want_probes, stage1_n) = if cfg.n_offline_probes > 0 {
                 let w = cfg.n_offline_probes;
                 (w, if w > 262_144 { 131_072 } else { w })
-            } else if nr <= 500 {
-                (250_000, 65_536)
+            } else if nr <= 2_000 {
+                // Smoothly scale probes across medium tables (`257..=2_000`) with single-pass
+                // parallel labeling (zero throwaway Stage-2 bootstrap overhead).
+                let w = nr.saturating_mul(24).clamp(8_192, 48_000);
+                (w, w)
+            } else if nr <= 4_096 {
+                // Smoothly ramp from 48k at `nr = 2_000` to 250k at `nr = 4_096` (single pass
+                // below 262_144 so no Stage-2 bootstrap cliff appears at intermediate sizes).
+                let w = 48_000 + ((nr - 2_000).saturating_mul(202_000)) / 2_096;
+                (w, w)
             } else if nr <= 10_000 {
-                (1_000_000, 100_000)
+                // Smoothly ramp from 250k at `nr = 4_096` to 1M at `nr = 10_000`.
+                let w = 250_000 + ((nr - 4_096).saturating_mul(750_000)) / 5_904;
+                (w, if w > 262_144 { 131_072 } else { w })
             } else if nr <= 100_000 {
                 (3_000_000, 131_072)
             } else if nr <= 600_000 {
@@ -961,9 +1000,13 @@ impl ExactSearchIndex {
                 }
             }
 
-            // Stage-2 zero-leakage bootstrap in bounded 2M-probe chunks (caps peak RAM while
-            // High probe density (12M-16M probes) for sharp SuperTree & Hot ranking!
-            if want_probes > stage1_n && kept_regs.len() >= 1024 {
+            // Stage-2 zero-leakage bootstrap in bounded 2M-probe chunks (only when `want_probes`
+            // is large enough to amortize building `boot_st`: `>= 2 * stage1_n` and `> 196_608`).
+            if want_probes > stage1_n
+                && want_probes >= stage1_n.saturating_mul(2)
+                && want_probes > 196_608
+                && kept_regs.len() >= 1024
+            {
                 let empty_slots = vec![u32::MAX; nr];
                 let boot_cfg = SuperTreeConfig {
                     qmode: if p <= 7 {
@@ -972,8 +1015,8 @@ impl ExactSearchIndex {
                         SuperQuant::F32
                     },
                     layout: SuperLayout::VebHybrid,
-                    max_bin_depth: if nr <= 500 {
-                        9
+                    max_bin_depth: if nr <= 2_000 {
+                        12
                     } else if nr <= 10_000 {
                         15
                     } else {
@@ -1138,8 +1181,10 @@ impl ExactSearchIndex {
         let super_tree = if use_supertree && !probe_regs.is_empty() {
             let bvh_ref = bvh_opt.as_ref().expect("BVH built");
             let (auto_depth, auto_min_leaf, sample_sc) = if cfg.mode == IndexMode::MaxSpeed {
-                if nr <= 500 {
-                    (9, 24, 512)
+                if nr <= 512 {
+                    (9, 24, 128)
+                } else if nr <= 2_000 {
+                    (12, 32, 192)
                 } else if nr <= 10_000 {
                     (15, 32, 512)
                 } else if nr <= 100_000 {
@@ -1149,8 +1194,10 @@ impl ExactSearchIndex {
                 } else {
                     (23, 24, 128)
                 }
-            } else if nr <= 500 {
-                (9, 24, 512)
+            } else if nr <= 512 {
+                (9, 24, 128)
+            } else if nr <= 2_000 {
+                (12, 32, 192)
             } else if nr <= 10_000 {
                 (15, 32, 512)
             } else if nr <= 100_000 {
@@ -1240,7 +1287,7 @@ impl ExactSearchIndex {
         };
 
         let eff_neighbor_flips = if cfg.neighbor_flips == usize::MAX {
-            if nr <= 500 {
+            if nr <= 512 {
                 2
             } else if nr <= 100_000 {
                 3
@@ -1514,7 +1561,7 @@ impl ExactSearchIndex {
     pub fn make_workspace(&self) -> IndexWorkspace {
         let mut ws = IndexWorkspace::default();
         self.ensure_workspace_dims(&mut ws);
-        if self.exact_cold_f64.enabled {
+        if self.exact_cold_f64.enabled && self.super_tree.is_some() {
             ws.t1_seen.ensure_allocated();
             ws.t1_rejected.ensure_allocated();
         }
@@ -1651,11 +1698,7 @@ impl ExactSearchIndex {
             return;
         };
 
-        if p > 16
-            || n_queries < 12
-            || self.mode == IndexMode::TondelOhdd
-            || self.domain.n_regions <= 512
-        {
+        if p > 16 || n_queries < 12 || self.mode == IndexMode::TondelOhdd {
             for q in 0..n_queries {
                 let res = self.eval_into_with_tier(
                     &thetas[q * p..(q + 1) * p],

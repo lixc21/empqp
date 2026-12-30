@@ -630,7 +630,13 @@ impl SuperTree {
 
         let xlog2 = make_xlog2_table();
         let (n_threads, _) = resolve_parallel_batch_plan(np, cfg.threads);
-        let par_depth = if n_threads > 1 && np >= 32_768 { 4 } else { 0 };
+        let par_depth = if n_threads > 1 && np >= 32_768 {
+            4
+        } else if n_threads > 1 && np >= 4_096 {
+            3
+        } else {
+            0
+        };
 
         let mut bnodes: Vec<DBinNode> = Vec::with_capacity(np / 8 + 64);
         let root_bin: i32 = if par_depth == 0 {

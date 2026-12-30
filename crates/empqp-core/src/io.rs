@@ -22,7 +22,7 @@ use std::path::Path;
 
 use crate::types::{
     ExplicitAuxData, ExplicitSolution, MpqpRaw, ProblemClass, RegionFlags, SolveDiagnostics,
-    SolveStatus, R_MIN,
+    SolveStatus, R_MIN_FLOOR,
 };
 
 pub const FLAG_ROW_MAJOR: u32 = 0x01;
@@ -109,6 +109,11 @@ impl MpqpRaw {
         if (flags & FLAG_ROW_MAJOR) == 0 {
             return Err(format!(
                 "{label}: FLAG_ROW_MAJOR bit 0 not set (flags={flags:#x})"
+            ));
+        }
+        if (flags & !FLAG_ROW_MAJOR) != 0 {
+            return Err(format!(
+                "{label}: unsupported MPQPBIN flags bits set (flags={flags:#x})"
             ));
         }
         let n = u32_at(16) as usize;
@@ -238,7 +243,9 @@ impl MpqpRaw {
         }
 
         let meta_json = if meta_len > 0 {
-            String::from_utf8_lossy(&raw[payload_end..expected_end]).into_owned()
+            std::str::from_utf8(&raw[payload_end..expected_end])
+                .map_err(|_| format!("{label}: meta_json is not valid UTF-8"))?
+                .to_owned()
         } else {
             String::new()
         };
@@ -263,6 +270,100 @@ impl MpqpRaw {
             eq,
             meta_json,
         })
+    }
+
+    /// Serialize this problem to `.mpqpbin` (Version 1) bytes with strict validation and CRC32.
+    pub fn to_mpqpbin_bytes(&self) -> Result<Vec<u8>, String> {
+        self.validate_structure()?;
+        let n_u32 = u32::try_from(self.n).map_err(|_| "n exceeds u32".to_string())?;
+        let m_u32 = u32::try_from(self.m).map_err(|_| "m exceeds u32".to_string())?;
+        let p_u32 = u32::try_from(self.p).map_err(|_| "p exceeds u32".to_string())?;
+        let k_th_u32 = u32::try_from(self.k_th).map_err(|_| "k_th exceeds u32".to_string())?;
+        let n_eq_u32 = u32::try_from(self.n_eq).map_err(|_| "n_eq exceeds u32".to_string())?;
+        let meta_bytes = self.meta_json.as_bytes();
+        let meta_len_u32 =
+            u32::try_from(meta_bytes.len()).map_err(|_| "meta_json exceeds u32".to_string())?;
+
+        let f64_count = self
+            .h
+            .len()
+            .checked_add(self.f.len())
+            .and_then(|v| v.checked_add(self.f_th.len()))
+            .and_then(|v| v.checked_add(self.a.len()))
+            .and_then(|v| v.checked_add(self.b.len()))
+            .and_then(|v| v.checked_add(self.b_th.len()))
+            .and_then(|v| v.checked_add(self.thmin.len()))
+            .and_then(|v| v.checked_add(self.thmax.len()))
+            .and_then(|v| v.checked_add(self.ath.len()))
+            .and_then(|v| v.checked_add(self.bth.len()))
+            .ok_or_else(|| "f64 payload count overflow".to_string())?;
+        let f64_bytes = f64_count
+            .checked_mul(8)
+            .ok_or_else(|| "f64 payload byte overflow".to_string())?;
+        let eq_bytes = self
+            .eq
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| "eq payload byte overflow".to_string())?;
+        let raw_payload = f64_bytes
+            .checked_add(eq_bytes)
+            .ok_or_else(|| "payload byte overflow".to_string())?;
+        let pad_bytes = (8 - (raw_payload % 8)) % 8;
+        let payload_bytes = raw_payload
+            .checked_add(pad_bytes)
+            .ok_or_else(|| "padded payload byte overflow".to_string())?;
+        let payload_bytes_u64 =
+            u64::try_from(payload_bytes).map_err(|_| "payload_bytes exceeds u64".to_string())?;
+        let total_len = 64usize
+            .checked_add(payload_bytes)
+            .and_then(|v| v.checked_add(meta_bytes.len()))
+            .ok_or_else(|| "mpqpbin total length overflow".to_string())?;
+
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&[0u8; 64]);
+        let push_f64s = |buf: &mut Vec<u8>, xs: &[f64]| {
+            for &v in xs {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        push_f64s(&mut out, &self.h);
+        push_f64s(&mut out, &self.f);
+        push_f64s(&mut out, &self.f_th);
+        push_f64s(&mut out, &self.a);
+        push_f64s(&mut out, &self.b);
+        push_f64s(&mut out, &self.b_th);
+        push_f64s(&mut out, &self.thmin);
+        push_f64s(&mut out, &self.thmax);
+        push_f64s(&mut out, &self.ath);
+        push_f64s(&mut out, &self.bth);
+        for &idx in &self.eq {
+            out.extend_from_slice(&idx.to_le_bytes());
+        }
+        out.resize(64 + payload_bytes, 0u8);
+        out.extend_from_slice(meta_bytes);
+
+        let crc = crc32_ieee(&out[64..]);
+        let flags = self.flags | FLAG_ROW_MAJOR;
+        out[0..8].copy_from_slice(b"MPQPBIN\0");
+        out[8..12].copy_from_slice(&1u32.to_le_bytes());
+        out[12..16].copy_from_slice(&flags.to_le_bytes());
+        out[16..20].copy_from_slice(&n_u32.to_le_bytes());
+        out[20..24].copy_from_slice(&m_u32.to_le_bytes());
+        out[24..28].copy_from_slice(&p_u32.to_le_bytes());
+        out[28..32].copy_from_slice(&k_th_u32.to_le_bytes());
+        out[32..36].copy_from_slice(&n_eq_u32.to_le_bytes());
+        out[36..40].copy_from_slice(&meta_len_u32.to_le_bytes());
+        out[40..44].copy_from_slice(&crc.to_le_bytes());
+        out[44..48].copy_from_slice(&64u32.to_le_bytes());
+        out[48..56].copy_from_slice(&payload_bytes_u64.to_le_bytes());
+        out[56..64].fill(0u8);
+        Ok(out)
+    }
+
+    /// Save this problem to disk in `.mpqpbin` (Version 1) binary format with CRC32.
+    pub fn save_mpqpbin<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
+        let bytes = self.to_mpqpbin_bytes()?;
+        fs::write(path.as_ref(), bytes).map_err(|e| format!("{}: {e}", path.as_ref().display()))
     }
 }
 
@@ -450,9 +551,9 @@ fn push_f64_slice(dst: &mut Vec<u8>, slice: &[f64]) -> Result<(), String> {
 impl ExplicitSolution {
     /// Serialize into official `EMPQPSOL 1.0` bytes (`MAGIC = b"EMPSOL10"`, 80B header, IEEE CRC32).
     pub fn to_empqpsol_bytes(&self) -> Result<Vec<u8>, String> {
-        if !self.min_norm_radius.is_finite() || self.min_norm_radius < R_MIN {
+        if !self.min_norm_radius.is_finite() || self.min_norm_radius < R_MIN_FLOOR {
             return Err(format!(
-                "invalid min_norm_radius {} (< R_MIN={R_MIN})",
+                "invalid min_norm_radius {} (< R_MIN_FLOOR={R_MIN_FLOOR})",
                 self.min_norm_radius
             ));
         }
@@ -772,9 +873,9 @@ impl ExplicitSolution {
         let n_halfspaces =
             usize::try_from(u64_at(44)).map_err(|_| "n_halfspaces exceeds usize".to_string())?;
         let min_norm_radius = f64::from_le_bytes(raw[52..60].try_into().unwrap());
-        if !min_norm_radius.is_finite() || min_norm_radius < R_MIN {
+        if !min_norm_radius.is_finite() || min_norm_radius < R_MIN_FLOOR {
             return Err(format!(
-                "invalid min_norm_radius {min_norm_radius} (< R_MIN={R_MIN})"
+                "invalid min_norm_radius {min_norm_radius} (< R_MIN_FLOOR={R_MIN_FLOOR})"
             ));
         }
         if n == 0 || p == 0 {
@@ -1003,7 +1104,7 @@ mod io_format_validation_tests {
             n: 1,
             m: 1,
             p: 1,
-            min_norm_radius: R_MIN,
+            min_norm_radius: crate::types::R_MIN,
             theta_center: vec![0.0],
             theta_scale: vec![1.0],
             n_regions: 1,
@@ -1036,6 +1137,16 @@ mod io_format_validation_tests {
                 "non-zero reserved byte {idx} must be rejected"
             );
         }
+        let bad_flags = {
+            let mut b = minimal_valid_mpqpbin([0u8; 8]);
+            let f: u32 = FLAG_ROW_MAJOR | 0x8000_0000;
+            b[12..16].copy_from_slice(&f.to_le_bytes());
+            b
+        };
+        assert!(
+            MpqpRaw::from_mpqpbin_bytes(&bad_flags, "bad_flags").is_err(),
+            "unknown MPQPBIN flags bits must be rejected"
+        );
     }
 
     #[test]
@@ -1077,5 +1188,32 @@ mod io_format_validation_tests {
         let mut sol_neg_rad = minimal_solution();
         sol_neg_rad.cheb_radii_norm[0] = -0.1;
         assert!(sol_neg_rad.to_empqpsol_bytes().is_err());
+    }
+
+    #[test]
+    fn mpqpbin_roundtrip_with_eq_polytope_and_meta() {
+        let orig = MpqpRaw {
+            n: 2,
+            m: 3,
+            p: 2,
+            k_th: 1,
+            n_eq: 1,
+            flags: FLAG_ROW_MAJOR,
+            h: vec![2.0, 0.5, 0.5, 3.0],
+            f: vec![0.1, -0.2],
+            f_th: vec![1.0, 0.0, 0.0, -1.0],
+            a: vec![1.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+            b: vec![0.5, 1.0, 1.0],
+            b_th: vec![0.1, -0.1, 0.2, 0.0, 0.0, 0.3],
+            thmin: vec![-2.0, -1.5],
+            thmax: vec![2.0, 1.5],
+            ath: vec![1.0, 1.0],
+            bth: vec![2.5],
+            eq: vec![0],
+            meta_json: r#"{"name":"roundtrip_test"}"#.to_string(),
+        };
+        let bytes = orig.to_mpqpbin_bytes().expect("serialize mpqpbin");
+        let parsed = MpqpRaw::from_mpqpbin_bytes(&bytes, "rt").expect("parse mpqpbin");
+        assert_eq!(parsed, orig);
     }
 }

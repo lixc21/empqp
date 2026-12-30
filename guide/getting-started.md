@@ -23,8 +23,8 @@ empqp-core    = "1.0"
 empqp-offline = "1.0"
 empqp-online  = "1.0"
 empqp-verify  = "1.0"
-# Or pin to GitHub tag v1.0.0:
-# empqp-offline = { git = "https://github.com/lixc21/empqp", tag = "v1.0.0" }
+# Or pin to GitHub tag v1.0.1:
+# empqp-offline = { git = "https://github.com/lixc21/empqp", tag = "v1.0.1" }
 ```
 
 ### From Source (CLI, C/C++, & CUDA)
@@ -127,7 +127,7 @@ Editable Python checkout: `pip install -e "bindings/python[dev,viz]"` with `EMPQ
 
     ```bash
     empqp-cli solve problem.mpqpbin --threads 4 --verify --out solution.empqpsol
-    empqp-cli codegen-c solution.empqpsol --out-dir ./gen_c --prefix mpc_ctrl --index tondel --scalar f32 --verify-cc
+    empqp-cli codegen-c solution.empqpsol --out-dir ./gen_c --prefix mpc_ctrl --u-indices 0 --scalar f32 --verify-cc
     empqp-cli eval-exact solution.empqpsol --prob problem.mpqpbin --queries 100000 --verify-kkt
     ```
 

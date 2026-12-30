@@ -1583,7 +1583,10 @@ impl SharedVisited {
                 num_shards = num_shards.min(256);
             }
         }
-        let init_cap = if num_shards >= 1024 { 16 } else { 64 };
+        let mut init_cap = if num_shards >= 1024 { 16 } else { 64 };
+        if max_memory_bytes.is_some_and(|m| m < 2 * 1024 * 1024) {
+            init_cap = 16;
+        }
         (num_shards, init_cap)
     }
 

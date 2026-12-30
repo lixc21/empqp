@@ -1284,7 +1284,7 @@ fn check_online_witness_exceeds(
         DaqpSolveOutcome::Optimal(stats, _) | DaqpSolveOutcome::PrimalInfeasible(stats) => {
             stats.iters > iter_budget
         }
-        DaqpSolveOutcome::Failed => true,
+        DaqpSolveOutcome::Failed(_) => true,
     };
     if exceeded {
         ws.last_budget_act.clear();

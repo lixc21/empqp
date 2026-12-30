@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use empqp_codegen_c::{
-    write_c99_files, CodegenIndexMode, CodegenOptions, GeneratedCode, OhddCodegenConfig, ScalarType,
+    write_c99_files, CodegenBoundaryPolicy, CodegenIndexMode, CodegenOptions, GeneratedCode,
+    OhddCodegenConfig, ScalarType,
 };
 use empqp_core::types::{
     ExplicitSolution, MpqpRaw, ProblemClass, SolveDiagnostics, SolveSettings, SolveStatus, R_MIN,
@@ -56,10 +57,14 @@ fn extra_c99_flags() -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn new_strict_c99_compile_cmd(scalar: ScalarType, opt_level: &str) -> Command {
+fn new_strict_c99_compile_cmd_with_storage(
+    scalar: ScalarType,
+    storage_scalar: ScalarType,
+    opt_level: &str,
+) -> Command {
     let mut cc = Command::new(c_compiler());
     // Apply optional CI/user flags before the mandatory strict baseline so EMPQP_C99_FLAGS
-    // can add checks without weakening -std=c99 -Wall -Wextra -Werror -Wpedantic.
+    // can add checks without weakening strict ISO C99 warnings.
     cc.args(extra_c99_flags());
     cc.args([
         "-std=c99",
@@ -68,14 +73,24 @@ fn new_strict_c99_compile_cmd(scalar: ScalarType, opt_level: &str) -> Command {
         "-Werror",
         "-Wpedantic",
         "-Wconversion",
+        "-Wsign-conversion",
         "-Wshadow",
+        "-Wfloat-equal",
+        "-Wcast-qual",
         "-Wstrict-prototypes",
+        "-Wmissing-prototypes",
+        "-Wundef",
+        "-Wvla",
         opt_level,
     ]);
-    if scalar == ScalarType::F32 {
+    if scalar == ScalarType::F32 || storage_scalar == ScalarType::F32 {
         cc.arg("-Wdouble-promotion");
     }
     cc
+}
+
+fn new_strict_c99_compile_cmd(scalar: ScalarType, opt_level: &str) -> Command {
+    new_strict_c99_compile_cmd_with_storage(scalar, scalar, opt_level)
 }
 
 fn cc_available() -> bool {
@@ -564,7 +579,8 @@ fn verify_c99_controller(
     max_z_tol: f64,
     interior_margin: f64,
 ) -> GeneratedCode {
-    let gen = write_c99_files(sol, opts, dir).expect("write_c99_files failed");
+    let gen = write_c99_files(sol, opts, dir)
+        .unwrap_or_else(|e| panic!("write_c99_files failed for {}: {e}", opts.prefix));
     let prefix = &opts.prefix;
     let upper = prefix.to_ascii_uppercase();
     let scalar = opts.scalar;
@@ -935,6 +951,7 @@ fn test_six_diverse_problems_strict_c99_parity() {
 
         // Mode 1: F64 full z*
         let opts_f64_full = CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
             .with_prefix(format!("{name}_f64_z"))
             .with_scalar(ScalarType::F64);
         verify_c99_controller(
@@ -949,6 +966,7 @@ fn test_six_diverse_problems_strict_c99_parity() {
 
         // Mode 2: F64 projected u0*
         let opts_f64_u0 = CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
             .with_prefix(format!("{name}_f64_u0"))
             .with_scalar(ScalarType::F64)
             .with_output_indices(u0_rows.clone());
@@ -956,12 +974,14 @@ fn test_six_diverse_problems_strict_c99_parity() {
 
         // Mode 3: F32 full z*
         let opts_f32_full = CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
             .with_prefix(format!("{name}_f32_z"))
             .with_scalar(ScalarType::F32);
         verify_c99_controller(&dir, &sol, &opts_f32_full, &queries, &eval_f32, 1e-4, 1e-3);
 
         // Mode 4: F32 projected u0*
         let opts_f32_u0 = CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
             .with_prefix(format!("{name}_f32_u0"))
             .with_scalar(ScalarType::F32)
             .with_output_indices(u0_rows.clone());
@@ -976,6 +996,7 @@ fn test_six_diverse_problems_strict_c99_parity() {
         r#"#include "dense_box_f64_z.h"
 #include "dense_box_f32_u0.h"
 
+int multi_tu_smoke(void);
 int multi_tu_smoke(void) {
     const double th64[DENSE_BOX_F64_Z_N_PARAMS] = { 0.0, 0.0, 0.0 };
     const float th32[DENSE_BOX_F32_U0_N_PARAMS] = { 0.0f, 0.0f, 0.0f };
@@ -1073,7 +1094,9 @@ fn test_six_diverse_problems_tondel_ohdd_strict_c99_parity() {
     let sol_db = solve_with_settings(&prob_dense_box(), &SolveSettings::default());
     write_c99_files(
         &sol_db,
-        &CodegenOptions::default().with_prefix("coex_bvh"),
+        &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_prefix("coex_bvh"),
         &dir,
     )
     .expect("write coex_bvh");
@@ -1085,6 +1108,7 @@ fn test_six_diverse_problems_tondel_ohdd_strict_c99_parity() {
 #include "dense_box_ohdd_f64_z.h"
 #include "dense_box_ohdd_f32_d4.h"
 
+int coex_smoke(void);
 int coex_smoke(void) {
     const double th64[COEX_BVH_N_PARAMS] = { 0.0, 0.0, 0.0 };
     const float th32[DENSE_BOX_OHDD_F32_D4_N_PARAMS] = { 0.0f, 0.0f, 0.0f };
@@ -1155,6 +1179,7 @@ fn test_c99_edge_cases() {
     write_c99_files(
         &sol_a,
         &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
             .with_prefix("edge_corner_f32")
             .with_scalar(ScalarType::F32),
         &dir,
@@ -1188,6 +1213,7 @@ fn test_c99_edge_cases() {
     write_c99_files(
         &sol_b,
         &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
             .with_prefix("edge_oblique_f32")
             .with_scalar(ScalarType::F32),
         &dir,
@@ -1221,6 +1247,7 @@ fn test_c99_edge_cases() {
     write_c99_files(
         &sol_f64,
         &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
             .with_prefix("edge_eft_f64")
             .with_scalar(ScalarType::F64),
         &dir,
@@ -1816,6 +1843,7 @@ fn test_codegen_pragma_guard_and_mixed_case_sig_prefix() {
     let gen = empqp_codegen_c::generate_c99(
         &sol,
         &CodegenOptions::default()
+            .with_index_mode(CodegenIndexMode::Bvh)
             .with_prefix("guard_ctrl")
             .with_scalar(ScalarType::F64),
     )
@@ -2096,6 +2124,7 @@ fn test_c99_extreme_float_and_structural_edges_with_sanitizers() {
                 let m_tag = match mode {
                     CodegenIndexMode::Bvh => "bvh",
                     CodegenIndexMode::TondelOhdd => "ohdd",
+                    CodegenIndexMode::FastBst => "fbst",
                 };
                 let prefix = format!("cg_{tag}_{s_tag}_{m_tag}");
                 let upper = prefix.to_ascii_uppercase();
@@ -2280,4 +2309,2549 @@ fn test_nm_and_size_parsers_cross_platform() {
         "Total                 1234\n",
     );
     assert_zero_static_ram_from_size(gnu_sysv, "ctrl");
+}
+
+/// Classic discrete double-integrator MPC (`x_{k+1} = [1 1; 0 1] x_k + [0.5; 1] u_k`, `|u_k| <= 1`).
+fn prob_double_integrator_mpc(
+    horizon: usize,
+    r_weight: f64,
+    theta_box: [f64; 2],
+    state_x2_lim: Option<f64>,
+) -> MpqpRaw {
+    let n = horizon;
+    let p = 2usize;
+    let mut sx = vec![0.0_f64; 2 * n * 2];
+    let mut su = vec![0.0_f64; 2 * n * n];
+    for k in 1..=n {
+        let kf = k as f64;
+        let row0 = 2 * (k - 1);
+        let row1 = row0 + 1;
+        sx[row0 * 2] = 1.0;
+        sx[row0 * 2 + 1] = kf;
+        sx[row1 * 2] = 0.0;
+        sx[row1 * 2 + 1] = 1.0;
+        for j in 0..k {
+            let d = (k - 1 - j) as f64;
+            su[row0 * n + j] = 0.5 + d;
+            su[row1 * n + j] = 1.0;
+        }
+    }
+    let mut h = vec![0.0_f64; n * n];
+    let mut f_th = vec![0.0_f64; n * p];
+    for r_row in 0..(2 * n) {
+        let q_w = if r_row >= 2 * (n - 1) { 2.0 } else { 1.0 };
+        for i in 0..n {
+            let sui = su[r_row * n + i];
+            for j in 0..n {
+                h[i * n + j] += q_w * sui * su[r_row * n + j];
+            }
+            for t in 0..p {
+                f_th[i * p + t] += q_w * sui * sx[r_row * p + t];
+            }
+        }
+    }
+    for i in 0..n {
+        h[i * n + i] += r_weight;
+    }
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    let mut b_th = Vec::new();
+    // |u_k| <= 1
+    for i in 0..n {
+        let mut r_pos = vec![0.0; n];
+        r_pos[i] = 1.0;
+        a.extend_from_slice(&r_pos);
+        b.push(1.0);
+        b_th.extend_from_slice(&[0.0, 0.0]);
+        let mut r_neg = vec![0.0; n];
+        r_neg[i] = -1.0;
+        a.extend_from_slice(&r_neg);
+        b.push(1.0);
+        b_th.extend_from_slice(&[0.0, 0.0]);
+    }
+    // Optional velocity constraint |x_{k,1}| <= state_x2_lim
+    if let Some(vlim) = state_x2_lim {
+        for k in 1..=n {
+            let row1 = 2 * (k - 1) + 1;
+            // S_u[row1] U <= vlim - S_x[row1] x0
+            a.extend_from_slice(&su[row1 * n..(row1 + 1) * n]);
+            b.push(vlim);
+            b_th.extend_from_slice(&[-sx[row1 * 2], -sx[row1 * 2 + 1]]);
+            // -S_u[row1] U <= vlim + S_x[row1] x0
+            for j in 0..n {
+                a.push(-su[row1 * n + j]);
+            }
+            b.push(vlim);
+            b_th.extend_from_slice(&[sx[row1 * 2], sx[row1 * 2 + 1]]);
+        }
+    }
+    let m = b.len();
+    MpqpRaw {
+        n,
+        m,
+        p,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0x03,
+        h,
+        f: vec![0.0; n],
+        f_th,
+        a,
+        b,
+        b_th,
+        thmin: vec![-theta_box[0], -theta_box[1]],
+        thmax: vec![theta_box[0], theta_box[1]],
+        ath: vec![],
+        bth: vec![],
+        eq: vec![],
+        meta_json: String::new(),
+    }
+}
+
+/// Compile and verify a `FastBst` controller (default inline OR table-driven) under strict C99 flags
+/// against `ExplicitEvaluator` on in-domain feasible queries, plus verify `_eval_fast`, `_eval`,
+/// `_eval_with_jacobian`, `_eval_region`, and out-of-domain extrapolation!
+fn verify_fast_bst_c99(
+    dir: &Path,
+    sol: &ExplicitSolution,
+    opts: &CodegenOptions,
+    queries_f64: &[f64],
+    eval_ref: &ExplicitEvaluator,
+    max_z_tol: f64,
+) -> GeneratedCode {
+    let gen = write_c99_files(sol, opts, dir)
+        .unwrap_or_else(|e| panic!("write_c99_files failed for {}: {e}", opts.prefix));
+    let prefix = &opts.prefix;
+    let upper = prefix.to_ascii_uppercase();
+    let scalar = opts.scalar;
+    let p = sol.p;
+    let n_out = gen.wcet.n_out;
+    let n_queries = queries_f64.len() / p;
+    let out_rows: Vec<usize> = opts
+        .output_indices
+        .clone()
+        .unwrap_or_else(|| (0..sol.n).collect());
+
+    let obj_path = dir.join(format!("{prefix}.o"));
+    let c_path = dir.join(format!("{prefix}.c"));
+    let out_compile = new_strict_c99_compile_cmd(scalar, "-O3")
+        .arg("-c")
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .output()
+        .expect("failed to run C compiler");
+    assert!(
+        out_compile.status.success(),
+        "strict C99 compile failed for {prefix} ({scalar:?}):\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_compile.stdout),
+        String::from_utf8_lossy(&out_compile.stderr)
+    );
+
+    if let Ok(sz_out) = Command::new("size").arg(&obj_path).output() {
+        if sz_out.status.success() {
+            assert_zero_static_ram_from_size(&String::from_utf8_lossy(&sz_out.stdout), prefix);
+        }
+    }
+
+    let q_path = dir.join(format!("{prefix}_queries.bin"));
+    let r_path = dir.join(format!("{prefix}_results.bin"));
+    let mut q_bytes = Vec::with_capacity(queries_f64.len() * scalar.size_bytes());
+    for &v in queries_f64 {
+        match scalar {
+            ScalarType::F64 => q_bytes.extend_from_slice(&v.to_le_bytes()),
+            ScalarType::F32 => q_bytes.extend_from_slice(&(v as f32).to_le_bytes()),
+        }
+    }
+    fs::write(&q_path, &q_bytes).unwrap();
+
+    let drv_c = dir.join(format!("{prefix}_driver.c"));
+    let drv_bin = dir.join(format!("{prefix}_driver"));
+    let scalar_c = scalar.c_type();
+    let drv_src = format!(
+        r#"#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include "{prefix}.h"
+
+int main(int argc, char **argv) {{
+    FILE *fq;
+    FILE *fr;
+    size_t n_queries;
+    {scalar_c} *queries;
+    size_t q;
+    {scalar_c} z_eval[{upper}_N_OUT];
+    {scalar_c} z_fast[{upper}_N_OUT];
+    {scalar_c} fz_tmp[{upper}_N_OUT * {upper}_N_PARAMS];
+    {scalar_c} th_dummy[{upper}_N_PARAMS];
+    uint32_t rid = 0U;
+    const {prefix}_meta_t *meta = {prefix}_get_meta();
+
+    if (argc != 4) {{ return 2; }}
+    n_queries = (size_t)strtoull(argv[1], NULL, 10);
+    if (meta->n_params != (uint32_t){upper}_N_PARAMS ||
+        meta->n_out != (uint32_t){upper}_N_OUT ||
+        meta->n_regions != (uint32_t){upper}_N_REGIONS) {{ return 3; }}
+    for (q = 0U; q < {upper}_N_PARAMS; ++q) {{ th_dummy[q] = ({scalar_c})0; }}
+    if ({prefix}_locate(NULL, &rid) != EMPQP_CG_ERR_NULL ||
+        {prefix}_locate(th_dummy, NULL) != EMPQP_CG_ERR_NULL ||
+        {prefix}_eval(NULL, z_eval, &rid) != EMPQP_CG_ERR_NULL ||
+        {prefix}_eval(th_dummy, NULL, &rid) != EMPQP_CG_ERR_NULL ||
+        {prefix}_eval_with_jacobian(NULL, z_eval, fz_tmp, &rid) != EMPQP_CG_ERR_NULL ||
+        {prefix}_eval_with_jacobian(th_dummy, NULL, fz_tmp, &rid) != EMPQP_CG_ERR_NULL ||
+        {prefix}_eval_with_jacobian(th_dummy, z_eval, NULL, &rid) != EMPQP_CG_ERR_NULL ||
+        {prefix}_eval_region(0U, NULL, z_eval) != EMPQP_CG_ERR_NULL ||
+        {prefix}_eval_region(0U, th_dummy, NULL) != EMPQP_CG_ERR_NULL ||
+        {prefix}_eval_region((uint32_t){upper}_N_REGIONS, th_dummy, z_eval) != EMPQP_CG_NOT_FOUND) {{
+        return 4;
+    }}
+
+    queries = ({scalar_c} *)malloc(n_queries * {upper}_N_PARAMS * sizeof({scalar_c}));
+    if (!queries) {{ return 5; }}
+    fq = fopen(argv[2], "rb");
+    if (!fq) {{ free(queries); return 6; }}
+    if (fread(queries, sizeof({scalar_c}), n_queries * {upper}_N_PARAMS, fq) != n_queries * {upper}_N_PARAMS) {{
+        fclose(fq); free(queries); return 7;
+    }}
+    fclose(fq);
+    fr = fopen(argv[3], "wb");
+    if (!fr) {{ free(queries); return 8; }}
+
+    for (q = 0U; q < n_queries; ++q) {{
+        const {scalar_c} *th = &queries[q * {upper}_N_PARAMS];
+        uint32_t r_out = {upper}_REGION_NONE;
+        int32_t st = (int32_t){prefix}_eval(th, z_eval, &r_out);
+        if (st == EMPQP_CG_OK || st == EMPQP_CG_EXTRAPOLATED) {{
+            size_t oi;
+            {prefix}_eval_fast(th, z_fast);
+            for (oi = 0U; oi < {upper}_N_OUT; ++oi) {{
+                if (z_fast[oi] != z_eval[oi]) {{
+                    fclose(fr); free(queries); return 9;
+                }}
+            }}
+            if (q < 64U) {{
+                uint32_t r_loc = {upper}_REGION_NONE;
+                uint32_t r_jac = {upper}_REGION_NONE;
+                {scalar_c} z_jac[{upper}_N_OUT];
+                int32_t st_loc = (int32_t){prefix}_locate(th, &r_loc);
+                int32_t st_jac = (int32_t){prefix}_eval_with_jacobian(th, z_jac, fz_tmp, &r_jac);
+                if (st_loc != st || r_loc != r_out || st_jac != st || r_jac != r_out) {{
+                    fclose(fr); free(queries); return 10;
+                }}
+                for (oi = 0U; oi < {upper}_N_OUT; ++oi) {{
+                    if (z_jac[oi] != z_eval[oi]) {{
+                        fclose(fr); free(queries); return 11;
+                    }}
+                }}
+            }}
+        }}
+        fwrite(&st, sizeof(int32_t), 1U, fr);
+        fwrite(&r_out, sizeof(uint32_t), 1U, fr);
+        fwrite(z_eval, sizeof({scalar_c}), {upper}_N_OUT, fr);
+    }}
+    fclose(fr);
+    free(queries);
+    return 0;
+}}
+"#
+    );
+    fs::write(&drv_c, drv_src).unwrap();
+
+    let link_out = Command::new(c_compiler())
+        .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O2"])
+        .arg(&drv_c)
+        .arg(&obj_path)
+        .arg("-o")
+        .arg(&drv_bin)
+        .output()
+        .expect("failed to link driver");
+    assert!(
+        link_out.status.success(),
+        "driver link failed for {prefix}:\n{}",
+        String::from_utf8_lossy(&link_out.stderr)
+    );
+
+    let run_out = Command::new(&drv_bin)
+        .arg(n_queries.to_string())
+        .arg(&q_path)
+        .arg(&r_path)
+        .output()
+        .expect("failed to run fast_bst driver");
+    assert!(
+        run_out.status.success(),
+        "FastBst driver exited with {:?} for {prefix}: {}",
+        run_out.status.code(),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    let raw_res = fs::read(&r_path).unwrap();
+    let rec_size = 4 + 4 + n_out * scalar.size_bytes();
+    assert_eq!(raw_res.len(), n_queries * rec_size);
+
+    let mut ws = OnlineWorkspace::default();
+    let mut z_rust = vec![0.0_f64; sol.n];
+    let mut max_err = 0.0_f64;
+    let mut hits_checked = 0usize;
+    let mut ood_extrap_ok = 0usize;
+    let resolved_bp = opts.effective_boundary_policy();
+
+    let mut worst_info = String::new();
+
+    for q in 0..n_queries {
+        let off = q * rec_size;
+        let c_status = i32::from_le_bytes(raw_res[off..off + 4].try_into().unwrap());
+        let mut z_c = vec![0.0_f64; n_out];
+        for i in 0..n_out {
+            let bo = off + 8 + i * scalar.size_bytes();
+            z_c[i] = match scalar {
+                ScalarType::F64 => f64::from_le_bytes(raw_res[bo..bo + 8].try_into().unwrap()),
+                ScalarType::F32 => {
+                    f32::from_le_bytes(raw_res[bo..bo + 4].try_into().unwrap()) as f64
+                }
+            };
+        }
+        let th_slice = &queries_f64[q * p..(q + 1) * p];
+        let th_eval: Vec<f64> = match scalar {
+            ScalarType::F64 => th_slice.to_vec(),
+            ScalarType::F32 => th_slice.iter().map(|&v| (v as f32) as f64).collect(),
+        };
+        let all_finite = th_eval.iter().all(|v| v.is_finite());
+        if !all_finite {
+            assert_eq!(
+                c_status, 2,
+                "{prefix}: non-finite query must return OUT_OF_DOMAIN"
+            );
+            assert!(z_c.iter().all(|&v| v == 0.0));
+            continue;
+        }
+        let rust_out = eval_ref.evaluate_into(&th_eval, &mut z_rust, &mut ws);
+        if rust_out.status == EvalStatus::HitExplicit {
+            assert!(
+                c_status == 0 || c_status == 4,
+                "{prefix}: expected OK/EXTRAPOLATED on feasible point, got {c_status}"
+            );
+            hits_checked += 1;
+            let mut q_err = 0.0_f64;
+            for (oi, &orig_row) in out_rows.iter().enumerate() {
+                q_err = q_err.max((z_c[oi] - z_rust[orig_row]).abs());
+            }
+            // For F32 FastBst (zero leaf halfspace check / zero dual-branch), compute normalized
+            // margin inside `r_rust`: points strictly outside F32 rounding band must always match!
+            let r_rust = rust_out.region_idx.unwrap();
+            let hs_s = sol.region_halfspace_offsets[r_rust] as usize;
+            let hs_e = sol.region_halfspace_offsets[r_rust + 1] as usize;
+            let mut max_v = f64::NEG_INFINITY;
+            for h in hs_s..hs_e {
+                let mut dot = 0.0_f64;
+                let mut n2 = 0.0_f64;
+                for j in 0..p {
+                    let s = if sol.theta_scale[j] > 0.0 {
+                        sol.theta_scale[j]
+                    } else {
+                        1.0
+                    };
+                    dot += sol.a_reg[h * p + j] * th_eval[j];
+                    let v = sol.a_reg[h * p + j] * s;
+                    n2 += v * v;
+                }
+                let nrm = n2.sqrt();
+                if nrm > 1e-30 {
+                    max_v = max_v.max((dot - sol.b_reg[h]) / nrm);
+                }
+            }
+            let f32_boundary_sliver = scalar == ScalarType::F32 && max_v > -1.0e-5;
+            if !f32_boundary_sliver && q_err > max_err {
+                max_err = q_err;
+                worst_info = format!(
+                    "q={q} r_rust={r_rust} max_v={max_v:.3e} wcet={{nr:{}, laws:{}, nodes:{}, depth:{}, inlined:{}}} z_c={z_c:?} z_rust={:?}",
+                    gen.wcet.n_regions,
+                    gen.wcet.fast_bst_n_unique_laws,
+                    gen.wcet.ohdd_n_internal,
+                    gen.wcet.ohdd_max_depth,
+                    gen.wcet.fast_bst_is_inlined,
+                    &z_rust[..out_rows.len().min(z_rust.len())]
+                );
+            }
+        } else if resolved_bp == CodegenBoundaryPolicy::Extrapolate {
+            // Outside domain: FastBst+Extrapolate MUST extrapolate cleanly and return OK (0)!
+            assert_eq!(
+                c_status, 0,
+                "{prefix}: FastBst+Extrapolate must return OK outside domain"
+            );
+            assert!(z_c.iter().all(|v| v.is_finite()));
+            ood_extrap_ok += 1;
+        }
+    }
+
+    assert!(
+        hits_checked > 100,
+        "{prefix}: too few hits ({hits_checked})"
+    );
+    if resolved_bp == CodegenBoundaryPolicy::Extrapolate {
+        assert!(ood_extrap_ok > 50, "{prefix}: expected OOD extrapolations");
+    }
+    assert!(
+        max_err <= max_z_tol,
+        "{prefix} ({scalar:?}): max ||z_c - z_rust||_inf = {max_err:.3e} > {max_z_tol:.3e} ({worst_info})"
+    );
+    gen
+}
+
+#[test]
+fn test_fast_bst_default_strict_c99_parity_inline_and_table() {
+    if !cc_available() {
+        eprintln!(
+            "SKIPPING FastBst C99 parity test: `{}` not found",
+            c_compiler()
+        );
+        return;
+    }
+
+    let cases: [(&str, MpqpRaw, Vec<usize>); 6] = [
+        ("dense_box", prob_dense_box(), vec![0, 1]),
+        ("poly_eq", prob_polyhedral_eq(), vec![0]),
+        ("pure_mplp", prob_pure_mplp(), vec![0, 2]),
+        ("aniso_off", prob_anisotropic_offset(), vec![0]),
+        ("mpc_10d", prob_10d_mpc(), vec![0, 1]),
+        ("multi_4d", prob_4d_multiregion(), vec![0]),
+    ];
+
+    let dir = make_temp_dir("fast_bst_six");
+    for (idx, (name, raw, u0_rows)) in cases.iter().enumerate() {
+        let sol = solve_with_settings(raw, &SolveSettings::default());
+        assert_eq!(sol.status, SolveStatus::Solved);
+        let queries = build_test_queries(&sol, 4_000, 0xFB57_0000 + idx as u64);
+        let eval_f64 = ExplicitEvaluator::new(sol.clone());
+        let mut eval_f32 = ExplicitEvaluator::new(sol.clone());
+        eval_f32.set_tolerance(empqp_codegen_c::DEFAULT_TOL_F32);
+
+        // 1. Default FastBst (inline F64, full z*)
+        let g_def = verify_fast_bst_c99(
+            &dir,
+            &sol,
+            &CodegenOptions::default().with_prefix(format!("fb_{name}_f64_in")),
+            &queries,
+            &eval_f64,
+            1e-9,
+        );
+        assert_eq!(g_def.wcet.index_mode, CodegenIndexMode::FastBst);
+
+        // 2. Forced table-driven FastBst (inline_node_limit = 0, F64 projected u0*)
+        let g_tbl = verify_fast_bst_c99(
+            &dir,
+            &sol,
+            &CodegenOptions::default()
+                .with_prefix(format!("fb_{name}_f64_tb"))
+                .with_output_indices(u0_rows.clone())
+                .with_inline_node_limit(0),
+            &queries,
+            &eval_f64,
+            1e-9,
+        );
+        assert!(!g_tbl.wcet.fast_bst_is_inlined);
+
+        // 3. FastBst F32 projected u0*
+        verify_fast_bst_c99(
+            &dir,
+            &sol,
+            &CodegenOptions::default()
+                .with_prefix(format!("fb_{name}_f32_u0"))
+                .with_scalar(ScalarType::F32)
+                .with_output_indices(u0_rows.clone()),
+            &queries,
+            &eval_f32,
+            2e-4,
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v101_boundary_policies_clip_mixed_precision_and_single_header() {
+    if !cc_available() {
+        eprintln!(
+            "SKIPPING v1.0.1 feature C99 test: `{}` not found",
+            c_compiler()
+        );
+        return;
+    }
+
+    let dir = make_temp_dir("v101_features");
+
+    // Problem: double integrator MPC N=5 (`theta in [-6, 6] x [-4, 4]`, `u0 in [-1, 1]`).
+    let raw_mpc = prob_double_integrator_mpc(5, 0.2, [6.0, 4.0], None);
+    let sol_mpc = solve_with_settings(&raw_mpc, &SolveSettings::default());
+    assert_eq!(sol_mpc.status, SolveStatus::Solved);
+
+    // Blocker-2 check: FastBst + Strict MUST fail closed during codegen validation!
+    assert!(matches!(
+        write_c99_files(
+            &sol_mpc,
+            &CodegenOptions::default()
+                .with_prefix("v_fb_strict")
+                .with_output_indices(vec![0])
+                .with_boundary_policy(CodegenBoundaryPolicy::Strict),
+            &dir,
+        ),
+        Err(empqp_codegen_c::CodegenError::InvalidOption(_))
+    ));
+
+    // 1. FastBst Extrapolate / ClampDomain + output_clip + clip_prune_saturated + mixed precision
+    //    + OHDD/BVH Extrapolate/ClampDomain/Strict/Mixed + Single-header for ALL 3 backends!
+    let specs: Vec<CodegenOptions> = vec![
+        CodegenOptions::default()
+            .with_prefix("v_fb_extrap")
+            .with_output_indices(vec![0])
+            .with_boundary_policy(CodegenBoundaryPolicy::Extrapolate),
+        CodegenOptions::default()
+            .with_prefix("v_fb_clamp")
+            .with_output_indices(vec![0])
+            .with_boundary_policy(CodegenBoundaryPolicy::ClampDomain),
+        CodegenOptions::default()
+            .with_prefix("v_fb_prune")
+            .with_output_indices(vec![0])
+            .with_output_clip(vec![-1.0], vec![1.0])
+            .with_clip_prune_saturated(true),
+        CodegenOptions::default()
+            .with_prefix("v_fb_mix")
+            .with_output_indices(vec![0])
+            .with_scalar(ScalarType::F64)
+            .with_storage_scalar(ScalarType::F32)
+            .with_inline_node_limit(0),
+        CodegenOptions::default()
+            .with_prefix("v_ohdd_extrap")
+            .with_index_mode(CodegenIndexMode::TondelOhdd)
+            .with_boundary_policy(CodegenBoundaryPolicy::Extrapolate)
+            .with_output_indices(vec![0])
+            .with_output_clip(vec![-1.0], vec![1.0]),
+        CodegenOptions::default()
+            .with_prefix("v_ohdd_clamp")
+            .with_index_mode(CodegenIndexMode::TondelOhdd)
+            .with_boundary_policy(CodegenBoundaryPolicy::ClampDomain)
+            .with_output_indices(vec![0]),
+        CodegenOptions::default()
+            .with_prefix("v_bvh_extrap")
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_boundary_policy(CodegenBoundaryPolicy::Extrapolate)
+            .with_output_indices(vec![0])
+            .with_output_clip(vec![-1.0], vec![1.0]),
+        CodegenOptions::default()
+            .with_prefix("v_bvh_clamp")
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_boundary_policy(CodegenBoundaryPolicy::ClampDomain)
+            .with_output_indices(vec![0]),
+        CodegenOptions::default()
+            .with_prefix("v_ohdd_mix")
+            .with_index_mode(CodegenIndexMode::TondelOhdd)
+            .with_scalar(ScalarType::F64)
+            .with_storage_scalar(ScalarType::F32)
+            .with_output_indices(vec![0]),
+        CodegenOptions::default()
+            .with_prefix("v_bvh_mix")
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_scalar(ScalarType::F64)
+            .with_storage_scalar(ScalarType::F32)
+            .with_output_indices(vec![0]),
+        CodegenOptions::default()
+            .with_prefix("v_ohdd_tclip")
+            .with_index_mode(CodegenIndexMode::TondelOhdd)
+            .with_output_indices(vec![0])
+            .with_output_clip(vec![-0.2], vec![0.2]),
+        CodegenOptions::default()
+            .with_prefix("v_bvh_tclip")
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_output_indices(vec![0])
+            .with_output_clip(vec![-0.2], vec![0.2]),
+        CodegenOptions::default()
+            .with_prefix("v_sh_ctrl")
+            .with_output_indices(vec![0])
+            .with_single_header(true),
+        CodegenOptions::default()
+            .with_prefix("v_sh_ohdd")
+            .with_index_mode(CodegenIndexMode::TondelOhdd)
+            .with_output_indices(vec![0])
+            .with_single_header(true),
+        CodegenOptions::default()
+            .with_prefix("v_sh_bvh")
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_output_indices(vec![0])
+            .with_single_header(true),
+    ];
+
+    let mut objs = Vec::new();
+    for opts in &specs {
+        let gen = write_c99_files(&sol_mpc, opts, &dir)
+            .unwrap_or_else(|e| panic!("codegen failed for {}: {e}", opts.prefix));
+        if opts.prefix == "v_fb_prune" {
+            assert!(gen.wcet.fast_bst_pruned_saturated >= 2);
+        }
+        let c_p = dir.join(format!("{}.c", opts.prefix));
+        let o_p = dir.join(format!("{}.o", opts.prefix));
+        let out = new_strict_c99_compile_cmd_with_storage(
+            opts.scalar,
+            opts.effective_storage_scalar(),
+            "-O3",
+        )
+        .arg("-c")
+        .arg(&c_p)
+        .arg("-o")
+        .arg(&o_p)
+        .output()
+        .expect("compile failed");
+        assert!(
+            out.status.success(),
+            "strict C99 compile failed for {}:\n{}",
+            opts.prefix,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        objs.push(o_p);
+    }
+
+    // Extra edge-case controllers:
+    // (a) Infeasible-hole MPC (tight velocity constraint `|v_k| <= 2.0` inside `[-6, 6] x [-4, 4]`):
+    //     at `theta = (0.0, 3.5)`, `v_1 = 3.5 + u_0 >= 2.5 > 2.0` -> strictly inside `[dom_lo, dom_hi]`
+    //     YET strictly inside the infeasible hole!
+    let raw_hole = prob_double_integrator_mpc(5, 0.2, [6.0, 4.0], Some(2.0));
+    let sol_hole = solve_with_settings(&raw_hole, &SolveSettings::default());
+    assert_eq!(sol_hole.status, SolveStatus::Solved);
+    {
+        let th_hole_check = [0.0_f64, 3.5_f64];
+        for j in 0..2 {
+            assert!(
+                th_hole_check[j] > sol_hole.theta_center[j] - sol_hole.theta_scale[j]
+                    && th_hole_check[j] < sol_hole.theta_center[j] + sol_hole.theta_scale[j],
+                "hole probe dim {j} must lie inside domain box (center={}, scale={})",
+                sol_hole.theta_center[j],
+                sol_hole.theta_scale[j]
+            );
+        }
+        let eval_hole = ExplicitEvaluator::new(sol_hole.clone());
+        let mut ws_h = OnlineWorkspace::default();
+        let mut zh = vec![0.0; sol_hole.n];
+        let st_h = eval_hole.evaluate_into(&th_hole_check, &mut zh, &mut ws_h);
+        assert_ne!(
+            st_h.status,
+            EvalStatus::HitExplicit,
+            "hole probe must lie outside feasible explicit regions"
+        );
+    }
+    let hole_specs = [
+        CodegenOptions::default()
+            .with_prefix("v_hole_oh_s")
+            .with_index_mode(CodegenIndexMode::TondelOhdd)
+            .with_boundary_policy(CodegenBoundaryPolicy::Strict)
+            .with_output_indices(vec![0]),
+        CodegenOptions::default()
+            .with_prefix("v_hole_bv_s")
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_boundary_policy(CodegenBoundaryPolicy::Strict)
+            .with_output_indices(vec![0]),
+        CodegenOptions::default()
+            .with_prefix("v_hole_oh_e")
+            .with_index_mode(CodegenIndexMode::TondelOhdd)
+            .with_boundary_policy(CodegenBoundaryPolicy::Extrapolate)
+            .with_output_indices(vec![0]),
+        CodegenOptions::default()
+            .with_prefix("v_hole_bv_e")
+            .with_index_mode(CodegenIndexMode::Bvh)
+            .with_boundary_policy(CodegenBoundaryPolicy::Extrapolate)
+            .with_output_indices(vec![0]),
+    ];
+    for opts in &hole_specs {
+        write_c99_files(&sol_hole, opts, &dir).unwrap();
+        let c_p = dir.join(format!("{}.c", opts.prefix));
+        let o_p = dir.join(format!("{}.o", opts.prefix));
+        let out = new_strict_c99_compile_cmd(opts.scalar, "-O3")
+            .arg("-c")
+            .arg(&c_p)
+            .arg("-o")
+            .arg(&o_p)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "compile failed for {}:\n{}",
+            opts.prefix,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        objs.push(o_p);
+    }
+
+    // (b) `n_out > 16` (`n_out = 20`) with bitmasked `output_clip` (tests `emit_clip_helper` >16 path + `_eval_with_jacobian`!).
+    let raw_mpc20 = prob_double_integrator_mpc(20, 0.2, [4.0, 3.0], None);
+    let sol_mpc20 = solve_with_settings(&raw_mpc20, &SolveSettings::default());
+    assert_eq!(sol_mpc20.status, SolveStatus::Solved);
+    let opts_out20 = CodegenOptions::default()
+        .with_prefix("v_out20_clip")
+        .with_output_clip(vec![-0.5; 20], vec![0.5; 20]);
+    write_c99_files(&sol_mpc20, &opts_out20, &dir).unwrap();
+    let out20_o = dir.join("v_out20_clip.o");
+    let c20 = new_strict_c99_compile_cmd(ScalarType::F64, "-O3")
+        .arg("-c")
+        .arg(dir.join("v_out20_clip.c"))
+        .arg("-o")
+        .arg(&out20_o)
+        .output()
+        .unwrap();
+    assert!(
+        c20.status.success(),
+        "v_out20_clip compile failed:\n{}",
+        String::from_utf8_lossy(&c20.stderr)
+    );
+    objs.push(out20_o);
+
+    // (c) `n_regions == 1` AND `p == 1` FastBst (both inline and table modes!).
+    let sol_1r_1d = ExplicitSolution {
+        status: SolveStatus::Solved,
+        problem_class: ProblemClass::StrictConvexQp,
+        n: 1,
+        m: 2,
+        p: 1,
+        min_norm_radius: R_MIN,
+        theta_center: vec![0.0],
+        theta_scale: vec![2.0],
+        n_regions: 1,
+        region_halfspace_offsets: vec![0, 2],
+        a_reg: vec![1.0, -1.0],
+        b_reg: vec![2.0, 2.0],
+        cheb_centers: vec![0.0],
+        cheb_radii_norm: vec![1.0],
+        region_flags: vec![0],
+        active_offsets: vec![0, 0],
+        active_indices: vec![],
+        f_z: vec![-2.5],
+        g_z: vec![0.25],
+        aux: None,
+        diagnostics: SolveDiagnostics::default(),
+    };
+    for (pfx, lim) in [("v_1r1d_in", 128usize), ("v_1r1d_tb", 0usize)] {
+        let opts_1 = CodegenOptions::default()
+            .with_prefix(pfx)
+            .with_inline_node_limit(lim)
+            .with_boundary_policy(CodegenBoundaryPolicy::ClampDomain)
+            .with_output_clip(vec![-1.0], vec![1.0]);
+        write_c99_files(&sol_1r_1d, &opts_1, &dir).unwrap();
+        let o_p = dir.join(format!("{pfx}.o"));
+        let out = new_strict_c99_compile_cmd(ScalarType::F64, "-O3")
+            .arg("-c")
+            .arg(dir.join(format!("{pfx}.c")))
+            .arg("-o")
+            .arg(&o_p)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{pfx} compile failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        objs.push(o_p);
+    }
+
+    // Main C99 driver verifying runtime semantics of every v1.0.1 feature + Jacobian zeroing + linking!
+    let drv_c = dir.join("v101_driver.c");
+    let drv_bin = dir.join("v101_driver");
+    fs::write(
+        &drv_c,
+        r#"#include <math.h>
+#include <stdio.h>
+#include "v_fb_extrap.h"
+#include "v_fb_clamp.h"
+#include "v_fb_prune.h"
+#include "v_fb_mix.h"
+#include "v_ohdd_extrap.h"
+#include "v_ohdd_clamp.h"
+#include "v_bvh_extrap.h"
+#include "v_bvh_clamp.h"
+#include "v_ohdd_mix.h"
+#include "v_bvh_mix.h"
+#include "v_ohdd_tclip.h"
+#include "v_bvh_tclip.h"
+#include "v_sh_ctrl.h"
+#include "v_sh_ohdd.h"
+#include "v_sh_bvh.h"
+#include "v_hole_oh_s.h"
+#include "v_hole_bv_s.h"
+#include "v_hole_oh_e.h"
+#include "v_hole_bv_e.h"
+#include "v_out20_clip.h"
+#include "v_1r1d_in.h"
+#include "v_1r1d_tb.h"
+
+int main(void) {
+    /* In-domain point near origin (unsaturated), saturated point, partially clamped point, and OOD point. */
+    const double th_in[2]  = { 0.4, -0.3 };
+    const double th_sat[2] = { 5.0, 3.0 };
+    const double th_ood[2] = { 12.0, 7.0 };
+    const double th_part_clamp[2] = { 12.0, -0.3 }; /* dim 0 clamped, dim 1 unclamped! */
+    const double th_clamped[2] = { 6.0, 4.0 };
+    const double th_hole[2] = { 0.0, 3.5 }; /* strictly inside domain box, strictly inside infeasible hole! */
+    double z0[1], z1[1], z2[1], z3[1];
+    double fz0[2], fz1[2], fz2[2];
+    uint32_t rid = 0U;
+
+    /* 1. In-domain parity across FastBst, pruned FastBst, mixed F32-store, OHDD, BVH, single-header. */
+    if (v_fb_extrap_eval(th_in, z0, &rid) != EMPQP_CG_OK) return 10;
+    if (v_fb_prune_eval(th_in, z1, &rid) != EMPQP_CG_OK) return 11;
+    if (fabs(z0[0] - z1[0]) > 1e-10) return 12;
+    if (v_fb_mix_eval(th_in, z2, &rid) != EMPQP_CG_OK) return 13;
+    if (fabs(z0[0] - z2[0]) > 1e-5) return 14;
+    if (v_ohdd_mix_eval(th_in, z2, &rid) != EMPQP_CG_OK) return 15;
+    if (fabs(z0[0] - z2[0]) > 1e-5) return 16;
+    if (v_bvh_mix_eval(th_in, z2, &rid) != EMPQP_CG_OK) return 17;
+    if (fabs(z0[0] - z2[0]) > 1e-5) return 18;
+    if (v_sh_ctrl_eval(th_in, z3, &rid) != EMPQP_CG_OK) return 19;
+    if (fabs(z0[0] - z3[0]) > 1e-12) return 20;
+    if (v_sh_ohdd_eval(th_in, z3, &rid) != EMPQP_CG_OK || fabs(z0[0] - z3[0]) > 1e-12) return 201;
+    if (v_sh_bvh_eval(th_in, z3, &rid) != EMPQP_CG_OK || fabs(z0[0] - z3[0]) > 1e-12) return 202;
+
+    /* 2. Saturated point: pruned FastBst with clip [-1, 1] matches unpruned AND zeroes Jacobian! */
+    if (v_fb_extrap_eval_with_jacobian(th_sat, z0, fz0, &rid) != EMPQP_CG_OK) return 21;
+    if (v_fb_prune_eval_with_jacobian(th_sat, z1, fz1, &rid) != EMPQP_CG_OK) return 22;
+    if (fabs(z0[0] - z1[0]) > 1e-9 || fabs(z1[0] - (-1.0)) > 1e-9) return 23;
+    if (fz1[0] != 0.0 || fz1[1] != 0.0) return 24; /* Major-3: saturated row Jacobian MUST be 0! */
+
+    /* Unsaturated point Jacobian parity between unpruned & pruned FastBst, OHDD, BVH! */
+    if (v_fb_extrap_eval_with_jacobian(th_in, z0, fz0, &rid) != EMPQP_CG_OK) return 25;
+    if (v_fb_prune_eval_with_jacobian(th_in, z1, fz1, &rid) != EMPQP_CG_OK) return 26;
+    if (fabs(fz0[0] - fz1[0]) > 1e-10 || fabs(fz0[1] - fz1[1]) > 1e-10) return 27;
+    if (fabs(fz0[0]) < 1e-3) return 28; /* non-trivial slope inside unsaturated region */
+
+    /* 3. Out-of-domain: Extrapolate & ClampDomain produce continuous control; ClampDomain zeroes clamped Jacobian cols! */
+    if (v_fb_extrap_eval(th_ood, z0, &rid) != EMPQP_CG_OK || fabs(z0[0] - (-1.0)) > 1e-9) return 31;
+    if (v_fb_clamp_eval_with_jacobian(th_ood, z1, fz1, &rid) != EMPQP_CG_EXTRAPOLATED) return 32;
+    if (fz1[0] != 0.0 || fz1[1] != 0.0) return 321;
+    if (v_fb_extrap_eval(th_clamped, z2, &rid) != EMPQP_CG_OK) return 33;
+    if (fabs(z1[0] - z2[0]) > 1e-12) return 34;
+
+    /* Partial clamp (dim 0 clamped, dim 1 unclamped) on FastBst, OHDD, BVH! */
+    if (v_fb_clamp_eval_with_jacobian(th_part_clamp, z1, fz1, &rid) != EMPQP_CG_EXTRAPOLATED) return 35;
+    if (fz1[0] != 0.0) return 351;
+    if (v_ohdd_clamp_eval_with_jacobian(th_part_clamp, z2, fz2, &rid) != EMPQP_CG_EXTRAPOLATED) return 36;
+    if (fz2[0] != 0.0) return 361;
+    if (v_bvh_clamp_eval_with_jacobian(th_part_clamp, z2, fz2, &rid) != EMPQP_CG_EXTRAPOLATED) return 37;
+    if (fz2[0] != 0.0) return 371;
+
+    /* 4. OHDD & BVH Extrapolate and ClampDomain on OOD query (+ tight output_clip Jacobian zeroing)! */
+    if (v_ohdd_extrap_eval_with_jacobian(th_ood, z0, fz0, &rid) != EMPQP_CG_EXTRAPOLATED || fabs(z0[0] - (-1.0)) > 1e-9) return 41;
+    if (fabs(fz0[0]) > 1e-12 || fabs(fz0[1]) > 1e-12) return 411;
+    if (v_ohdd_clamp_eval(th_in, z0, &rid) != EMPQP_CG_OK) return 42;
+    if (v_ohdd_clamp_eval(th_ood, z1, &rid) != EMPQP_CG_EXTRAPOLATED || fabs(z1[0] - z2[0]) > 1e-12) return 43;
+
+    if (v_bvh_extrap_eval_with_jacobian(th_ood, z0, fz0, &rid) != EMPQP_CG_EXTRAPOLATED || fabs(z0[0] - (-1.0)) > 1e-9) return 51;
+    if (fabs(fz0[0]) > 1e-12 || fabs(fz0[1]) > 1e-12) return 511;
+    if (v_bvh_clamp_eval(th_in, z0, &rid) != EMPQP_CG_OK) return 52;
+    if (v_bvh_clamp_eval(th_ood, z1, &rid) != EMPQP_CG_EXTRAPOLATED || fabs(z1[0] - z2[0]) > 1e-12) return 53;
+
+    /* Tight output_clip [-0.2, 0.2] on unsaturated region (`th_mid = {0.6, 0.2}`):
+       raw output < -0.2 with large non-zero raw Jacobian => clipped output MUST be -0.2 and Jacobian bit-exact 0.0! */
+    {
+        const double th_mid[2] = { 0.6, 0.2 };
+        if (v_fb_extrap_eval_with_jacobian(th_mid, z0, fz0, &rid) != EMPQP_CG_OK) return 531;
+        if (!(z0[0] < -0.25 && fabs(fz0[0]) > 0.1)) return 532;
+        if (v_ohdd_tclip_eval_with_jacobian(th_mid, z1, fz1, &rid) != EMPQP_CG_OK) return 533;
+        if (fabs(z1[0] - (-0.2)) > 1e-12 || fz1[0] != 0.0 || fz1[1] != 0.0) return 534;
+        if (v_bvh_tclip_eval_with_jacobian(th_mid, z2, fz2, &rid) != EMPQP_CG_OK) return 535;
+        if (fabs(z2[0] - (-0.2)) > 1e-12 || fz2[0] != 0.0 || fz2[1] != 0.0) return 536;
+    }
+
+    /* 5. Infeasible hole inside parameter box: OHDD/BVH Strict MUST return EMPQP_CG_NOT_FOUND; Extrapolate extrapolates! */
+    if (v_hole_oh_s_eval(th_hole, z0, &rid) != EMPQP_CG_NOT_FOUND || z0[0] != 0.0) return 54;
+    if (v_hole_bv_s_eval(th_hole, z0, &rid) != EMPQP_CG_NOT_FOUND || z0[0] != 0.0) return 55;
+    if (v_hole_oh_e_eval(th_hole, z0, &rid) != EMPQP_CG_EXTRAPOLATED) return 56;
+    if (v_hole_bv_e_eval(th_hole, z0, &rid) != EMPQP_CG_EXTRAPOLATED) return 57;
+
+    /* 6. Lightweight `_locate` on FastBst (both inline and table) + `_eval_region` on all original regions! */
+    if (v_fb_extrap_locate(th_in, &rid) != EMPQP_CG_OK || rid >= (uint32_t)V_FB_EXTRAP_N_REGIONS) return 58;
+    if (v_fb_mix_locate(th_in, &rid) != EMPQP_CG_OK || rid >= (uint32_t)V_FB_MIX_N_REGIONS) return 59;
+    for (rid = 0U; rid < (uint32_t)V_FB_PRUNE_N_REGIONS; ++rid) {
+        if (v_fb_prune_eval_region(rid, th_in, z0) != EMPQP_CG_OK) return 60;
+        if (z0[0] < -1.0 || z0[0] > 1.0) return 61;
+    }
+
+    /* 7. `n_out = 20 > 16` bitmasked output_clip + Jacobian zeroing! */
+    {
+        double z20[20], fz20[40];
+        size_t i;
+        if (v_out20_clip_eval_with_jacobian(th_sat, z20, fz20, &rid) != EMPQP_CG_OK) return 70;
+        for (i = 0U; i < 20U; ++i) {
+            if (z20[i] < -0.5 - 1e-12 || z20[i] > 0.5 + 1e-12) return 71;
+        }
+        /* Output 0 is strongly saturated (-1.0 clipped to -0.5) => Jacobian row 0 MUST be 0! */
+        if (fabs(z20[0] - (-0.5)) > 1e-12 || fz20[0] != 0.0 || fz20[1] != 0.0) return 72;
+    }
+
+    /* 8. `n_regions == 1`, `p == 1` FastBst (inline & table): unclamped/unclipped, clipped, and clamped! */
+    {
+        const double x_lin[1] = { 0.1 };  /* raw = 0.0 -> unclipped, fz = -2.5 */
+        const double x_sat[1] = { 1.0 };  /* raw = -2.25 -> clipped to -1.0, fz = 0.0 */
+        const double x_ood[1] = { 5.0 };  /* clamped to 2.0 -> raw = -4.75 -> clipped -1.0, fz = 0.0, EXTRAPOLATED */
+        double za[1], zb[1], fa[1], fb[1];
+        if (v_1r1d_in_eval_with_jacobian(x_lin, za, fa, &rid) != EMPQP_CG_OK) return 80;
+        if (v_1r1d_tb_eval_with_jacobian(x_lin, zb, fb, &rid) != EMPQP_CG_OK) return 81;
+        if (fabs(za[0] - 0.0) > 1e-12 || fabs(fa[0] - (-2.5)) > 1e-12) return 82;
+        if (fabs(za[0] - zb[0]) > 1e-12 || fabs(fa[0] - fb[0]) > 1e-12) return 83;
+        if (v_1r1d_in_eval_with_jacobian(x_sat, za, fa, &rid) != EMPQP_CG_OK) return 84;
+        if (fabs(za[0] - (-1.0)) > 1e-12 || fa[0] != 0.0) return 85;
+        if (v_1r1d_tb_eval_with_jacobian(x_ood, zb, fb, &rid) != EMPQP_CG_EXTRAPOLATED) return 86;
+        if (fabs(zb[0] - (-1.0)) > 1e-12 || fb[0] != 0.0) return 87;
+        if (v_1r1d_in_locate(x_lin, &rid) != EMPQP_CG_OK || rid != 0U) return 88;
+        if (v_1r1d_tb_locate(x_ood, &rid) != EMPQP_CG_EXTRAPOLATED || rid != 0U) return 89;
+    }
+
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let mut link = Command::new(c_compiler());
+    link.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O2"])
+        .arg(&drv_c);
+    for o in &objs {
+        link.arg(o);
+    }
+    let link_out = link
+        .arg("-o")
+        .arg(&drv_bin)
+        .output()
+        .expect("link v101_driver");
+    assert!(
+        link_out.status.success(),
+        "v101_driver link failed:\n{}",
+        String::from_utf8_lossy(&link_out.stderr)
+    );
+    let run_out = Command::new(&drv_bin).output().expect("run v101_driver");
+    assert!(
+        run_out.status.success(),
+        "v101_driver failed (code {:?}): {}",
+        run_out.status.code(),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    // 6. Standalone single-header test in an isolated directory containing ONLY the `.h` files
+    //    (two C99 TUs: one with #define <UPPER>_IMPLEMENTATION, one plain #include).
+    let iso_dir = dir.join("single_header_only");
+    fs::create_dir_all(&iso_dir).unwrap();
+    for sh_pfx in ["v_sh_ctrl", "v_sh_ohdd", "v_sh_bvh"] {
+        fs::copy(
+            dir.join(format!("{sh_pfx}.h")),
+            iso_dir.join(format!("{sh_pfx}.h")),
+        )
+        .unwrap();
+    }
+    fs::write(
+        iso_dir.join("tu_impl.c"),
+        "#define V_SH_CTRL_IMPLEMENTATION\n#include \"v_sh_ctrl.h\"\n#define V_SH_OHDD_IMPLEMENTATION\n#include \"v_sh_ohdd.h\"\n#define V_SH_BVH_IMPLEMENTATION\n#include \"v_sh_bvh.h\"\n",
+    )
+    .unwrap();
+    fs::write(
+        iso_dir.join("tu_main.c"),
+        r#"#include "v_sh_ctrl.h"
+#include "v_sh_ohdd.h"
+#include "v_sh_bvh.h"
+int main(void) {
+    const double th[2] = { 0.3, -0.2 };
+    double z[1] = { 0.0 };
+    v_sh_ctrl_eval_fast(th, z);
+    if (v_sh_ctrl_eval(th, z, NULL) != EMPQP_CG_OK) return 1;
+    if (v_sh_ohdd_eval(th, z, NULL) != EMPQP_CG_OK) return 2;
+    if (v_sh_bvh_eval(th, z, NULL) != EMPQP_CG_OK) return 3;
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let sh_bin = iso_dir.join("sh_bin");
+    let sh_out = new_strict_c99_compile_cmd(ScalarType::F64, "-O3")
+        .arg(iso_dir.join("tu_impl.c"))
+        .arg(iso_dir.join("tu_main.c"))
+        .arg("-o")
+        .arg(&sh_bin)
+        .output()
+        .expect("single-header C99 compile");
+    assert!(
+        sh_out.status.success(),
+        "standalone single-header C99 compile failed:\n{}",
+        String::from_utf8_lossy(&sh_out.stderr)
+    );
+    assert!(Command::new(&sh_bin).output().unwrap().status.success());
+
+    // 7. Standalone single-header C++17 compilation & runtime test for ALL THREE backends!
+    let cc_path = PathBuf::from(c_compiler());
+    let gxx = cc_path
+        .parent()
+        .map(|p| p.join(if cfg!(windows) { "g++.exe" } else { "g++" }))
+        .filter(|p| p.exists());
+    if let Some(gxx_path) = gxx {
+        let cpp_src = iso_dir.join("tu_cpp.cpp");
+        let cpp_bin = iso_dir.join("sh_cpp_bin");
+        fs::write(
+            &cpp_src,
+            r#"#define V_SH_CTRL_IMPLEMENTATION
+#include "v_sh_ctrl.h"
+#define V_SH_OHDD_IMPLEMENTATION
+#include "v_sh_ohdd.h"
+#define V_SH_BVH_IMPLEMENTATION
+#include "v_sh_bvh.h"
+int main() {
+    const double th[2] = { 0.3, -0.2 };
+    double z[1] = { 0.0 };
+    v_sh_ctrl_eval_fast(th, z);
+    if (v_sh_ctrl_eval(th, z, nullptr) != EMPQP_CG_OK) return 1;
+    if (v_sh_ohdd_eval(th, z, nullptr) != EMPQP_CG_OK) return 2;
+    if (v_sh_bvh_eval(th, z, nullptr) != EMPQP_CG_OK) return 3;
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let cpp_out = Command::new(&gxx_path)
+            .args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O3"])
+            .arg(&cpp_src)
+            .arg("-o")
+            .arg(&cpp_bin)
+            .output()
+            .expect("g++ single-header compile");
+        assert!(
+            cpp_out.status.success(),
+            "standalone single-header C++17 compile failed:\n{}",
+            String::from_utf8_lossy(&cpp_out.stderr)
+        );
+        assert!(Command::new(&cpp_bin).output().unwrap().status.success());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Extract `(plane_id, ch0, ch1)` triples from `s_<pfx>_fbst_nodes[...] = { ... };` in table C99
+/// source so PDAQP's `pd_hp_list[]` and `pd_children[]` are emitted directly as immutable
+/// `static const` `.rodata` arrays (fair apples-to-apples comparison with zero `.bss` / `init()`).
+fn parse_fbst_nodes_from_c(source_c: &str, prefix: &str) -> Vec<(u32, u32, u32)> {
+    let needle = format!("s_{prefix}_fbst_nodes[");
+    let Some(start_pos) = source_c.find(&needle) else {
+        return Vec::new();
+    };
+    let rest = &source_c[start_pos..];
+    let brace_start = rest
+        .find('{')
+        .expect("missing opening brace for fbst_nodes");
+    let end_pos = rest[brace_start..]
+        .find("};")
+        .expect("missing closing brace for fbst_nodes");
+    let body = &rest[brace_start + 1..brace_start + end_pos];
+    let mut nums: Vec<u32> = Vec::new();
+    let mut cur = String::new();
+    for ch in body.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            nums.push(cur.parse::<u32>().unwrap());
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        nums.push(cur.parse::<u32>().unwrap());
+    }
+    assert_eq!(nums.len() % 3, 0, "malformed fbst_nodes entries");
+    nums.as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&[a, b, c]| (a, b, c))
+        .collect()
+}
+
+/// Fair GCC `-O3` head-to-head benchmark comparing `empqp-codegen-c` `FastBst` (inline Mode A AND
+/// table Mode B) vs a verbatim `.rodata` PDAQP (`ParametricDAQP.jl/src/src/codegen.jl`) C99 kernel
+/// across both feasible-domain uniform sampling and full parameter-box uniform sampling!
+///
+/// Run explicitly via:
+/// `cargo test -p empqp-codegen-c --release --test c99_parity test_benchmark_fast_bst_vs_pdaqp_double_integrator_mpc -- --ignored --nocapture`
+#[test]
+#[ignore = "explicit head-to-head GCC -O3 benchmark vs PDAQP; run with -- --ignored --nocapture"]
+fn test_benchmark_fast_bst_vs_pdaqp_double_integrator_mpc() {
+    if !cc_available() {
+        eprintln!("SKIPPING PDAQP benchmark: `{}` not found", c_compiler());
+        return;
+    }
+
+    let dir = make_temp_dir("bench_vs_pdaqp");
+
+    let horizons = [4usize, 5, 6, 10];
+    let header_row = "Case        | n_reg | n_laws | n_nodes | depth | inlined | FastBst(ns) | FastBstTbl(ns) | PDAQP(ns) | Speedup(Inl) | Speedup(Tbl) | FastBst Flash(B) | PDAQP Flash(B)";
+    let mut feas_lines = vec![header_row.to_string()];
+    let mut box_lines = vec![header_row.to_string()];
+
+    // Benchmark cases: Double-Integrator MPC N=4,5,6,10 (u0), N=10 full z* (85 laws), and 4D coupled QP!
+    let mut bench_cases: Vec<(String, ExplicitSolution, Option<Vec<usize>>)> = Vec::new();
+    for &n_h in &horizons {
+        let raw = prob_double_integrator_mpc(n_h, 0.15, [6.0, 4.0], Some(3.5));
+        let sol = solve_with_settings(&raw, &SolveSettings::default());
+        assert_eq!(sol.status, SolveStatus::Solved);
+        bench_cases.push((format!("DI_N{n_h}_u0"), sol.clone(), Some(vec![0])));
+        if n_h == 10 {
+            bench_cases.push(("DI_N10_full".to_string(), sol, None));
+        }
+    }
+    let sol_4d = solve_with_settings(&prob_4d_multiregion(), &SolveSettings::default());
+    assert_eq!(sol_4d.status, SolveStatus::Solved);
+    bench_cases.push(("QP_4D_u0".to_string(), sol_4d, Some(vec![0])));
+
+    const N_PTS: usize = 4096;
+
+    for (c_idx, (label, sol, out_idx)) in bench_cases.iter().enumerate() {
+        let p_dim = sol.p;
+        let pfx_in = format!("bm_{c_idx}_in");
+        let pfx_tb = format!("bm_{c_idx}_tb");
+        let pfx_pdsrc = format!("bm_{c_idx}_pdsrc");
+        let pfx_pd = format!("bm_{c_idx}_pdaqp");
+
+        let mut opts_in = CodegenOptions::default().with_prefix(&pfx_in);
+        let mut opts_tb = CodegenOptions::default()
+            .with_prefix(&pfx_tb)
+            .with_inline_node_limit(0);
+        let mut opts_pdsrc = CodegenOptions::default()
+            .with_prefix(&pfx_pdsrc)
+            .with_inline_node_limit(0);
+        if let Some(ref oi) = out_idx {
+            opts_in = opts_in.with_output_indices(oi.clone());
+            opts_tb = opts_tb.with_output_indices(oi.clone());
+            opts_pdsrc = opts_pdsrc.with_output_indices(oi.clone());
+        }
+        let gen_in = write_c99_files(sol, &opts_in, &dir).unwrap();
+        let gen_tb = write_c99_files(sol, &opts_tb, &dir).unwrap();
+        let gen_pdsrc = write_c99_files(sol, &opts_pdsrc, &dir).unwrap();
+
+        let pd_nodes = parse_fbst_nodes_from_c(&gen_pdsrc.source_c, &pfx_pdsrc);
+        let mut hp_list_s = String::new();
+        let mut children_s = String::new();
+        for (i, &(pid, ch0, ch1)) in pd_nodes.iter().enumerate() {
+            if i > 0 {
+                hp_list_s.push_str(", ");
+                children_s.push_str(", ");
+            }
+            hp_list_s.push_str(&format!("{pid}U"));
+            children_s.push_str(&format!("{ch0}U, {ch1}U"));
+        }
+        if pd_nodes.is_empty() {
+            hp_list_s.push_str("0U");
+            children_s.push_str("0U, 0U");
+        }
+
+        let upper_pdsrc = pfx_pdsrc.to_ascii_uppercase();
+        let upper_in = pfx_in.to_ascii_uppercase();
+        let pdaqp_c = dir.join(format!("{pfx_pd}.c"));
+        let pdaqp_h = dir.join(format!("{pfx_pd}.h"));
+        fs::write(
+            &pdaqp_h,
+            format!(
+                "#ifndef {pfx_pd}_H\n#define {pfx_pd}_H\nvoid {pfx_pd}_evaluate(const double *parameter, double *solution);\n#endif\n"
+            ),
+        )
+        .unwrap();
+        let pdaqp_src = format!(
+            r#"#include "{pfx_pdsrc}.c"
+#include "{pfx_pd}.h"
+
+#define PD_N_PARAMETER ({upper_pdsrc}_N_PARAMS)
+#define PD_N_SOLUTION  ({upper_pdsrc}_N_OUT)
+#define PD_N_NODES     ({upper_pdsrc}_FAST_BST_N_NODES)
+
+static const unsigned short pd_hp_list[PD_N_NODES > 0U ? PD_N_NODES : 1U] = {{ {hp_list_s} }};
+static const unsigned short pd_children[PD_N_NODES > 0U ? (2U * PD_N_NODES) : 2U] = {{ {children_s} }};
+
+/* Verbatim PDAQP ParametricDAQP.jl/src/src/codegen.jl L88-107 kernel (.rodata tables)! */
+void {pfx_pd}_evaluate(const double *parameter, double *solution) {{
+    int i, j, disp;
+    int id;
+    double val;
+    id = 0;
+    while (id < (int)PD_N_NODES) {{
+        disp = (int)pd_hp_list[id] * ((int)PD_N_PARAMETER + 1);
+        for (i = 0, val = 0.0; i < (int)PD_N_PARAMETER; i++)
+            val += parameter[i] * s_{pfx_pdsrc}_fbst_planes[disp++];
+        id = (int)pd_children[2 * id + (val <= s_{pfx_pdsrc}_fbst_planes[disp])];
+    }}
+    id -= (int)PD_N_NODES;
+    disp = id * ((int)PD_N_PARAMETER + 1) * (int)PD_N_SOLUTION;
+    for (i = 0; i < (int)PD_N_SOLUTION; i++) {{
+        for (j = 0, val = 0.0; j < (int)PD_N_PARAMETER; j++)
+            val += parameter[j] * s_{pfx_pdsrc}_unique_laws[disp++];
+        val += s_{pfx_pdsrc}_unique_laws[disp++];
+        solution[i] = val;
+    }}
+}}
+"#
+        );
+        fs::write(&pdaqp_c, pdaqp_src).unwrap();
+
+        // Compile ALL THREE with identical optimization flags (incl. EMPQP_C99_FLAGS + -O3)!
+        for (name, strict) in [(&pfx_in, true), (&pfx_tb, true), (&pfx_pd, false)] {
+            let mut cmd = if strict {
+                new_strict_c99_compile_cmd(ScalarType::F64, "-O3")
+            } else {
+                let mut c = Command::new(c_compiler());
+                c.args(extra_c99_flags());
+                c.args(["-std=c99", "-O3"]);
+                c
+            };
+            let out = cmd
+                .arg("-c")
+                .arg(dir.join(format!("{name}.c")))
+                .arg("-o")
+                .arg(dir.join(format!("{name}.o")))
+                .output()
+                .expect("compile bench obj");
+            assert!(
+                out.status.success(),
+                "bench compile failed for {name}:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // Build TWO query sets:
+        // (1) Feasible-domain uniform sampling (100% strictly inside feasible explicit partition),
+        // (2) Full parameter-box uniform sampling.
+        let eval_ref = ExplicitEvaluator::new(sol.clone());
+        let mut ws = OnlineWorkspace::default();
+        let mut z_tmp = vec![0.0_f64; sol.n];
+        let mut rng = SplitMix64::new(0x1234_5678_9ABC_DEF0_u64 ^ (c_idx as u64));
+
+        let mut pts_feas: Vec<Vec<f64>> = Vec::with_capacity(N_PTS);
+        let mut pts_box: Vec<Vec<f64>> = Vec::with_capacity(N_PTS);
+        let mut pt = vec![0.0_f64; p_dim];
+        let mut tries = 0usize;
+        while pts_feas.len() < N_PTS || pts_box.len() < N_PTS {
+            tries += 1;
+            for j in 0..p_dim {
+                pt[j] = sol.theta_center[j] + sol.theta_scale[j].max(1.0) * rng.next_sym();
+            }
+            if pts_box.len() < N_PTS {
+                pts_box.push(pt.clone());
+            }
+            if pts_feas.len() < N_PTS {
+                let st = eval_ref.evaluate_into(&pt, &mut z_tmp, &mut ws);
+                if st.status == EvalStatus::HitExplicit {
+                    pts_feas.push(pt.clone());
+                } else if tries > N_PTS * 100 {
+                    // Fallback to region Chebyshev centers if acceptance rate is extreme.
+                    let r = pts_feas.len() % sol.n_regions;
+                    pts_feas.push(sol.region_cheb_center(r).to_vec());
+                }
+            }
+        }
+
+        let pts_h = dir.join(format!("bench_pts_{c_idx}.h"));
+        let mut pts_src = String::with_capacity(N_PTS * p_dim * 48);
+        let emit_pts_arr = |buf: &mut String, name: &str, pts: &[Vec<f64>]| {
+            buf.push_str(&format!(
+                "static const double {name}[{N_PTS}U][{p_dim}U] = {{\n"
+            ));
+            for row in pts {
+                buf.push_str("    {");
+                for (j, &v) in row.iter().enumerate() {
+                    if j > 0 {
+                        buf.push_str(", ");
+                    }
+                    buf.push_str(&format!("{v:.17e}"));
+                }
+                buf.push_str("},\n");
+            }
+            buf.push_str("};\n");
+        };
+        emit_pts_arr(&mut pts_src, "s_pts_feas", &pts_feas);
+        emit_pts_arr(&mut pts_src, "s_pts_box", &pts_box);
+        fs::write(&pts_h, pts_src).unwrap();
+
+        let harness_c = dir.join(format!("bench_{c_idx}.c"));
+        let harness_bin = dir.join(format!("bench_{c_idx}"));
+        fs::write(
+            &harness_c,
+            format!(
+                r#"#ifndef _WIN32
+#define _POSIX_C_SOURCE 199309L
+#endif
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+#include "{pfx_in}.h"
+#include "{pfx_tb}.h"
+#include "{pfx_pd}.h"
+#include "bench_pts_{c_idx}.h"
+
+#define N_PTS {N_PTS}U
+#define N_REPS 500U
+#define N_ROUNDS 5U
+
+static double now_ns(void) {{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ((double)ts.tv_sec * 1.0e9) + (double)ts.tv_nsec;
+}}
+
+static double median5(double a[N_ROUNDS]) {{
+    size_t i, j;
+    for (i = 0U; i < N_ROUNDS; ++i) {{
+        for (j = i + 1U; j < N_ROUNDS; ++j) {{
+            if (a[j] < a[i]) {{
+                double tmp = a[i];
+                a[i] = a[j];
+                a[j] = tmp;
+            }}
+        }}
+    }}
+    return a[N_ROUNDS / 2U];
+}}
+
+static int bench_dataset(
+    const double pts[N_PTS][{upper_in}_N_PARAMS],
+    double *out_in,
+    double *out_tb,
+    double *out_pd,
+    double *out_diff)
+{{
+    size_t i, j, rep, rnd, slot;
+    double z_in[{upper_in}_N_OUT], z_tb[{upper_in}_N_OUT], z_pd[{upper_in}_N_OUT];
+    double max_diff = 0.0;
+    double r_in[N_ROUNDS], r_tb[N_ROUNDS], r_pd[N_ROUNDS];
+    volatile double sink = 0.0;
+    static const int order[N_ROUNDS][3] = {{
+        {{0, 1, 2}}, {{1, 2, 0}}, {{2, 0, 1}}, {{0, 2, 1}}, {{2, 1, 0}}
+    }};
+
+    /* Exact numerical parity check on all N_PTS queries. */
+    for (i = 0U; i < N_PTS; ++i) {{
+        {pfx_in}_eval_fast(pts[i], z_in);
+        {pfx_tb}_eval_fast(pts[i], z_tb);
+        {pfx_pd}_evaluate(pts[i], z_pd);
+        for (j = 0U; j < {upper_in}_N_OUT; ++j) {{
+            if (fabs(z_in[j] - z_pd[j]) > max_diff) max_diff = fabs(z_in[j] - z_pd[j]);
+            if (fabs(z_tb[j] - z_pd[j]) > max_diff) max_diff = fabs(z_tb[j] - z_pd[j]);
+        }}
+    }}
+    if (max_diff > 1e-11) {{
+        fprintf(stderr, "parity diff too large: %e\n", max_diff);
+        return 1;
+    }}
+
+    /* Warmup >= 50 ms across all three kernels to stabilize CPU frequency & caches. */
+    {{
+        double w0 = now_ns();
+        while ((now_ns() - w0) < 5.0e7) {{
+            double acc = 0.0;
+            for (i = 0U; i < N_PTS; ++i) {{
+                {pfx_pd}_evaluate(pts[i], z_pd);
+                {pfx_tb}_eval_fast(pts[i], z_tb);
+                {pfx_in}_eval_fast(pts[i], z_in);
+                acc += z_pd[0] + z_tb[0] + z_in[0];
+            }}
+            sink += acc;
+        }}
+    }}
+
+    /* 5 interleaved rotated rounds taking exact median per kernel. */
+    for (rnd = 0U; rnd < N_ROUNDS; ++rnd) {{
+        for (slot = 0U; slot < 3U; ++slot) {{
+            int which = order[rnd][slot];
+            double acc = 0.0;
+            double t0 = now_ns();
+            if (which == 0) {{
+                for (rep = 0U; rep < N_REPS; ++rep) {{
+                    for (i = 0U; i < N_PTS; ++i) {{
+                        {pfx_pd}_evaluate(pts[i], z_pd);
+                        acc += z_pd[0];
+                    }}
+                }}
+                r_pd[rnd] = (now_ns() - t0) / (double)(N_REPS * N_PTS);
+            }} else if (which == 1) {{
+                for (rep = 0U; rep < N_REPS; ++rep) {{
+                    for (i = 0U; i < N_PTS; ++i) {{
+                        {pfx_tb}_eval_fast(pts[i], z_tb);
+                        acc += z_tb[0];
+                    }}
+                }}
+                r_tb[rnd] = (now_ns() - t0) / (double)(N_REPS * N_PTS);
+            }} else {{
+                for (rep = 0U; rep < N_REPS; ++rep) {{
+                    for (i = 0U; i < N_PTS; ++i) {{
+                        {pfx_in}_eval_fast(pts[i], z_in);
+                        acc += z_in[0];
+                    }}
+                }}
+                r_in[rnd] = (now_ns() - t0) / (double)(N_REPS * N_PTS);
+            }}
+            sink += acc;
+        }}
+    }}
+
+    (void)sink;
+    *out_in = median5(r_in);
+    *out_tb = median5(r_tb);
+    *out_pd = median5(r_pd);
+    *out_diff = max_diff;
+    return 0;
+}}
+
+int main(void) {{
+    double f_in, f_tb, f_pd, f_diff;
+    double b_in, b_tb, b_pd, b_diff;
+    if (bench_dataset(s_pts_feas, &f_in, &f_tb, &f_pd, &f_diff) != 0) return 1;
+    if (bench_dataset(s_pts_box, &b_in, &b_tb, &b_pd, &b_diff) != 0) return 2;
+    printf("%.3f %.3f %.3f %.3e %.3f %.3f %.3f %.3e\n",
+           f_in, f_tb, f_pd, f_diff, b_in, b_tb, b_pd, b_diff);
+    return 0;
+}}
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut link = Command::new(c_compiler());
+        link.args(extra_c99_flags());
+        let link = link
+            .args(["-std=c99", "-O3"])
+            .arg(&harness_c)
+            .arg(dir.join(format!("{pfx_in}.o")))
+            .arg(dir.join(format!("{pfx_tb}.o")))
+            .arg(dir.join(format!("{pfx_pd}.o")))
+            .arg("-o")
+            .arg(&harness_bin)
+            .output()
+            .expect("link bench");
+        assert!(
+            link.status.success(),
+            "link bench failed:\n{}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let run = Command::new(&harness_bin).output().expect("run bench");
+        assert!(
+            run.status.success(),
+            "bench failed (code {:?}): {}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let cols: Vec<f64> = stdout
+            .split_whitespace()
+            .map(|s| s.parse::<f64>().unwrap())
+            .collect();
+        let (f_in, f_tb, f_pd) = (cols[0], cols[1], cols[2]);
+        let (b_in, b_tb, b_pd) = (cols[4], cols[5], cols[6]);
+        let w = &gen_in.wcet;
+        let pdaqp_flash = w.ohdd_n_internal * 6
+            + w.ohdd_n_planes * (sol.p + 1) * 8
+            + w.fast_bst_n_unique_laws * w.n_out * (sol.p + 1) * 8;
+        feas_lines.push(format!(
+            "{:<11} | {:<5} | {:<6} | {:<7} | {:<5} | {:<7} | {:<11.2} | {:<14.2} | {:<9.2} | {:<11.2}x | {:<11.2}x | {:<16} | {}",
+            label,
+            w.n_regions,
+            w.fast_bst_n_unique_laws,
+            w.ohdd_n_internal,
+            w.ohdd_max_depth,
+            w.fast_bst_is_inlined,
+            f_in,
+            f_tb,
+            f_pd,
+            f_pd / f_in.max(1e-6),
+            f_pd / f_tb.max(1e-6),
+            gen_tb.wcet.flash_bytes_total,
+            pdaqp_flash,
+        ));
+        box_lines.push(format!(
+            "{:<11} | {:<5} | {:<6} | {:<7} | {:<5} | {:<7} | {:<11.2} | {:<14.2} | {:<9.2} | {:<11.2}x | {:<11.2}x | {:<16} | {}",
+            label,
+            w.n_regions,
+            w.fast_bst_n_unique_laws,
+            w.ohdd_n_internal,
+            w.ohdd_max_depth,
+            w.fast_bst_is_inlined,
+            b_in,
+            b_tb,
+            b_pd,
+            b_pd / b_in.max(1e-6),
+            b_pd / b_tb.max(1e-6),
+            gen_tb.wcet.flash_bytes_total,
+            pdaqp_flash,
+        ));
+        // Hard performance gate: FastBst must beat or match PDAQP on both distributions!
+        assert!(
+            f_in <= f_pd * 1.15 && b_in <= b_pd * 1.15,
+            "{label}: FastBst (feas={f_in:.2} ns, box={b_in:.2} ns) slower than PDAQP (feas={f_pd:.2} ns, box={b_pd:.2} ns)!"
+        );
+    }
+
+    eprintln!("\n=== Fair FastBst vs PDAQP (-O3 GCC, .rodata, 50ms warmup, 5-round interleaved median): Feasible-Domain Uniform ===");
+    for line in &feas_lines {
+        eprintln!("{line}");
+    }
+    eprintln!("\n=== Fair FastBst vs PDAQP (-O3 GCC, .rodata, 50ms warmup, 5-round interleaved median): Full Parameter-Box Uniform ===");
+    for line in &box_lines {
+        eprintln!("{line}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression test for Round-1 blind-test findings:
+/// 1. 4D 2-input coupled MPC (`m4`-style) builds cleanly in `FastBst` F64 & F32 with full C99 parity;
+/// 2. Zero `-Wfloat-equal` / `-Wsign-conversion` / `-Wcast-qual` / `-Wmissing-prototypes` / `-Wundef` / `-Wvla`
+///    warnings across `FastBst`, `TondelOhdd`, and `Bvh` (F64 & F32);
+/// 3. Inlined `FastBst` `flash_bytes_total` accurately reflects `.text + .rdata` Flash usage;
+/// 4. `FastBst` `.h` comments document law-deduplication representative `region_id_out` semantics;
+/// 5. Tightened `output_clip` (`[-0.3, 0.3]` on `[-1, 1]` MPC) LP-provably prunes saturated regions.
+#[test]
+fn test_round1_blind_audit_regressions() {
+    if !cc_available() {
+        eprintln!(
+            "SKIPPING Round-1 regression C99 test: `{}` not found",
+            c_compiler()
+        );
+        return;
+    }
+
+    let dir = make_temp_dir("round1_audit");
+
+    // 1. Tightened `output_clip = [-0.3, 0.3]` on 1D-input double-integrator MPC (`u0 in [-1, 1]`):
+    //    Regions whose raw affine law lies entirely >= +0.3 or <= -0.3 (even with non-zero slope!)
+    //    must be LP-detected, pruned, and LP-certified as mathematically equivalent!
+    let raw_di = prob_double_integrator_mpc(6, 0.2, [6.0, 4.0], None);
+    let sol_di = solve_with_settings(&raw_di, &SolveSettings::default());
+    assert_eq!(sol_di.status, SolveStatus::Solved);
+    let g_unp = write_c99_files(
+        &sol_di,
+        &CodegenOptions::default()
+            .with_prefix("r1_di_unp")
+            .with_output_indices(vec![0])
+            .with_output_clip(vec![-0.3], vec![0.3]),
+        &dir,
+    )
+    .unwrap();
+    let g_tight = write_c99_files(
+        &sol_di,
+        &CodegenOptions::default()
+            .with_prefix("r1_di_tight")
+            .with_output_indices(vec![0])
+            .with_output_clip(vec![-0.3], vec![0.3])
+            .with_clip_prune_saturated(true),
+        &dir,
+    )
+    .expect("tightened output_clip [-0.3, 0.3] clip_prune_saturated must verify and succeed");
+    assert!(
+        g_tight.wcet.fast_bst_pruned_saturated > 10,
+        "expected > 10 LP-saturated regions pruned for tightened [-0.3, 0.3] clip, got {}",
+        g_tight.wcet.fast_bst_pruned_saturated
+    );
+    assert!(
+        g_tight.wcet.ohdd_n_internal < g_unp.wcet.ohdd_n_internal,
+        "tightened clip pruning must shrink tree nodes ({} vs {})",
+        g_tight.wcet.ohdd_n_internal,
+        g_unp.wcet.ohdd_n_internal
+    );
+    // Verify header doc comments explicitly document FastBst law deduplication representative region ID.
+    assert!(
+        g_tight.header_h.contains("law deduplication")
+            && g_tight.header_h.contains("canonical representative"),
+        "FastBst header must clearly document representative region_id_out semantics"
+    );
+
+    // 2. Inline Flash reporting accuracy check: forced inlined tree MUST report realistic Flash
+    //    (not tiny constant-table-only bytes!) scaling with node count and within a reasonable
+    //    factor of actual GCC `-O2` `.text + .rdata`.
+    let raw_4d = prob_4d_multiregion();
+    let sol_4d = solve_with_settings(&raw_4d, &SolveSettings::default());
+    assert_eq!(sol_4d.status, SolveStatus::Solved);
+    let g_inl = write_c99_files(
+        &sol_4d,
+        &CodegenOptions::default()
+            .with_prefix("r1_inl_sz")
+            .with_output_indices(vec![0])
+            .with_inline_node_limit(10_000),
+        &dir,
+    )
+    .unwrap();
+    assert!(g_inl.wcet.fast_bst_is_inlined);
+    assert!(
+        g_inl.wcet.flash_bytes_ohdd > 2_000,
+        "inlined FastBst must include realistic inline code+literal Flash estimate (got {} B)",
+        g_inl.wcet.flash_bytes_ohdd
+    );
+    let o_inl = dir.join("r1_inl_sz.o");
+    let c_inl = new_strict_c99_compile_cmd(ScalarType::F64, "-O2")
+        .arg("-c")
+        .arg(dir.join("r1_inl_sz.c"))
+        .arg("-o")
+        .arg(&o_inl)
+        .output()
+        .unwrap();
+    assert!(
+        c_inl.status.success(),
+        "r1_inl_sz strict compile failed:\n{}",
+        String::from_utf8_lossy(&c_inl.stderr)
+    );
+
+    // 3. Real 4D 2-input coupled state-space MPC (Euler/exact discrete coupled oscillators,
+    //    matching `m4` structure with asymmetric u_min=[0,-1], u_max=[2,1], |x|<=2, N=3)
+    //    verified in FastBst F64 and F32 + strict C99 compile with `-Wfloat-equal`!
+    let a_4d = [
+        [0.990_262_99, 0.097_220_39, 0.004_892_88, 0.000_163_94],
+        [-0.193_760_13, 0.941_652_80, 0.096_793_12, 0.004_892_88],
+        [0.004_892_88, 0.000_163_94, 0.985_324_41, 0.097_647_67],
+        [0.096_793_12, 0.004_892_88, -0.292_128_18, 0.946_265_34],
+    ];
+    let b_4d = [
+        [0.004_908_19, 0.000_004_12],
+        [0.097_220_39, 0.000_163_94],
+        [0.000_004_12, 0.004_920_57],
+        [0.000_163_94, 0.097_647_67],
+    ];
+    let n_h = 3usize;
+    let nu = 2usize;
+    let nx = 4usize;
+    let n_dec = n_h * nu;
+    let mut sx = vec![0.0_f64; n_h * nx * nx];
+    let mut su = vec![0.0_f64; n_h * nx * n_dec];
+    let mut a_pow = [[0.0_f64; 4]; 4];
+    for i in 0..4 {
+        a_pow[i][i] = 1.0;
+    }
+    let mut a_pows = vec![a_pow];
+    for _ in 0..n_h {
+        let prev = *a_pows.last().unwrap();
+        let mut nxt = [[0.0_f64; 4]; 4];
+        for i in 0..4 {
+            for j in 0..4 {
+                for k in 0..4 {
+                    nxt[i][j] += a_4d[i][k] * prev[k][j];
+                }
+            }
+        }
+        a_pows.push(nxt);
+    }
+    for k in 1..=n_h {
+        let r0 = (k - 1) * nx;
+        for i in 0..nx {
+            for j in 0..nx {
+                sx[(r0 + i) * nx + j] = a_pows[k][i][j];
+            }
+        }
+        for step in 0..k {
+            let ap = &a_pows[k - 1 - step];
+            for i in 0..nx {
+                for u_i in 0..nu {
+                    let mut acc = 0.0;
+                    for r in 0..nx {
+                        acc += ap[i][r] * b_4d[r][u_i];
+                    }
+                    su[(r0 + i) * n_dec + step * nu + u_i] = acc;
+                }
+            }
+        }
+    }
+    let q_diag = [10.0, 1.0, 10.0, 1.0];
+    let mut h_mat = vec![0.0_f64; n_dec * n_dec];
+    let mut f_th = vec![0.0_f64; n_dec * nx];
+    for k in 0..n_h {
+        for i in 0..nx {
+            let row = k * nx + i;
+            let qw = q_diag[i];
+            for a_i in 0..n_dec {
+                let sua = su[row * n_dec + a_i];
+                for b_i in 0..n_dec {
+                    h_mat[a_i * n_dec + b_i] += qw * sua * su[row * n_dec + b_i];
+                }
+                for th_i in 0..nx {
+                    f_th[a_i * nx + th_i] += qw * sua * sx[row * nx + th_i];
+                }
+            }
+        }
+    }
+    for i in 0..n_dec {
+        h_mat[i * n_dec + i] += 0.1;
+    }
+    let mut a_in = Vec::new();
+    let mut b_in = Vec::new();
+    let mut b_th = Vec::new();
+    let u_min = [0.0, -1.0];
+    let u_max = [2.0, 1.0];
+    for k in 0..n_h {
+        for u_i in 0..nu {
+            let col = k * nu + u_i;
+            let mut r_pos = vec![0.0; n_dec];
+            r_pos[col] = 1.0;
+            a_in.extend_from_slice(&r_pos);
+            b_in.push(u_max[u_i]);
+            b_th.extend_from_slice(&[0.0; 4]);
+            let mut r_neg = vec![0.0; n_dec];
+            r_neg[col] = -1.0;
+            a_in.extend_from_slice(&r_neg);
+            b_in.push(-u_min[u_i]);
+            b_th.extend_from_slice(&[0.0; 4]);
+        }
+    }
+    // State bounds |x_k| <= 2 for k = 1..n_h-1 (`constrain_terminal_state=False`).
+    for k in 1..n_h {
+        for i in 0..nx {
+            let row = (k - 1) * nx + i;
+            a_in.extend_from_slice(&su[row * n_dec..(row + 1) * n_dec]);
+            b_in.push(2.0);
+            for th_i in 0..nx {
+                b_th.push(-sx[row * nx + th_i]);
+            }
+            for c_i in 0..n_dec {
+                a_in.push(-su[row * n_dec + c_i]);
+            }
+            b_in.push(2.0);
+            for th_i in 0..nx {
+                b_th.push(sx[row * nx + th_i]);
+            }
+        }
+    }
+    let raw_m4 = MpqpRaw {
+        n: n_dec,
+        m: b_in.len(),
+        p: nx,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0x03,
+        h: h_mat,
+        f: vec![0.0; n_dec],
+        f_th,
+        a: a_in,
+        b: b_in,
+        b_th,
+        thmin: vec![-2.0; 4],
+        thmax: vec![2.0; 4],
+        ath: vec![],
+        bth: vec![],
+        eq: vec![],
+        meta_json: String::new(),
+    };
+    let sol_m4 = solve_with_settings(&raw_m4, &SolveSettings::default());
+    assert_eq!(sol_m4.status, SolveStatus::Solved);
+    let eval_m4 = ExplicitEvaluator::new(sol_m4.clone());
+    let queries_m4 = build_test_queries(&sol_m4, 2_000, 0xA4_0001);
+    for (pfx, u_idx, sc, tol) in [
+        ("r1_m4_u01_f64", Some(vec![0, 1]), ScalarType::F64, 1e-8),
+        ("r1_m4_u01_f32", Some(vec![0, 1]), ScalarType::F32, 5e-3),
+        ("r1_m4_full_f64", None, ScalarType::F64, 1e-8),
+    ] {
+        let mut opts = CodegenOptions::default().with_prefix(pfx).with_scalar(sc);
+        if let Some(ui) = u_idx {
+            opts = opts.with_output_indices(ui);
+        }
+        verify_fast_bst_c99(&dir, &sol_m4, &opts, &queries_m4, &eval_m4, tol);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression test for Round-2 blind-audit contracts:
+/// 1. R2-C1: Intermediate overflow (`±Inf`/`NaN`) on extreme finite inputs MUST fail closed with
+///    `EMPQP_CG_OUT_OF_DOMAIN`, zeroed outputs, and `REGION_NONE` BEFORE applying `output_clip`
+///    across FastBst (inline & table), TondelOhdd, and Bvh (`_eval`, `_eval_fast`,
+///    `_eval_with_jacobian`, `_eval_region`) in both `f64` and `f32`.
+/// 2. R2-C2: Passing `NULL` input/output pointers MUST zero-fill all non-NULL output buffers
+///    (`z_out`, `fz_out`) and set `*region_id_out = REGION_NONE` before returning
+///    `EMPQP_CG_ERR_NULL` across all 3 backends and all 5 public entry points.
+/// 3. Bit-exact 0-ULP parity between `_eval` and `_eval_with_jacobian` on `FastBst` with
+///    `output_clip` enabled.
+#[test]
+fn test_round2_overflow_clip_null_zeroing_and_ulp_parity() {
+    if !cc_available() {
+        eprintln!(
+            "SKIPPING Round-2 contract C99 test: `{}` not found",
+            c_compiler()
+        );
+        return;
+    }
+
+    let dir = make_temp_dir("round2_contracts");
+
+    // 1. Minimal overflow problem: min 0.5*z^2 - 2*theta*z => z*(theta) = 2*theta on [-1, 1].
+    //    At theta = DBL_MAX / FLT_MAX, 2*theta overflows to +Inf BEFORE output_clip=[-1, 1]!
+    let raw_ovf = MpqpRaw {
+        n: 1,
+        m: 0,
+        p: 1,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0x03,
+        h: vec![1.0],
+        f: vec![0.0],
+        f_th: vec![-2.0],
+        a: vec![],
+        b: vec![],
+        b_th: vec![],
+        thmin: vec![-1.0],
+        thmax: vec![1.0],
+        ath: vec![],
+        bth: vec![],
+        eq: vec![],
+        meta_json: String::new(),
+    };
+    let sol_ovf = solve_with_settings(&raw_ovf, &SolveSettings::default());
+    assert_eq!(sol_ovf.status, SolveStatus::Solved);
+
+    for (tag, scalar, idx_mode, inline_lim) in [
+        (
+            "r2_fb_inl_f64",
+            ScalarType::F64,
+            CodegenIndexMode::FastBst,
+            128usize,
+        ),
+        (
+            "r2_fb_tbl_f64",
+            ScalarType::F64,
+            CodegenIndexMode::FastBst,
+            0usize,
+        ),
+        (
+            "r2_fb_inl_f32",
+            ScalarType::F32,
+            CodegenIndexMode::FastBst,
+            128usize,
+        ),
+        (
+            "r2_fb_tbl_f32",
+            ScalarType::F32,
+            CodegenIndexMode::FastBst,
+            0usize,
+        ),
+        (
+            "r2_ohdd_f64",
+            ScalarType::F64,
+            CodegenIndexMode::TondelOhdd,
+            128usize,
+        ),
+        (
+            "r2_bvh_f64",
+            ScalarType::F64,
+            CodegenIndexMode::Bvh,
+            128usize,
+        ),
+        (
+            "r2_bvh_f32",
+            ScalarType::F32,
+            CodegenIndexMode::Bvh,
+            128usize,
+        ),
+    ] {
+        let opts = CodegenOptions::default()
+            .with_prefix(tag)
+            .with_scalar(scalar)
+            .with_index_mode(idx_mode)
+            .with_boundary_policy(CodegenBoundaryPolicy::Extrapolate)
+            .with_inline_node_limit(inline_lim)
+            .with_output_clip(vec![-1.0], vec![1.0]);
+        write_c99_files(&sol_ovf, &opts, &dir).expect("codegen r2 overflow/null");
+        let upper = tag.to_ascii_uppercase();
+        let sc_c = match scalar {
+            ScalarType::F64 => "double",
+            ScalarType::F32 => "float",
+        };
+        let max_lit = match scalar {
+            ScalarType::F64 => "1.7976931348623157e+308",
+            ScalarType::F32 => "3.4028234663852886e+38f",
+        };
+        let zero_lit = match scalar {
+            ScalarType::F64 => "0.0",
+            ScalarType::F32 => "0.0f",
+        };
+        let poison_lit = match scalar {
+            ScalarType::F64 => "987.0",
+            ScalarType::F32 => "987.0f",
+        };
+        let exp_ovf_st = match idx_mode {
+            // BVH nearest-box squared distance (`dist2`) overflows first on `MAX`, failing closed with NOT_FOUND.
+            CodegenIndexMode::Bvh => "EMPQP_CG_NOT_FOUND",
+            CodegenIndexMode::FastBst | CodegenIndexMode::TondelOhdd => "EMPQP_CG_OUT_OF_DOMAIN",
+        };
+
+        let driver = dir.join(format!("drv_{tag}.c"));
+        let bin = dir.join(format!("drv_{tag}"));
+        let obj = dir.join(format!("{tag}.o"));
+        // Strict compile controller TU first (`-Werror -Wfloat-equal` etc.)!
+        let c_obj = new_strict_c99_compile_cmd(scalar, "-O2")
+            .arg("-c")
+            .arg(dir.join(format!("{tag}.c")))
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(
+            c_obj.status.success(),
+            "strict C99 compile failed for {tag}:\n{}",
+            String::from_utf8_lossy(&c_obj.stderr)
+        );
+
+        let drv_src = format!(
+            r#"#include <stdint.h>
+#include <stdio.h>
+#include "{tag}.h"
+
+int main(void) {{
+    const {sc_c} th_max[1U] = {{ {max_lit} }};
+    const {sc_c} th_ok[1U] = {{ {zero_lit} }};
+    {sc_c} z[1U];
+    {sc_c} fz[1U];
+    uint32_t rid;
+    empqp_cg_status_t st;
+
+    /* R2-C1: Intermediate +Inf overflow BEFORE output_clip must fail closed (never OK + clipped bound). */
+    z[0U] = {poison_lit};
+    rid = 77U;
+    st = {tag}_eval(th_max, z, &rid);
+    if ((st != {exp_ovf_st}) || !(z[0U] >= {zero_lit} && z[0U] <= {zero_lit}) || (rid != {upper}_REGION_NONE)) {{
+        fprintf(stderr, "{tag} eval ovf failed: st=%d z=%g rid=%u\n", (int)st, (double)z[0U], (unsigned)rid);
+        return 1;
+    }}
+
+    z[0U] = {poison_lit};
+    {tag}_eval_fast(th_max, z);
+    if (!(z[0U] >= {zero_lit} && z[0U] <= {zero_lit})) {{
+        fprintf(stderr, "{tag} eval_fast ovf failed: z=%g\n", (double)z[0U]);
+        return 2;
+    }}
+
+    z[0U] = {poison_lit};
+    fz[0U] = {poison_lit};
+    rid = 77U;
+    st = {tag}_eval_with_jacobian(th_max, z, fz, &rid);
+    if ((st != {exp_ovf_st}) || !(z[0U] >= {zero_lit} && z[0U] <= {zero_lit}) ||
+        !(fz[0U] >= {zero_lit} && fz[0U] <= {zero_lit}) || (rid != {upper}_REGION_NONE)) {{
+        fprintf(stderr, "{tag} jac ovf failed: st=%d z=%g fz=%g rid=%u\n", (int)st, (double)z[0U], (double)fz[0U], (unsigned)rid);
+        return 3;
+    }}
+
+    z[0U] = {poison_lit};
+    st = {tag}_eval_region(0U, th_max, z);
+    if ((st != EMPQP_CG_OUT_OF_DOMAIN) || !(z[0U] >= {zero_lit} && z[0U] <= {zero_lit})) {{
+        fprintf(stderr, "{tag} eval_region ovf failed: st=%d z=%g\n", (int)st, (double)z[0U]);
+        return 4;
+    }}
+
+    /* R2-C2: NULL arguments must zero-fill all non-NULL outputs and set *region_id_out = REGION_NONE. */
+    z[0U] = {poison_lit};
+    rid = 12345U;
+    st = {tag}_eval(NULL, z, &rid);
+    if ((st != EMPQP_CG_ERR_NULL) || !(z[0U] >= {zero_lit} && z[0U] <= {zero_lit}) || (rid != {upper}_REGION_NONE)) {{
+        return 10;
+    }}
+
+    z[0U] = {poison_lit};
+    {tag}_eval_fast(NULL, z);
+    if (!(z[0U] >= {zero_lit} && z[0U] <= {zero_lit})) {{
+        return 11;
+    }}
+
+    z[0U] = {poison_lit};
+    fz[0U] = {poison_lit};
+    rid = 12345U;
+    st = {tag}_eval_with_jacobian(NULL, z, fz, &rid);
+    if ((st != EMPQP_CG_ERR_NULL) || !(z[0U] >= {zero_lit} && z[0U] <= {zero_lit}) ||
+        !(fz[0U] >= {zero_lit} && fz[0U] <= {zero_lit}) || (rid != {upper}_REGION_NONE)) {{
+        return 12;
+    }}
+
+    fz[0U] = {poison_lit};
+    rid = 12345U;
+    st = {tag}_eval_with_jacobian(th_ok, NULL, fz, &rid);
+    if ((st != EMPQP_CG_ERR_NULL) || !(fz[0U] >= {zero_lit} && fz[0U] <= {zero_lit}) || (rid != {upper}_REGION_NONE)) {{
+        return 13;
+    }}
+
+    z[0U] = {poison_lit};
+    rid = 12345U;
+    st = {tag}_eval_with_jacobian(th_ok, z, NULL, &rid);
+    if ((st != EMPQP_CG_ERR_NULL) || !(z[0U] >= {zero_lit} && z[0U] <= {zero_lit}) || (rid != {upper}_REGION_NONE)) {{
+        return 14;
+    }}
+
+    z[0U] = {poison_lit};
+    st = {tag}_eval_region(0U, NULL, z);
+    if ((st != EMPQP_CG_ERR_NULL) || !(z[0U] >= {zero_lit} && z[0U] <= {zero_lit})) {{
+        return 15;
+    }}
+
+    rid = 12345U;
+    st = {tag}_locate(NULL, &rid);
+    if ((st != EMPQP_CG_ERR_NULL) || (rid != {upper}_REGION_NONE)) {{
+        return 16;
+    }}
+
+    return 0;
+}}
+"#
+        );
+        fs::write(&driver, drv_src).unwrap();
+        let link = Command::new(c_compiler())
+            .args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror"])
+            .arg(&driver)
+            .arg(&obj)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(
+            link.status.success(),
+            "link failed for {tag}:\n{}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let run = Command::new(&bin).output().unwrap();
+        assert!(
+            run.status.success(),
+            "runtime check failed for {tag} (code {:?}): {}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    // 2. Bit-exact 0-ULP parity between `_eval` and `_eval_with_jacobian` on multi-D FastBst
+    //    (both inline and table) with `output_clip` enabled.
+    let raw_4d = prob_4d_multiregion();
+    let sol_4d = solve_with_settings(&raw_4d, &SolveSettings::default());
+    assert_eq!(sol_4d.status, SolveStatus::Solved);
+    for (tag, inline_lim) in [("r2_ulp_inl", 10_000usize), ("r2_ulp_tbl", 0usize)] {
+        let opts = CodegenOptions::default()
+            .with_prefix(tag)
+            .with_output_indices(vec![0])
+            .with_inline_node_limit(inline_lim)
+            .with_output_clip(vec![-0.5], vec![0.5]);
+        write_c99_files(&sol_4d, &opts, &dir).unwrap();
+        let obj = dir.join(format!("{tag}.o"));
+        let c_obj = new_strict_c99_compile_cmd(ScalarType::F64, "-O2")
+            .arg("-c")
+            .arg(dir.join(format!("{tag}.c")))
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(
+            c_obj.status.success(),
+            "{}",
+            String::from_utf8_lossy(&c_obj.stderr)
+        );
+        let drv = dir.join(format!("drv_{tag}.c"));
+        let bin = dir.join(format!("drv_{tag}"));
+        fs::write(
+            &drv,
+            format!(
+                r#"#include <stdint.h>
+#include <string.h>
+#include "{tag}.h"
+int main(void) {{
+    uint64_t s = 0x123456789ABCDEF0ULL;
+    size_t k, j;
+    for (k = 0U; k < 500U; ++k) {{
+        double th[4U], z1[1U], z2[1U], zf[1U], fz[4U];
+        uint32_t r1 = 0U, r2 = 0U;
+        for (j = 0U; j < 4U; ++j) {{
+            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+            th[j] = ((double)(int64_t)(s >> 11U) / (double)(1ULL << 52U)) * 2.0 - 1.0;
+        }}
+        if ({tag}_eval(th, z1, &r1) != {tag}_eval_with_jacobian(th, z2, fz, &r2)) return 1;
+        {tag}_eval_fast(th, zf);
+        if (r1 != r2) return 2;
+        if (memcmp(z1, z2, sizeof(z1)) != 0) return 3;
+        if (memcmp(z1, zf, sizeof(z1)) != 0) return 4;
+    }}
+    return 0;
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let link = Command::new(c_compiler())
+            .args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror"])
+            .arg(&drv)
+            .arg(&obj)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(
+            link.status.success(),
+            "{}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let run = Command::new(&bin).output().unwrap();
+        assert!(
+            run.status.success(),
+            "0-ULP parity failed for {tag}: code {:?}",
+            run.status.code()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Optional explicit diagnostic verifier running against the saved blind-test `.empqpsol` /
+/// `.mpqpbin` files on disk (`m4.empqpsol`, `b3.empqpsol`, `track_du.mpqpbin`), `m6t` (6D),
+/// and `mpc3` (`r5_inline_flash_report.py` GCC `size -A` calibration & `r6_clip_prune_partial.py`).
+#[test]
+#[ignore = "reads saved reproducer artifacts from H:\\AI\\tmp\\user_claude\\work and calibrates against GCC size -A"]
+fn test_round1_external_saved_reproducers() {
+    use std::time::Instant;
+
+    let dir = make_temp_dir("round1_ext_diag");
+
+    // A. Exact `mpc3` from `_p.py` (`r5_inline_flash_report.py` + `r6_clip_prune_partial.py`).
+    {
+        let a_m = [
+            [
+                0.9755406153686088_f64,
+                0.07747478097214781,
+                0.031158684000444963,
+            ],
+            [
+                -0.12288168401514374,
+                1.0283244885434248,
+                0.04209105227164347,
+            ],
+            [
+                -0.050632200166068474,
+                0.05479674249854093,
+                0.9773311149662475,
+            ],
+        ];
+        let b_m = [
+            [0.08823974899665779_f64, 0.008526672394739036],
+            [0.1640138959837341, -0.22093622610050007],
+            [-0.048872984397915833, -0.14463579380399347],
+        ];
+        let (nx, nu, n_h) = (3usize, 2usize, 4usize);
+        let n_dec = n_h * nu;
+        let mut sx = vec![0.0_f64; n_h * nx * nx];
+        let mut su = vec![0.0_f64; n_h * nx * n_dec];
+        let mut apow = vec![vec![[0.0_f64; 3]; 3]; n_h + 1];
+        for i in 0..nx {
+            apow[0][i][i] = 1.0;
+        }
+        for k in 1..=n_h {
+            for i in 0..nx {
+                for j in 0..nx {
+                    let mut s = 0.0;
+                    for t in 0..nx {
+                        s += a_m[i][t] * apow[k - 1][t][j];
+                    }
+                    apow[k][i][j] = s;
+                }
+            }
+        }
+        for k in 0..n_h {
+            for i in 0..nx {
+                for j in 0..nx {
+                    sx[(k * nx + i) * nx + j] = apow[k + 1][i][j];
+                }
+                for m in 0..=k {
+                    for u_j in 0..nu {
+                        let mut s = 0.0;
+                        for t in 0..nx {
+                            s += apow[k - m][i][t] * b_m[t][u_j];
+                        }
+                        su[(k * nx + i) * n_dec + m * nu + u_j] = s;
+                    }
+                }
+            }
+        }
+        let mut h_mat = vec![0.0_f64; n_dec * n_dec];
+        let mut f_th = vec![0.0_f64; n_dec * nx];
+        for k in 0..n_h {
+            for i in 0..nx {
+                let row = k * nx + i;
+                for a_i in 0..n_dec {
+                    let sua = su[row * n_dec + a_i];
+                    for b_i in 0..n_dec {
+                        h_mat[a_i * n_dec + b_i] += sua * su[row * n_dec + b_i];
+                    }
+                    for th_i in 0..nx {
+                        f_th[a_i * nx + th_i] += sua * sx[row * nx + th_i];
+                    }
+                }
+            }
+        }
+        for i in 0..n_dec {
+            h_mat[i * n_dec + i] += 0.1;
+        }
+        let mut a_in = Vec::new();
+        let mut b_in = Vec::new();
+        let mut b_th = Vec::new();
+        for k in 0..n_h {
+            for u_i in 0..nu {
+                let col = k * nu + u_i;
+                let mut rp = vec![0.0; n_dec];
+                rp[col] = 1.0;
+                a_in.extend_from_slice(&rp);
+                b_in.push(1.0);
+                b_th.extend_from_slice(&[0.0; 3]);
+                let mut rn = vec![0.0; n_dec];
+                rn[col] = -1.0;
+                a_in.extend_from_slice(&rn);
+                b_in.push(1.0);
+                b_th.extend_from_slice(&[0.0; 3]);
+            }
+        }
+        for k in 1..n_h {
+            for i in 0..nx {
+                let row = (k - 1) * nx + i;
+                a_in.extend_from_slice(&su[row * n_dec..(row + 1) * n_dec]);
+                b_in.push(3.0);
+                for th_i in 0..nx {
+                    b_th.push(-sx[row * nx + th_i]);
+                }
+                for c_i in 0..n_dec {
+                    a_in.push(-su[row * n_dec + c_i]);
+                }
+                b_in.push(3.0);
+                for th_i in 0..nx {
+                    b_th.push(sx[row * nx + th_i]);
+                }
+            }
+        }
+        let raw_mpc3 = MpqpRaw {
+            n: n_dec,
+            m: b_in.len(),
+            p: nx,
+            k_th: 0,
+            n_eq: 0,
+            flags: 0x03,
+            h: h_mat,
+            f: vec![0.0; n_dec],
+            f_th,
+            a: a_in,
+            b: b_in,
+            b_th,
+            thmin: vec![-3.0; 3],
+            thmax: vec![3.0; 3],
+            ath: vec![],
+            bth: vec![],
+            eq: vec![],
+            meta_json: String::new(),
+        };
+        let sol_mpc3 = solve_with_settings(&raw_mpc3, &SolveSettings::default());
+        eprintln!(
+            "mpc3: p={}, n={}, nr={}",
+            sol_mpc3.p, sol_mpc3.n, sol_mpc3.n_regions
+        );
+
+        // r5_inline_flash_report calibration with GCC -O2 + size -A!
+        for (tag, lim) in [("def128", 128usize), ("inl1e9", 1_000_000_000usize)] {
+            let pfx = format!("mpc3_{tag}");
+            let g = write_c99_files(
+                &sol_mpc3,
+                &CodegenOptions::default()
+                    .with_prefix(&pfx)
+                    .with_inline_node_limit(lim),
+                &dir,
+            )
+            .unwrap();
+            let obj = dir.join(format!("{pfx}.o"));
+            let c_out = Command::new(c_compiler())
+                .args(["-std=c99", "-O2", "-c"])
+                .arg(dir.join(format!("{pfx}.c")))
+                .arg("-o")
+                .arg(&obj)
+                .output()
+                .unwrap();
+            assert!(
+                c_out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&c_out.stderr)
+            );
+            let sz_out = Command::new("size")
+                .args(["-A"])
+                .arg(&obj)
+                .output()
+                .unwrap();
+            let sz_txt = String::from_utf8_lossy(&sz_out.stdout);
+            let mut text_b = 0usize;
+            let mut rdata_b = 0usize;
+            for line in sz_txt.lines() {
+                let mut it = line.split_whitespace();
+                if let (Some(sec), Some(val)) = (it.next(), it.next()) {
+                    if let Ok(n) = val.parse::<usize>() {
+                        if sec.starts_with(".text") {
+                            text_b += n;
+                        } else if sec.starts_with(".rdata") || sec.starts_with(".rodata") {
+                            rdata_b += n;
+                        }
+                    }
+                }
+            }
+            let act_tot = text_b + rdata_b;
+            eprintln!(
+                "  r5 {tag}: inlined={} nodes={} laws={} reported_total={} reported_ohdd={} actual_text={} actual_rdata={} actual_sum={} ratio={:.2}x",
+                g.wcet.fast_bst_is_inlined,
+                g.wcet.ohdd_n_internal,
+                g.wcet.fast_bst_n_unique_laws,
+                g.wcet.flash_bytes_total,
+                g.wcet.flash_bytes_ohdd,
+                text_b,
+                rdata_b,
+                act_tot,
+                g.wcet.flash_bytes_total as f64 / act_tot.max(1) as f64,
+            );
+        }
+
+        // r6_clip_prune_partial check on mpc3!
+        for (lo, hi) in [(-1.0_f64, 1.0_f64), (-0.3, 0.3)] {
+            let g0 = empqp_codegen_c::generate_c99(
+                &sol_mpc3,
+                &CodegenOptions::default()
+                    .with_prefix("mpc3_u0")
+                    .with_output_indices(vec![0])
+                    .with_output_clip(vec![lo], vec![hi]),
+            )
+            .unwrap();
+            let g1 = empqp_codegen_c::generate_c99(
+                &sol_mpc3,
+                &CodegenOptions::default()
+                    .with_prefix("mpc3_u0p")
+                    .with_output_indices(vec![0])
+                    .with_output_clip(vec![lo], vec![hi])
+                    .with_clip_prune_saturated(true),
+            );
+            match g1 {
+                Ok(g) => eprintln!(
+                    "  r6 clip[{lo},{hi}]: OK pruned={} nodes {}->{} laws {}->{}",
+                    g.wcet.fast_bst_pruned_saturated,
+                    g0.wcet.ohdd_n_internal,
+                    g.wcet.ohdd_n_internal,
+                    g0.wcet.fast_bst_n_unique_laws,
+                    g.wcet.fast_bst_n_unique_laws
+                ),
+                Err(e) => eprintln!(
+                    "  r6 clip[{lo},{hi}]: REJECTED (unpruned nodes={}): {e}",
+                    g0.wcet.ohdd_n_internal
+                ),
+            }
+        }
+    }
+
+    // B. Saved reproducer files from `user_claude`.
+    let base = Path::new(r"H:\AI\tmp\user_claude\work");
+    let m4_path = base.join("m4.empqpsol");
+    if m4_path.exists() {
+        let sol = ExplicitSolution::load_empqpsol(&m4_path).expect("load m4.empqpsol");
+        eprintln!(
+            "m4.empqpsol: p={}, n={}, nr={}",
+            sol.p, sol.n, sol.n_regions
+        );
+        for (tag, sc, ui) in [
+            ("f64_u01", ScalarType::F64, Some(vec![0, 1])),
+            ("f32_u01", ScalarType::F32, Some(vec![0, 1])),
+            ("f64_u0", ScalarType::F64, Some(vec![0])),
+            ("f64_u1", ScalarType::F64, Some(vec![1])),
+            ("f64_full", ScalarType::F64, None),
+        ] {
+            let mut opts = CodegenOptions::default()
+                .with_prefix(format!("m4_{tag}"))
+                .with_scalar(sc);
+            if let Some(u) = ui {
+                opts = opts.with_output_indices(u);
+            }
+            let t0 = Instant::now();
+            let g = empqp_codegen_c::generate_c99(&sol, &opts)
+                .unwrap_or_else(|e| panic!("m4.empqpsol {tag} FAILED: {e}"));
+            eprintln!(
+                "  m4 {tag}: OK ({:.2}s) laws={} nodes={} depth={} flash={}",
+                t0.elapsed().as_secs_f64(),
+                g.wcet.fast_bst_n_unique_laws,
+                g.wcet.ohdd_n_internal,
+                g.wcet.ohdd_max_depth,
+                g.wcet.flash_bytes_total
+            );
+        }
+    }
+
+    // C. 6D tracking MPC (`m6t` from `test_mid.py`, p=6, ~1351 regions).
+    {
+        let a_4d = [
+            [0.990_262_99_f64, 0.097_220_39, 0.004_892_88, 0.000_163_94],
+            [-0.193_760_13, 0.941_652_80, 0.096_793_12, 0.004_892_88],
+            [0.004_892_88, 0.000_163_94, 0.985_324_41, 0.097_647_67],
+            [0.096_793_12, 0.004_892_88, -0.292_128_18, 0.946_265_34],
+        ];
+        let b_4d = [
+            [0.004_908_19_f64, 0.000_004_12],
+            [0.097_220_39, 0.000_163_94],
+            [0.000_004_12, 0.004_920_57],
+            [0.000_163_94, 0.097_647_67],
+        ];
+        let (nx, nu, nr_ref, n_h) = (4usize, 2usize, 2usize, 3usize);
+        let n_dec = n_h * nu;
+        let p_dim = nx + nr_ref;
+        let mut sx = vec![0.0_f64; n_h * nx * nx];
+        let mut su = vec![0.0_f64; n_h * nx * n_dec];
+        let mut apow = vec![vec![[0.0_f64; 4]; 4]; n_h + 1];
+        for i in 0..nx {
+            apow[0][i][i] = 1.0;
+        }
+        for k in 1..=n_h {
+            for i in 0..nx {
+                for j in 0..nx {
+                    let mut s = 0.0;
+                    for t in 0..nx {
+                        s += a_4d[i][t] * apow[k - 1][t][j];
+                    }
+                    apow[k][i][j] = s;
+                }
+            }
+        }
+        for k in 0..n_h {
+            for i in 0..nx {
+                for j in 0..nx {
+                    sx[(k * nx + i) * nx + j] = apow[k + 1][i][j];
+                }
+                for m in 0..=k {
+                    for u_j in 0..nu {
+                        let mut s = 0.0;
+                        for t in 0..nx {
+                            s += apow[k - m][i][t] * b_4d[t][u_j];
+                        }
+                        su[(k * nx + i) * n_dec + m * nu + u_j] = s;
+                    }
+                }
+            }
+        }
+        // C_ref selects x[0] and x[2] with Q = diag(10, 10).
+        let c_idx = [0usize, 2usize];
+        let mut h_mat = vec![0.0_f64; n_dec * n_dec];
+        let mut f_th = vec![0.0_f64; n_dec * p_dim];
+        for k in 0..n_h {
+            for (r_i, &x_i) in c_idx.iter().enumerate() {
+                let row = k * nx + x_i;
+                let qw = 10.0;
+                for a_i in 0..n_dec {
+                    let sua = su[row * n_dec + a_i];
+                    for b_i in 0..n_dec {
+                        h_mat[a_i * n_dec + b_i] += qw * sua * su[row * n_dec + b_i];
+                    }
+                    for th_i in 0..nx {
+                        f_th[a_i * p_dim + th_i] += qw * sua * sx[row * nx + th_i];
+                    }
+                    f_th[a_i * p_dim + nx + r_i] -= qw * sua;
+                }
+            }
+        }
+        for i in 0..n_dec {
+            h_mat[i * n_dec + i] += 0.1;
+        }
+        let mut a_in = Vec::new();
+        let mut b_in = Vec::new();
+        let mut b_th = Vec::new();
+        let u_min = [0.0, -1.0];
+        let u_max = [2.0, 1.0];
+        for k in 0..n_h {
+            for u_i in 0..nu {
+                let col = k * nu + u_i;
+                let mut rp = vec![0.0; n_dec];
+                rp[col] = 1.0;
+                a_in.extend_from_slice(&rp);
+                b_in.push(u_max[u_i]);
+                b_th.extend_from_slice(&[0.0; 6]);
+                let mut rn = vec![0.0; n_dec];
+                rn[col] = -1.0;
+                a_in.extend_from_slice(&rn);
+                b_in.push(-u_min[u_i]);
+                b_th.extend_from_slice(&[0.0; 6]);
+            }
+        }
+        for k in 1..n_h {
+            for i in 0..nx {
+                let row = (k - 1) * nx + i;
+                a_in.extend_from_slice(&su[row * n_dec..(row + 1) * n_dec]);
+                b_in.push(2.0);
+                for th_i in 0..nx {
+                    b_th.push(-sx[row * nx + th_i]);
+                }
+                b_th.extend_from_slice(&[0.0, 0.0]);
+                for c_i in 0..n_dec {
+                    a_in.push(-su[row * n_dec + c_i]);
+                }
+                b_in.push(2.0);
+                for th_i in 0..nx {
+                    b_th.push(sx[row * nx + th_i]);
+                }
+                b_th.extend_from_slice(&[0.0, 0.0]);
+            }
+        }
+        let raw_m6t = MpqpRaw {
+            n: n_dec,
+            m: b_in.len(),
+            p: p_dim,
+            k_th: 0,
+            n_eq: 0,
+            flags: 0x03,
+            h: h_mat,
+            f: vec![0.0; n_dec],
+            f_th,
+            a: a_in,
+            b: b_in,
+            b_th,
+            thmin: vec![-2.0, -2.0, -2.0, -2.0, -1.0, -1.0],
+            thmax: vec![2.0, 2.0, 2.0, 2.0, 1.0, 1.0],
+            ath: vec![],
+            bth: vec![],
+            eq: vec![],
+            meta_json: String::new(),
+        };
+        let sol_m6t = solve_with_settings(&raw_m6t, &SolveSettings::default());
+        eprintln!(
+            "m6t: p={}, n={}, nr={}",
+            sol_m6t.p, sol_m6t.n, sol_m6t.n_regions
+        );
+        for (tag, sc, prune) in [
+            ("f64", ScalarType::F64, false),
+            ("f32", ScalarType::F32, false),
+            ("f64_prune", ScalarType::F64, true),
+        ] {
+            let t0 = Instant::now();
+            let opts = CodegenOptions::default()
+                .with_prefix(format!("m6t_{tag}"))
+                .with_scalar(sc)
+                .with_output_indices(vec![0, 1])
+                .with_output_clip(vec![0.0, -1.0], vec![2.0, 1.0])
+                .with_clip_prune_saturated(prune);
+            match empqp_codegen_c::generate_c99(&sol_m6t, &opts) {
+                Ok(g) => eprintln!(
+                    "  m6t {tag}: OK ({:.2}s) laws={} pruned={} nodes={} depth={} flash={}",
+                    t0.elapsed().as_secs_f64(),
+                    g.wcet.fast_bst_n_unique_laws,
+                    g.wcet.fast_bst_pruned_saturated,
+                    g.wcet.ohdd_n_internal,
+                    g.wcet.ohdd_max_depth,
+                    g.wcet.flash_bytes_total
+                ),
+                Err(e) => eprintln!("  m6t {tag}: ERR ({:.2}s): {e}", t0.elapsed().as_secs_f64()),
+            }
+        }
+    }
+
+    let b3_path = base.join("b3.empqpsol");
+    if b3_path.exists() {
+        let sol = ExplicitSolution::load_empqpsol(&b3_path).expect("load b3.empqpsol");
+        eprintln!(
+            "b3.empqpsol: p={}, n={}, nr={}",
+            sol.p, sol.n, sol.n_regions
+        );
+        let t0 = Instant::now();
+        let opts = CodegenOptions::default()
+            .with_prefix("b3_u01")
+            .with_output_indices(vec![0, 1])
+            .with_output_clip(vec![0.0, -1.0], vec![2.0, 1.0]);
+        match empqp_codegen_c::generate_c99(&sol, &opts) {
+            Ok(g) => eprintln!(
+                "  b3 u01: OK ({:.2}s) laws={} nodes={} depth={} flash={}",
+                t0.elapsed().as_secs_f64(),
+                g.wcet.fast_bst_n_unique_laws,
+                g.wcet.ohdd_n_internal,
+                g.wcet.ohdd_max_depth,
+                g.wcet.flash_bytes_total
+            ),
+            Err(e) => eprintln!("  b3 u01: ERR ({:.2}s): {e}", t0.elapsed().as_secs_f64()),
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

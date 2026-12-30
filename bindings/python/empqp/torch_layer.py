@@ -11,7 +11,7 @@ from __future__ import annotations
 import threading
 from typing import Any, Optional, Tuple, Union
 
-from ._ffi import EvalStatus, Evaluator, FallbackPolicy, Problem, Solution
+from ._ffi import EvalStatus, Evaluator, FallbackPolicy, Problem, Solution, _check_u32
 from .cuda import CudaParetoTable, _validate_on_miss, is_cuda_available
 
 _TORCH_LOCK = threading.Lock()
@@ -82,7 +82,11 @@ def _get_cpu_autograd_fn(torch_mod: Any) -> Any:
                             dtype=theta.dtype,
                             device=theta.device,
                         )
-                        ctx.save_for_backward(fz_empty)
+                        miss_empty = torch_mod.zeros(
+                            (0,), dtype=torch_mod.bool, device=theta.device
+                        )
+                        ctx.on_miss = on_miss
+                        ctx.save_for_backward(fz_empty, miss_empty)
                         return z_empty
 
                     finite_rows = np.all(np.isfinite(th_np), axis=1)
@@ -117,27 +121,48 @@ def _get_cpu_autograd_fn(torch_mod: Any) -> Any:
                                 f"Differentiable QP layer encountered {n_miss} missed / "
                                 f"out-of-domain query(s) with on_miss='raise'"
                             )
-                        fill = float("nan") if on_miss == "nan" else 0.0
-                        z_np[miss_mask] = fill
-                        fz_np[miss_mask] = fill
+                        if on_miss == "nan":
+                            z_np[miss_mask] = float("nan")
+                            # Keep saved Jacobian finite (0.0) on missed rows so masked-out
+                            # losses (grad_z[miss] == 0) never trigger 0.0 * NaN = NaN gradient
+                            # poisoning; unmasked non-zero grad_z[miss] still propagates NaN.
+                            fz_np[miss_mask] = 0.0
+                        else:
+                            z_np[miss_mask] = 0.0
+                            fz_np[miss_mask] = 0.0
 
                     z_t = torch_mod.from_numpy(z_np).to(dtype=theta.dtype, device=theta.device)
                     fz_t = torch_mod.from_numpy(fz_np).to(
                         dtype=theta.dtype, device=theta.device
                     )
+                    miss_t = torch_mod.from_numpy(np.ascontiguousarray(miss_mask)).to(
+                        dtype=torch_mod.bool, device=theta.device
+                    )
                     if squeeze:
                         z_t = z_t.squeeze(0)
                         fz_t = fz_t.squeeze(0)
-                    ctx.save_for_backward(fz_t)
+                        miss_t = miss_t.squeeze(0)
+                    ctx.on_miss = on_miss
+                    ctx.save_for_backward(fz_t, miss_t)
                     return z_t
 
                 @staticmethod
                 def backward(ctx: Any, grad_z: Any) -> Tuple[Any, None, None, None]:
-                    (fz,) = ctx.saved_tensors
+                    fz, miss_mask = ctx.saved_tensors
                     if grad_z.ndim == 1:
                         grad_th = torch_mod.mv(fz.transpose(0, 1), grad_z)
                     else:
                         grad_th = torch_mod.bmm(grad_z.unsqueeze(1), fz).squeeze(1)
+                    if ctx.on_miss == "nan":
+                        nan_val = torch_mod.tensor(
+                            float("nan"), dtype=grad_th.dtype, device=grad_th.device
+                        )
+                        if grad_z.ndim == 1:
+                            poison = miss_mask & (grad_z != 0).any()
+                            grad_th = torch_mod.where(poison, nan_val, grad_th)
+                        else:
+                            poison = miss_mask & (grad_z != 0).any(dim=-1)
+                            grad_th = torch_mod.where(poison.unsqueeze(-1), nan_val, grad_th)
                     return grad_th, None, None, None
 
             _CPU_AUTOGRAD_FN = _EmpqpCpuAutogradFn
@@ -151,6 +176,12 @@ def _resolve_device_str(torch_mod: Any, device: Union[str, Any]) -> Tuple[str, i
         if dev_type == "cpu":
             return "cpu", 0
         if dev_type == "cuda":
+            if not torch_mod.cuda.is_available() or not is_cuda_available():
+                raise RuntimeError(
+                    f"CUDA device {device!r} requested, but torch.cuda.is_available()="
+                    f"{torch_mod.cuda.is_available()} and empqp.is_cuda_available()="
+                    f"{is_cuda_available()}. Install the GPU package with `pip install \"empqp[cuda]\"`."
+                )
             idx = device.index if device.index is not None else torch_mod.cuda.current_device()
             return "cuda", int(idx)
         raise ValueError(f"Unsupported device {device!r}; expected 'auto', 'cpu', or 'cuda'")
@@ -162,7 +193,7 @@ def _resolve_device_str(torch_mod: Any, device: Union[str, Any]) -> Tuple[str, i
         if torch_mod.cuda.is_available() and is_cuda_available():
             return "cuda", int(torch_mod.cuda.current_device())
         return "cpu", 0
-    if norm == "cpu":
+    if norm in ("cpu", "cpu:0"):
         return "cpu", 0
     if norm == "cuda" or norm.startswith("cuda:"):
         dev = torch_mod.device(norm)
@@ -209,6 +240,9 @@ def torch_eval(
         Optional CUDA tensor of previous-step region IDs for warm-started GPU evaluation.
     """
     torch = _require_torch()
+    if not isinstance(sol, Solution):
+        raise TypeError(f"`sol` must be an empqp.Solution instance, got {type(sol).__name__}")
+    threads_u32 = _check_u32(threads, "threads")
     policy = _validate_on_miss(on_miss)
     if not isinstance(theta, torch.Tensor):
         raise TypeError(f"`theta` must be a torch.Tensor, got {type(theta).__name__}")
@@ -216,7 +250,7 @@ def torch_eval(
         raise TypeError(f"`theta` must have float32 or float64 dtype, got {theta.dtype}")
 
     if isinstance(device, str) and device.strip().lower() == "auto":
-        if theta.is_cuda:
+        if theta.device.type == "cuda":
             if not is_cuda_available():
                 raise RuntimeError(
                     "`theta` is on CUDA, but empqp CUDA support is unavailable. "
@@ -228,25 +262,44 @@ def torch_eval(
                 if theta.device.index is not None
                 else int(torch.cuda.current_device())
             )
-        else:
+        elif theta.device.type == "cpu":
             dev_type = "cpu"
             dev_idx = 0
+        else:
+            raise ValueError(
+                f"Unsupported tensor device {theta.device!r}; expected a CPU or CUDA tensor"
+            )
     else:
         dev_type, dev_idx = _resolve_device_str(torch, device)
 
     if dev_type == "cuda":
-        if not theta.is_cuda:
-            raise ValueError("`theta` must be a CUDA tensor when `device='cuda'`")
-        table = sol._get_cached_cuda_table(device_id=dev_idx, threads=threads)
+        if theta.device.type != "cuda":
+            raise ValueError(
+                f"`theta` must be a CUDA tensor when `device='cuda'`, got {theta.device}"
+            )
+        table = sol._get_cached_cuda_table(device_id=dev_idx, threads=threads_u32)
         return table.eval_torch_differentiable(
             theta, prev_regions=prev_regions, on_miss=policy
         )
 
-    if theta.is_cuda:
-        raise ValueError("`theta` must be a CPU tensor when `device='cpu'`")
+    if theta.device.type != "cpu":
+        raise ValueError(
+            f"`theta` must be a CPU tensor when `device='cpu'`, got {theta.device}"
+        )
     ev = sol._get_default_evaluator()
     fn = _get_cpu_autograd_fn(torch)
-    return fn.apply(theta, ev, int(threads), policy)
+    return fn.apply(theta, ev, threads_u32, policy)
+
+
+class _UnavailableQpLayer:
+    """Placeholder exported as ``empqp.QpLayer`` when PyTorch is not installed."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        _require_torch()
+
+
+_UnavailableQpLayer.__name__ = "QpLayer"
+_UnavailableQpLayer.__qualname__ = "QpLayer"
 
 
 def _get_qp_layer_cls() -> type:
@@ -254,9 +307,14 @@ def _get_qp_layer_cls() -> type:
     global _QP_LAYER_CLS
     if _QP_LAYER_CLS is not None:
         return _QP_LAYER_CLS
-    torch = _require_torch()
+    try:
+        torch = _require_torch()
+    except ImportError:
+        return _UnavailableQpLayer
     with _TORCH_LOCK:
         if _QP_LAYER_CLS is None:
+
+            _object_setattr = object.__setattr__
 
             class QpLayer(torch.nn.Module):
                 """Differentiable ``torch.nn.Module`` wrapping an explicit :class:`empqp.Solution`.
@@ -277,8 +335,16 @@ def _get_qp_layer_cls() -> type:
                     threads: int = 1,
                 ) -> None:
                     super().__init__()
+                    if not isinstance(sol, Solution):
+                        raise TypeError(
+                            f"`sol` must be an empqp.Solution instance, got {type(sol).__name__}"
+                        )
+                    if problem is not None and not isinstance(problem, Problem):
+                        raise TypeError(
+                            f"`problem` must be an empqp.Problem instance or None, got {type(problem).__name__}"
+                        )
                     self._on_miss = _validate_on_miss(on_miss)
-                    self._threads = int(threads)
+                    self._threads = _check_u32(threads, "threads")
                     self._n = int(sol.n)
                     self._p = int(sol.p)
                     self._num_regions = int(sol.num_regions)
@@ -289,12 +355,16 @@ def _get_qp_layer_cls() -> type:
                         if dev_type == "cuda"
                         else torch.device("cpu")
                     )
-                    self._evaluator: Optional[Evaluator] = None
-                    self._cuda_table: Optional[CudaParetoTable] = None
+                    _object_setattr(self, "_evaluator", None)
+                    _object_setattr(self, "_cuda_table", None)
 
                     if dev_type == "cuda":
-                        self._cuda_table = CudaParetoTable.from_solution(
-                            sol, prob=problem, device_id=dev_idx, threads=self._threads
+                        _object_setattr(
+                            self,
+                            "_cuda_table",
+                            CudaParetoTable.from_solution(
+                                sol, prob=problem, device_id=dev_idx, threads=self._threads
+                            ),
                         )
                     else:
                         fb = (
@@ -302,7 +372,11 @@ def _get_qp_layer_cls() -> type:
                             if problem is not None
                             else FallbackPolicy.EXPLICIT_ONLY
                         )
-                        self._evaluator = Evaluator(sol, problem=problem, fallback=fb)
+                        _object_setattr(
+                            self,
+                            "_evaluator",
+                            Evaluator(sol, problem=problem, fallback=fb, threads=self._threads),
+                        )
 
                 @property
                 def n(self) -> int:
@@ -330,28 +404,123 @@ def _get_qp_layer_cls() -> type:
 
                 @property
                 def closed(self) -> bool:
-                    if self._backend == "cuda":
-                        return self._cuda_table is None or self._cuda_table._handle is None
-                    return self._evaluator is None or self._evaluator.closed
+                    d = self.__dict__
+                    if d.get("_backend") == "cuda":
+                        tbl = d.get("_cuda_table")
+                        return tbl is None or tbl._handle is None
+                    ev = d.get("_evaluator")
+                    return ev is None or ev.closed
 
                 def close(self) -> None:
-                    ev = getattr(self, "_evaluator", None)
-                    self._evaluator = None
+                    # Bypass torch.nn.Module.__getattr__ / __setattr__ so cleanup never touches
+                    # module globals in torch.nn.modules.module that may already be None during
+                    # Python interpreter shutdown.
+                    d = self.__dict__
+                    ev = d.get("_evaluator")
                     if ev is not None:
+                        _object_setattr(self, "_evaluator", None)
                         ev.close()
-                    tbl = getattr(self, "_cuda_table", None)
-                    self._cuda_table = None
+                    tbl = d.get("_cuda_table")
                     if tbl is not None:
+                        _object_setattr(self, "_cuda_table", None)
                         tbl.close()
 
                 def __enter__(self) -> "QpLayer":
+                    if self.closed:
+                        raise RuntimeError("QpLayer has been closed")
                     return self
 
                 def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
                     self.close()
 
                 def __del__(self) -> None:
-                    self.close()
+                    try:
+                        self.close()
+                    except Exception:
+                        pass
+
+                def _check_target_device(self, target_device: Any) -> None:
+                    if target_device is None:
+                        return
+                    target = torch.device(target_device)
+                    cur = self._device
+                    if target.type not in ("cpu", "cuda"):
+                        raise RuntimeError(
+                            f"QpLayer only supports CPU and CUDA devices "
+                            f"(currently {cur}; cannot move to {target})."
+                        )
+                    if target.type != cur.type:
+                        raise RuntimeError(
+                            f"QpLayer device is fixed at construction (currently {cur}); "
+                            f"cannot move to {target}. Construct a new "
+                            f"QpLayer(sol, device={str(target)!r}) instead."
+                        )
+                    if target.type == "cuda":
+                        target_idx = (
+                            int(target.index)
+                            if target.index is not None
+                            else int(torch.cuda.current_device())
+                        )
+                        cur_idx = int(cur.index) if cur.index is not None else 0
+                        if target_idx != cur_idx:
+                            raise RuntimeError(
+                                f"QpLayer CUDA device is fixed at construction (currently {cur}); "
+                                f"cannot move to cuda:{target_idx}. Construct a new "
+                                f"QpLayer(sol, device='cuda:{target_idx}') instead."
+                            )
+
+                def _apply(self, fn: Any, recurse: bool = True) -> "QpLayer":
+                    probe = torch.empty(0, dtype=torch.float64, device=self._device)
+                    moved = fn(probe)
+                    if isinstance(moved, torch.Tensor):
+                        if moved.dtype not in (torch.float32, torch.float64):
+                            raise TypeError(
+                                f"QpLayer only supports torch.float32 and torch.float64, "
+                                f"got {moved.dtype}"
+                            )
+                        self._check_target_device(moved.device)
+                    return super()._apply(fn, recurse=recurse)
+
+                def to(self, *args: Any, **kwargs: Any) -> "QpLayer":
+                    target_dev: Any = kwargs.get("device")
+                    target_dtype: Any = kwargs.get("dtype")
+                    other = kwargs.get("other")
+                    if isinstance(other, torch.Tensor):
+                        target_dev = other.device
+                        target_dtype = other.dtype
+                    for arg in args:
+                        if isinstance(arg, torch.Tensor):
+                            target_dev = arg.device
+                            target_dtype = arg.dtype
+                        elif isinstance(arg, torch.dtype):
+                            target_dtype = arg
+                        elif isinstance(arg, (torch.device, str)):
+                            target_dev = arg
+                        elif isinstance(arg, int) and not isinstance(arg, bool):
+                            target_dev = torch.device(f"cuda:{arg}")
+                    if target_dtype is not None and target_dtype not in (
+                        torch.float32,
+                        torch.float64,
+                    ):
+                        raise TypeError(
+                            f"QpLayer only supports torch.float32 and torch.float64, got {target_dtype}"
+                        )
+                    self._check_target_device(target_dev)
+                    return super().to(*args, **kwargs)
+
+                def cuda(self, device: Optional[Union[int, Any]] = None) -> "QpLayer":
+                    if device is None:
+                        target = torch.device("cuda")
+                    elif isinstance(device, int) and not isinstance(device, bool):
+                        target = torch.device(f"cuda:{device}")
+                    else:
+                        target = torch.device(device)
+                    self._check_target_device(target)
+                    return super().cuda(device)
+
+                def cpu(self) -> "QpLayer":
+                    self._check_target_device(torch.device("cpu"))
+                    return super().cpu()
 
                 def forward(
                     self, theta: Any, *, prev_regions: Optional[Any] = None
@@ -365,24 +534,27 @@ def _get_qp_layer_cls() -> type:
                             f"`theta` must have float32 or float64 dtype, got {theta.dtype}"
                         )
                     if self._backend == "cuda":
-                        if self._cuda_table is None:
+                        tbl = self._cuda_table
+                        if tbl is None:
                             raise RuntimeError("QpLayer has been closed")
-                        if not theta.is_cuda:
+                        if theta.device.type != "cuda":
                             raise ValueError(
-                                f"QpLayer resides on {self._device}, but received a CPU tensor"
+                                f"QpLayer resides on {self._device}, but received a tensor on "
+                                f"{theta.device}"
                             )
-                        return self._cuda_table.eval_torch_differentiable(
+                        return tbl.eval_torch_differentiable(
                             theta, prev_regions=prev_regions, on_miss=self._on_miss
                         )
-                    if self._evaluator is None:
+                    ev = self._evaluator
+                    if ev is None:
                         raise RuntimeError("QpLayer has been closed")
-                    if theta.is_cuda:
+                    if theta.device.type != "cpu":
                         raise ValueError(
-                            "QpLayer resides on CPU, but received a CUDA tensor; "
+                            f"QpLayer resides on CPU, but received a tensor on {theta.device}; "
                             "create QpLayer(..., device='cuda') or move `theta` to CPU"
                         )
                     fn = _get_cpu_autograd_fn(torch)
-                    return fn.apply(theta, self._evaluator, self._threads, self._on_miss)
+                    return fn.apply(theta, ev, self._threads, self._on_miss)
 
                 def extra_repr(self) -> str:
                     return (

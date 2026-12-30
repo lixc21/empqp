@@ -6,7 +6,7 @@
 //! mirrors the exact `static const` C99 tables emitted by [`crate::emit`], with `0 B` static
 //! `.data`/`.bss` RAM.
 
-use crate::{CodegenError, CodegenIndexMode, ScalarType};
+use crate::{CodegenBoundaryPolicy, CodegenError, CodegenIndexMode, ScalarType};
 
 /// Fixed BVH traversal stack capacity emitted in C99 (`uint32_t stack[64]`).
 pub const BVH_STACK_CAP: usize = 64;
@@ -42,38 +42,44 @@ fn check_u32_range(val: usize, field: &'static str) -> Result<(), CodegenError> 
 /// Static embedded memory footprint and worst-case execution time (WCET) metrics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WcetReport {
-    /// Active point-location index backend (`Bvh` or `TondelOhdd`).
+    /// Active point-location index backend (`FastBst`, `Bvh`, or `TondelOhdd`).
     pub index_mode: CodegenIndexMode,
-    /// Total static `.rodata` (Flash) footprint in bytes (domain tables + metadata + index + halfspaces + laws).
+    /// Total static Flash footprint in bytes (domain tables + metadata + index + halfspaces + laws).
+    ///
+    /// In table-driven modes (`Bvh`, `TondelOhdd`, and table-driven `FastBst`), this is the exact
+    /// `.rodata` byte count. In inlined `FastBst` (`fast_bst_is_inlined == true`), `flash_bytes_ohdd`
+    /// and `flash_bytes_total` include a conservative `.text` + literal-pool Flash estimate for the
+    /// branch-compiled inline decision DAG so reported Flash reflects real ROM usage.
     pub flash_bytes_total: usize,
-    /// Static `.rodata` bytes for BVH nodes, BVH bounds, leaf order, leaf bounds, and isolation bitset (`0` in OHDD mode).
+    /// Static `.rodata` bytes for BVH nodes, BVH bounds, leaf order, leaf bounds, and isolation bitset (`0` in OHDD/FastBst mode).
     pub flash_bytes_bvh: usize,
-    /// Static `.rodata` bytes for OHDD internal nodes, plane dictionary, leaf spans, leaf region refs,
-    /// local region midpoints, and isolation bitset (`0` in BVH mode).
+    /// Static Flash bytes for OHDD/FastBst index: exact `.rodata` tables in `TondelOhdd` and
+    /// table-driven `FastBst`, or conservative `.text` + literal-pool estimate plus mapping tables
+    /// in inlined `FastBst` (`0` in BVH mode).
     pub flash_bytes_ohdd: usize,
     /// Static `.rodata` bytes for CSR halfspace offsets, normalized normals `a_hat`, and RHS `b_hat`.
     pub flash_bytes_halfspaces: usize,
-    /// Static `.rodata` bytes for normalized affine control laws `f_hat` and `g_hat`.
+    /// Static `.rodata` bytes for affine control laws (plus optional clip tables when `n_out > 16`).
     pub flash_bytes_laws: usize,
     /// Conservative deterministic stack usage estimate in bytes.
     pub stack_bytes_est: usize,
-    /// Maximum depth of the static flat BVH tree (root depth = 1; `0` in OHDD mode).
+    /// Maximum depth of the static flat BVH tree (root depth = 1; `0` in OHDD/FastBst mode).
     pub max_bvh_depth: usize,
-    /// Maximum depth (longest root-to-leaf path) of the OHDD (`0` in BVH mode or single-leaf OHDD).
+    /// Maximum depth (longest root-to-leaf path) of the OHDD or FastBst DAG (`0` in BVH mode or single-leaf).
     pub ohdd_max_depth: usize,
-    /// Number of internal `12 B` `DictNode12` nodes in the OHDD (`0` in BVH mode).
+    /// Number of internal nodes in the OHDD or FastBst DAG (`0` in BVH mode).
     pub ohdd_n_internal: usize,
-    /// Number of distinct leaves in the OHDD (`0` in BVH mode).
+    /// Number of distinct leaves in the OHDD or unique laws in FastBst (`0` in BVH mode).
     pub ohdd_n_leaves: usize,
-    /// Number of unique canonical/median hyperplanes in the OHDD dictionary (`0` in BVH mode).
+    /// Number of unique split hyperplanes in the OHDD or FastBst dictionary (`0` in BVH mode).
     pub ohdd_n_planes: usize,
-    /// Maximum critical regions inside any single OHDD leaf (`0` in BVH mode).
+    /// Maximum critical regions inside any single OHDD leaf (`1` in FastBst mode, `0` in BVH mode).
     pub ohdd_max_leaf_regions: usize,
-    /// Maximum total halfspaces across regions in any single OHDD leaf (`0` in BVH mode).
+    /// Maximum total halfspaces across regions in any single OHDD leaf (`0` in BVH/FastBst mode).
     pub ohdd_max_leaf_halfspaces: usize,
-    /// Configured maximum alternate dual-branch leaves (`0` for strict zero-backtrack).
+    /// Configured maximum alternate dual-branch leaves (`0` for strict zero-backtrack / FastBst).
     pub ohdd_max_dual_branches: usize,
-    /// Total Zobrist DAG internal + leaf merges achieved during OHDD construction.
+    /// Total DAG internal + leaf merges achieved during OHDD or FastBst construction.
     pub ohdd_dag_merges: usize,
     /// Provably sound static upper bound on halfspace dot products evaluated in a single query.
     pub worst_case_halfspace_dots: usize,
@@ -81,12 +87,18 @@ pub struct WcetReport {
     pub worst_case_flops: usize,
     /// Number of critical regions in the explicit partition.
     pub n_regions: usize,
-    /// Number of flat BVH nodes (internal + leaf; `0` in OHDD mode).
+    /// Number of flat BVH nodes (internal + leaf; `0` in OHDD/FastBst mode).
     pub n_bvh_nodes: usize,
     /// Total number of region halfspaces across all critical regions.
     pub n_halfspaces: usize,
     /// Number of emitted output coordinates (`n_out`, either full `n` or `output_indices.len()`).
     pub n_out: usize,
+    /// Number of unique projected affine control laws in [`CodegenIndexMode::FastBst`] (`0` otherwise).
+    pub fast_bst_n_unique_laws: usize,
+    /// True when [`CodegenIndexMode::FastBst`] emitted direct branch-compiled inline C99 code (`false` otherwise).
+    pub fast_bst_is_inlined: bool,
+    /// Number of constant/saturated regions pruned by verified `clip_prune_saturated` (`0` otherwise).
+    pub fast_bst_pruned_saturated: usize,
 }
 
 /// Static embedded layout sizing flags passed from prepared tables into [`WcetReport`].
@@ -96,6 +108,10 @@ pub(crate) struct BvhWcetLayout {
     pub hs_off_u16: bool,
     pub hs_payload_bytes: usize,
     pub provably_finite_dots: bool,
+    pub storage_scalar: ScalarType,
+    pub boundary_policy: CodegenBoundaryPolicy,
+    pub extra_domain_bytes: usize,
+    pub extra_clip_bytes: usize,
 }
 
 /// Static embedded layout sizing flags for [`CodegenIndexMode::TondelOhdd`].
@@ -111,6 +127,28 @@ pub(crate) struct OhddWcetLayout {
     pub hs_ref_u16: bool,
     pub emit_region_mid: bool,
     pub provably_finite_dots: bool,
+    pub storage_scalar: ScalarType,
+    pub boundary_policy: CodegenBoundaryPolicy,
+    pub extra_domain_bytes: usize,
+    pub extra_clip_bytes: usize,
+}
+
+/// Static embedded layout sizing flags for [`CodegenIndexMode::FastBst`].
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct FastBstWcetLayout {
+    pub is_inlined: bool,
+    pub node_idx_u16: bool,
+    pub law_rep_u16: bool,
+    pub reg_to_law_u16: bool,
+    pub storage_scalar: ScalarType,
+    pub n_domain_vecs: usize,
+    pub n_all_laws: usize,
+    pub n_active_laws: usize,
+    pub pruned_saturated: usize,
+    pub extra_clip_bytes: usize,
+    pub stack_work_vec: bool,
+    /// Conservative `.text` + literal-pool Flash estimate when `is_inlined == true` (`0` in table mode).
+    pub inlined_code_bytes_est: usize,
 }
 
 impl WcetReport {
@@ -130,6 +168,7 @@ impl WcetReport {
         layout: BvhWcetLayout,
     ) -> Result<Self, CodegenError> {
         let s = scalar.size_bytes();
+        let st = layout.storage_scalar.size_bytes();
         let checked_mul = |a: usize, b: usize, ctx: &'static str| -> Result<usize, CodegenError> {
             a.checked_mul(b)
                 .ok_or_else(|| CodegenError::InvalidDimensions(format!("{ctx} overflow")))
@@ -139,18 +178,23 @@ impl WcetReport {
                 .ok_or_else(|| CodegenError::InvalidDimensions(format!("{ctx} overflow")))
         };
 
-        // Domain & normalization tables: dom_lo_pad[p], dom_hi_pad[p], theta_center[p], theta_inv_scale[p], meta.
+        // Domain & normalization tables: dom_lo_pad[p], dom_hi_pad[p], theta_center[p], theta_inv_scale[p], meta (+ optional exact dom_lo/dom_hi).
         let p_bytes = checked_mul(p, s, "domain vector bytes")?;
+        let p_store_bytes = checked_mul(p, st, "table vector bytes")?;
         let domain_vec_bytes = checked_mul(4, p_bytes, "domain tables bytes")?;
-        let flash_bytes_domain = checked_add(domain_vec_bytes, META_STRUCT_BYTES, "domain flash")?;
+        let flash_bytes_domain = checked_add(
+            checked_add(domain_vec_bytes, META_STRUCT_BYTES, "domain flash")?,
+            layout.extra_domain_bytes,
+            "extra domain flash",
+        )?;
 
         // BVH tables:
         // - bvh_nodes[n_bvh_nodes] : 2 x (uint16_t = 4 B or uint32_t = 8 B)
-        // - bvh_bounds[n_bvh_nodes * 2 * p] : scalar
+        // - bvh_bounds[n_bvh_nodes * 2 * p] : storage_scalar
         // - bvh_order[n_regions] + reg_to_pos[n_regions] : 2 x (uint16_t = 2 B or uint32_t = 4 B)
-        // - leaf_bounds[n_regions * 2 * p] : scalar
+        // - leaf_bounds[n_regions * 2 * p] : storage_scalar
         // - region_isolated[(n_regions + 7) / 8] : uint8_t
-        let two_p_s = checked_mul(2, p_bytes, "aabb stride bytes")?;
+        let two_p_s = checked_mul(2, p_store_bytes, "aabb stride bytes")?;
         let node_b = if layout.bvh_idx_u16 { 4usize } else { 8usize };
         let order_pair_b = if layout.bvh_idx_u16 { 4usize } else { 8usize };
         let bvh_nodes_bytes = checked_mul(n_bvh_nodes, node_b, "bvh_nodes bytes")?;
@@ -182,11 +226,15 @@ impl WcetReport {
             checked_add(hs_offsets_bytes, layout.hs_payload_bytes, "halfspace flash")?;
 
         // Affine law tables (interleaved `[f_0..f_{p-1}, g]`):
-        // - laws[n_regions * n_out * (p + 1)] : scalar
+        // - laws[n_regions * n_out * (p + 1)] : storage_scalar
         let nr_nout = checked_mul(n_regions, n_out, "n_regions * n_out")?;
-        let f_hat_bytes = checked_mul(nr_nout, p_bytes, "f_hat bytes")?;
-        let g_hat_bytes = checked_mul(nr_nout, s, "g_hat bytes")?;
-        let flash_bytes_laws = checked_add(f_hat_bytes, g_hat_bytes, "laws flash")?;
+        let f_hat_bytes = checked_mul(nr_nout, p_store_bytes, "f_hat bytes")?;
+        let g_hat_bytes = checked_mul(nr_nout, st, "g_hat bytes")?;
+        let flash_bytes_laws = checked_add(
+            checked_add(f_hat_bytes, g_hat_bytes, "laws flash")?,
+            layout.extra_clip_bytes,
+            "clip flash",
+        )?;
 
         let flash_bytes_total = checked_add(
             checked_add(flash_bytes_domain, flash_bytes_bvh, "flash total 1")?,
@@ -204,7 +252,12 @@ impl WcetReport {
 
         // Provably sound worst-case arithmetic FLOPs per `<prefix>_eval`.
         let two_p = checked_mul(2, p, "2 * p")?;
-        let norm_flops = checked_mul(3, p, "norm + finiteness flops")?;
+        let norm_mult = if layout.boundary_policy == CodegenBoundaryPolicy::Strict {
+            3usize
+        } else {
+            4usize
+        };
+        let norm_flops = checked_mul(norm_mult, p, "norm + finiteness flops")?;
         let shift_flops = checked_mul(4, p, "midpoint shift flops")?;
         let ten_p = checked_mul(10, p, "10 * p dist2 flops")?;
         let bvh_dist2_flops = checked_mul(n_overlap_internal_nodes, ten_p, "bvh dist2 flops")?;
@@ -214,6 +267,30 @@ impl WcetReport {
         let hs_extra = 1usize + usize::from(!layout.provably_finite_dots);
         let hs_per_dot = checked_add(dot_flops, hs_extra, "hs flops per dot")?;
         let hs_flops = checked_mul(worst_case_halfspace_dots, hs_per_dot, "halfspace flops")?;
+        // Under `Extrapolate`, a Pass-1 miss triggers a Pass-2 nearest-AABB + unbounded
+        // minimum-violation BVH walk bounded by all nodes and all region halfspaces.
+        let (total_worst_hs_dots, extrap_flops) =
+            if layout.boundary_policy == CodegenBoundaryPolicy::Extrapolate {
+                let extra_dots = n_halfspaces;
+                let total_dots =
+                    checked_add(worst_case_halfspace_dots, extra_dots, "bvh extrap hs dots")?;
+                let box_per_node = checked_add(checked_mul(6, p, "6 * p")?, 2, "6*p + 2")?;
+                let box_per_leaf = checked_add(checked_mul(3, p, "3 * p")?, 1, "3*p + 1")?;
+                let extrap_box_flops = checked_add(
+                    checked_mul(n_bvh_nodes, box_per_node, "bvh extrap node box flops")?,
+                    checked_mul(n_regions, box_per_leaf, "bvh extrap leaf box flops")?,
+                    "bvh extrap box flops",
+                )?;
+                let extrap_hs_per_dot = checked_add(dot_flops, 2, "extrap hs flops per dot")?;
+                let extrap_hs_flops =
+                    checked_mul(extra_dots, extrap_hs_per_dot, "bvh extrap hs flops")?;
+                (
+                    total_dots,
+                    checked_add(extrap_box_flops, extrap_hs_flops, "bvh extrap flops")?,
+                )
+            } else {
+                (worst_case_halfspace_dots, 0usize)
+            };
         let tie_flops = checked_mul(
             worst_case_stabbing_regions.saturating_sub(1),
             2,
@@ -235,9 +312,13 @@ impl WcetReport {
                 "norm + shift + dist2 flops",
             )?,
             checked_add(
-                checked_add(hs_flops, tie_flops, "hs + tie flops")?,
+                checked_add(
+                    checked_add(hs_flops, extrap_flops, "hs + extrap flops")?,
+                    tie_flops,
+                    "hs + extrap + tie flops",
+                )?,
                 law_flops,
-                "hs + tie + law flops",
+                "hs + extrap + tie + law flops",
             )?,
             "worst_case_flops",
         )?;
@@ -249,7 +330,7 @@ impl WcetReport {
         check_u32_range(n_halfspaces, "n_halfspaces")?;
         check_u32_range(max_bvh_depth, "max_bvh_depth")?;
         check_u32_range(stack_bytes_est, "stack_bytes_est")?;
-        check_u32_range(worst_case_halfspace_dots, "worst_case_halfspace_dots")?;
+        check_u32_range(total_worst_hs_dots, "worst_case_halfspace_dots")?;
         // 32-bit `size_t` safety: verify every emitted flat array length and total Flash bytes fit in uint32_t.
         check_u32_range(
             checked_mul(n_bvh_nodes, two_p, "bvh_bounds elems")?,
@@ -287,12 +368,15 @@ impl WcetReport {
             ohdd_max_leaf_halfspaces: 0,
             ohdd_max_dual_branches: 0,
             ohdd_dag_merges: 0,
-            worst_case_halfspace_dots,
+            worst_case_halfspace_dots: total_worst_hs_dots,
             worst_case_flops,
             n_regions,
             n_bvh_nodes,
             n_halfspaces,
             n_out,
+            fast_bst_n_unique_laws: 0,
+            fast_bst_is_inlined: false,
+            fast_bst_pruned_saturated: 0,
         })
     }
 
@@ -327,6 +411,10 @@ impl WcetReport {
             hs_ref_u16: false,
             emit_region_mid: true,
             provably_finite_dots: false,
+            storage_scalar: scalar,
+            boundary_policy: CodegenBoundaryPolicy::Strict,
+            extra_domain_bytes: 0,
+            extra_clip_bytes: 0,
         };
         Self::compute_ohdd_with_visits(
             p,
@@ -368,6 +456,7 @@ impl WcetReport {
         layout: OhddWcetLayout,
     ) -> Result<Self, CodegenError> {
         let s = scalar.size_bytes();
+        let st = layout.storage_scalar.size_bytes();
         let checked_mul = |a: usize, b: usize, ctx: &'static str| -> Result<usize, CodegenError> {
             a.checked_mul(b)
                 .ok_or_else(|| CodegenError::InvalidDimensions(format!("{ctx} overflow")))
@@ -379,18 +468,23 @@ impl WcetReport {
 
         // Domain & normalization tables: dom_lo_pad[p], dom_hi_pad[p], theta_center[p], theta_inv_scale[p], meta.
         let p_bytes = checked_mul(p, s, "domain vector bytes")?;
-        let plane_row_bytes = checked_mul(checked_add(p, 1, "p + 1")?, s, "plane row bytes")?;
+        let p_store_bytes = checked_mul(p, st, "table vector bytes")?;
+        let plane_row_bytes = checked_mul(checked_add(p, 1, "p + 1")?, st, "plane row bytes")?;
         let domain_vec_bytes = checked_mul(4, p_bytes, "domain tables bytes")?;
-        let flash_bytes_domain = checked_add(domain_vec_bytes, META_STRUCT_BYTES, "domain flash")?;
+        let flash_bytes_domain = checked_add(
+            checked_add(domain_vec_bytes, META_STRUCT_BYTES, "domain flash")?,
+            layout.extra_domain_bytes,
+            "extra domain flash",
+        )?;
 
         // OHDD tables:
         // - If ohdd_n_internal > 0:
         //   * ohdd_nodes[ohdd_n_internal] : 6 B (uint16_t) or 12 B (uint32_t)
-        //   * ohdd split planes share in unified `planes` table: ohdd_n_planes * (p + 1) * s
+        //   * ohdd split planes share in unified `planes` table: ohdd_n_planes * (p + 1) * st
         // - Always:
         //   * ohdd_leaf_offs[ohdd_n_leaves + 1] : 2 B (uint16_t) or 4 B (uint32_t)
         //   * ohdd_leaf_regs[ohdd_total_leaf_refs] : 2 B (uint16_t) or 4 B (uint32_t)
-        //   * region_mid[n_regions * p] : scalar (ONLY when `emit_region_mid == true`)
+        //   * region_mid[n_regions * p] : storage_scalar (ONLY when `emit_region_mid == true`)
         //   * region_isolated[(n_regions + 7) / 8] : uint8_t
         let internal_and_planes_bytes = if ohdd_n_internal > 0 {
             let node_b = if layout.node_idx_u16 { 6usize } else { 12usize };
@@ -410,7 +504,7 @@ impl WcetReport {
         let leaf_regs_bytes =
             checked_mul(ohdd_total_leaf_refs, leaf_reg_elem, "ohdd_leaf_regs bytes")?;
         let region_mid_bytes = if layout.emit_region_mid {
-            checked_mul(n_regions, p_bytes, "region_mid bytes")?
+            checked_mul(n_regions, p_store_bytes, "region_mid bytes")?
         } else {
             0
         };
@@ -450,9 +544,13 @@ impl WcetReport {
 
         // Affine law tables (interleaved `[f_0..f_{p-1}, g]`):
         let nr_nout = checked_mul(n_regions, n_out, "n_regions * n_out")?;
-        let f_hat_bytes = checked_mul(nr_nout, p_bytes, "f_hat bytes")?;
-        let g_hat_bytes = checked_mul(nr_nout, s, "g_hat bytes")?;
-        let flash_bytes_laws = checked_add(f_hat_bytes, g_hat_bytes, "laws flash")?;
+        let f_hat_bytes = checked_mul(nr_nout, p_store_bytes, "f_hat bytes")?;
+        let g_hat_bytes = checked_mul(nr_nout, st, "g_hat bytes")?;
+        let flash_bytes_laws = checked_add(
+            checked_add(f_hat_bytes, g_hat_bytes, "laws flash")?,
+            layout.extra_clip_bytes,
+            "clip flash",
+        )?;
 
         let flash_bytes_total = checked_add(
             checked_add(flash_bytes_domain, flash_bytes_ohdd, "flash total 1")?,
@@ -474,9 +572,12 @@ impl WcetReport {
         } else {
             0
         };
+        // Conservative call-chain overhead for Tondel OHDD (`_eval` -> `_locate_normalized` ->
+        // `_scan_ohdd_leaf` -> `_check_region_leaf`, safe even under `-O0`).
+        const TONDEL_FRAME_OVERHEAD_BYTES: usize = FRAME_OVERHEAD_BYTES + 128;
         let raw_stack = checked_add(
             checked_add(dual_stack_bytes, p_bytes, "stack arrays")?,
-            FRAME_OVERHEAD_BYTES,
+            TONDEL_FRAME_OVERHEAD_BYTES,
             "stack frame",
         )?;
         let stack_bytes_est = raw_stack.div_ceil(16) * 16;
@@ -505,7 +606,12 @@ impl WcetReport {
             n_paths
         };
         let two_p = checked_mul(2, p, "2 * p")?;
-        let norm_flops = checked_mul(3, p, "norm + finiteness flops")?;
+        let norm_mult = if layout.boundary_policy == CodegenBoundaryPolicy::Strict {
+            3usize
+        } else {
+            4usize
+        };
+        let norm_flops = checked_mul(norm_mult, p, "norm + finiteness flops")?;
         let shift_flops = if layout.emit_region_mid { p } else { 0 };
         let trav_extra = if ohdd_max_dual_branches == 0 {
             if layout.provably_finite_dots {
@@ -524,9 +630,23 @@ impl WcetReport {
         let hs_dot_cost = checked_add(dot_flops, hs_extra, "ohdd hs dot cost")?;
         let trav_dots = checked_mul(trav_paths, ohdd_max_depth, "ohdd traversal dots")?;
         let trav_flops = checked_mul(trav_dots, trav_dot_cost, "ohdd traversal flops")?;
-        let worst_case_halfspace_dots =
-            checked_mul(n_paths, ohdd_max_leaf_halfspaces, "ohdd worst hs dots")?;
-        let hs_flops = checked_mul(worst_case_halfspace_dots, hs_dot_cost, "ohdd hs flops")?;
+        let pass1_hs_dots = checked_mul(n_paths, ohdd_max_leaf_halfspaces, "ohdd worst hs dots")?;
+        let pass1_hs_flops = checked_mul(pass1_hs_dots, hs_dot_cost, "ohdd hs flops")?;
+        // Under `Extrapolate`, a Pass-1 miss rescans at most the `n_paths` visited leaves via
+        // `s_scan_ohdd_leaf_extrap` + `s_leaf_violation_unbounded`.
+        let (worst_case_halfspace_dots, hs_flops) = if layout.boundary_policy
+            == CodegenBoundaryPolicy::Extrapolate
+        {
+            let extrap_dots = pass1_hs_dots;
+            let extrap_dot_cost = checked_add(dot_flops, 2, "ohdd extrap hs dot cost")?;
+            let extrap_flops = checked_mul(extrap_dots, extrap_dot_cost, "ohdd extrap hs flops")?;
+            (
+                checked_add(pass1_hs_dots, extrap_dots, "ohdd total hs dots")?,
+                checked_add(pass1_hs_flops, extrap_flops, "ohdd total hs flops")?,
+            )
+        } else {
+            (pass1_hs_dots, pass1_hs_flops)
+        };
         let worst_leaf_regs = checked_mul(n_paths, ohdd_max_leaf_regions, "ohdd worst leaf regs")?;
         let tie_flops = checked_mul(worst_leaf_regs.saturating_sub(1), 2, "tie-break flops")?;
         let law_per_out = match scalar {
@@ -614,6 +734,140 @@ impl WcetReport {
             n_bvh_nodes: 0,
             n_halfspaces,
             n_out,
+            fast_bst_n_unique_laws: 0,
+            fast_bst_is_inlined: false,
+            fast_bst_pruned_saturated: 0,
+        })
+    }
+
+    /// Compute exact static Flash, Stack, and WCET FLOP bounds for [`CodegenIndexMode::FastBst`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_fast_bst(
+        p: usize,
+        n_out: usize,
+        n_regions: usize,
+        n_halfspaces: usize,
+        n_nodes: usize,
+        n_planes: usize,
+        max_depth: usize,
+        dag_merges: usize,
+        worst_case_flops: usize,
+        scalar: ScalarType,
+        layout: FastBstWcetLayout,
+    ) -> Result<Self, CodegenError> {
+        let s = scalar.size_bytes();
+        let st = layout.storage_scalar.size_bytes();
+        let checked_mul = |a: usize, b: usize, ctx: &'static str| -> Result<usize, CodegenError> {
+            a.checked_mul(b)
+                .ok_or_else(|| CodegenError::InvalidDimensions(format!("{ctx} overflow")))
+        };
+        let checked_add = |a: usize, b: usize, ctx: &'static str| -> Result<usize, CodegenError> {
+            a.checked_add(b)
+                .ok_or_else(|| CodegenError::InvalidDimensions(format!("{ctx} overflow")))
+        };
+
+        let p_bytes = checked_mul(p, s, "domain vector bytes")?;
+        let p_store_bytes = checked_mul(p, st, "table vector bytes")?;
+        let plane_row_bytes = checked_mul(checked_add(p, 1, "p + 1")?, st, "plane row bytes")?;
+        let domain_vec_bytes = checked_mul(layout.n_domain_vecs, p_bytes, "domain tables bytes")?;
+        let flash_bytes_domain = checked_add(domain_vec_bytes, META_STRUCT_BYTES, "domain flash")?;
+
+        // FastBst index Flash:
+        // - Mode B (table-driven, n_nodes > 0): exact `.rodata` for nodes[n_nodes] + planes[n_planes * (p + 1)]
+        // - Mode A (inlined): conservative `.text` + literal-pool estimate for branch-compiled inline DAG
+        // - Always: law_rep_region[n_active_laws] + reg_to_law[n_regions]
+        let table_index_bytes = if !layout.is_inlined && n_nodes > 0 {
+            let node_b = if layout.node_idx_u16 { 6usize } else { 12usize };
+            let nodes_b = checked_mul(n_nodes, node_b, "fast_bst nodes bytes")?;
+            let planes_b = checked_mul(n_planes, plane_row_bytes, "fast_bst planes bytes")?;
+            checked_add(nodes_b, planes_b, "fast_bst table index bytes")?
+        } else if layout.is_inlined {
+            layout.inlined_code_bytes_est
+        } else {
+            0
+        };
+        let rep_elem = if layout.law_rep_u16 { 2usize } else { 4usize };
+        let law_rep_bytes = checked_mul(layout.n_active_laws.max(1), rep_elem, "law_rep bytes")?;
+        let r2l_elem = if layout.reg_to_law_u16 {
+            2usize
+        } else {
+            4usize
+        };
+        let reg_to_law_bytes = checked_mul(n_regions, r2l_elem, "reg_to_law bytes")?;
+        let flash_bytes_ohdd = checked_add(
+            table_index_bytes,
+            checked_add(law_rep_bytes, reg_to_law_bytes, "fast_bst map bytes")?,
+            "fast_bst total index flash",
+        )?;
+
+        // Unique laws table: `[n_all_laws * n_out * (p + 1)]` in `storage_scalar`.
+        let nl_nout = checked_mul(layout.n_all_laws.max(1), n_out, "n_laws * n_out")?;
+        let f_bytes = checked_mul(nl_nout, p_store_bytes, "unique_laws f bytes")?;
+        let g_bytes = checked_mul(nl_nout, st, "unique_laws g bytes")?;
+        let flash_bytes_laws = checked_add(
+            checked_add(f_bytes, g_bytes, "unique_laws flash")?,
+            layout.extra_clip_bytes,
+            "clip flash",
+        )?;
+
+        let flash_bytes_total = checked_add(
+            checked_add(flash_bytes_domain, flash_bytes_ohdd, "flash total 1")?,
+            flash_bytes_laws,
+            "flash total 2",
+        )?;
+
+        let work_stack = if layout.stack_work_vec { p_bytes } else { 0 };
+        let raw_stack = checked_add(work_stack, FRAME_OVERHEAD_BYTES, "fast_bst stack")?;
+        let stack_bytes_est = raw_stack.div_ceil(16) * 16;
+
+        check_u32_range(p, "n_params")?;
+        check_u32_range(n_out, "n_out")?;
+        check_u32_range(n_regions, "n_regions")?;
+        check_u32_range(n_halfspaces, "n_halfspaces")?;
+        check_u32_range(
+            checked_add(n_nodes, layout.n_active_laws, "fast_bst max child")?,
+            "fast_bst_max_child",
+        )?;
+        check_u32_range(n_planes, "fast_bst_n_planes")?;
+        check_u32_range(stack_bytes_est, "stack_bytes_est")?;
+        check_u32_range(flash_bytes_total, "flash_bytes_total")?;
+        if !layout.is_inlined && n_nodes > 0 {
+            check_u32_range(
+                checked_mul(n_planes, checked_add(p, 1, "p + 1")?, "fbst planes elems")?,
+                "fbst_planes_elems",
+            )?;
+        }
+        check_u32_range(
+            checked_mul(nl_nout, checked_add(p, 1, "p + 1")?, "unique_laws elems")?,
+            "unique_laws_elems",
+        )?;
+
+        Ok(Self {
+            index_mode: CodegenIndexMode::FastBst,
+            flash_bytes_total,
+            flash_bytes_bvh: 0,
+            flash_bytes_ohdd,
+            flash_bytes_halfspaces: 0,
+            flash_bytes_laws,
+            stack_bytes_est,
+            max_bvh_depth: 0,
+            ohdd_max_depth: max_depth,
+            ohdd_n_internal: n_nodes,
+            ohdd_n_leaves: layout.n_active_laws,
+            ohdd_n_planes: n_planes,
+            ohdd_max_leaf_regions: 1,
+            ohdd_max_leaf_halfspaces: 0,
+            ohdd_max_dual_branches: 0,
+            ohdd_dag_merges: dag_merges,
+            worst_case_halfspace_dots: 0,
+            worst_case_flops,
+            n_regions,
+            n_bvh_nodes: 0,
+            n_halfspaces,
+            n_out,
+            fast_bst_n_unique_laws: layout.n_active_laws,
+            fast_bst_is_inlined: layout.is_inlined,
+            fast_bst_pruned_saturated: layout.pruned_saturated,
         })
     }
 }

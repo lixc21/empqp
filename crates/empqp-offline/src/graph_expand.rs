@@ -1918,6 +1918,7 @@ fn classify_candidate_ext_hops<'a, 'raw: 'a, B: GraphBackend<'a, 'raw>>(
                 let used_t2 = sys.used_qr_protection || sys.used_eft_ir;
                 let used_ns = sys.used_nullspace;
                 let used_eft = sys.used_eft_ir;
+                let ambig_kept = sys.ambiguous_radius_kept;
                 let can_cache_sys = sys.q_rows > 0;
                 let cached_sys = if can_cache_sys {
                     Some(backend.scratch().kkt_ws.box_sys(sys))
@@ -1925,24 +1926,28 @@ fn classify_candidate_ext_hops<'a, 'raw: 'a, B: GraphBackend<'a, 'raw>>(
                     backend.scratch().kkt_ws.recycle_sys(sys);
                     None
                 };
-                let is_rad_lb = !cheb.r_upper_64.is_finite()
+                let is_rad_lb = cheb.r_lower_64 < params.r_cut
+                    || !cheb.r_upper_64.is_finite()
                     || (cheb.r_upper_64 - cheb.radius) > 5e-7 * (1.0 + cheb.radius.abs());
-                push_entry = Some(PendingEntry::new(
-                    canon_key.clone(),
-                    cheb.center,
-                    cheb.radius,
-                    cheb.r_lower_64,
-                    is_rad_lb,
-                    used_mgs,
-                    used_t2,
-                    used_ns,
-                    used_eft,
-                    st == CellState::Thin,
-                    max_kkt_residual,
-                    cached_sys,
-                    None,
-                    params.r_cut,
-                ));
+                push_entry = Some(
+                    PendingEntry::new(
+                        canon_key.clone(),
+                        cheb.center,
+                        cheb.radius,
+                        cheb.r_lower_64,
+                        is_rad_lb,
+                        used_mgs,
+                        used_t2,
+                        used_ns,
+                        used_eft,
+                        st == CellState::Thin,
+                        max_kkt_residual,
+                        cached_sys,
+                        None,
+                        params.r_cut,
+                    )
+                    .with_ambiguous_radius_kept(ambig_kept),
+                );
             } else {
                 backend.scratch().kkt_ws.recycle_sys(sys);
             }

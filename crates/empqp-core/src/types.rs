@@ -18,8 +18,11 @@ use std::fmt;
 
 use crate::cpu::fmadd;
 
-/// Frozen hard numerical lower bound on normalized Chebyshev radius (`R_MIN = 1e-7`).
+/// Default normalized Chebyshev radius cutoff (`R_MIN = 1e-7`).
 pub const R_MIN: f64 = 1e-7;
+
+/// Hard numerical lower bound for explicit user-supplied `min_norm_radius` (`1e-10`).
+pub const R_MIN_FLOOR: f64 = 1e-10;
 
 /// Standard benchmark-aligned normalized Chebyshev radius (`1e-6`).
 pub const BENCHMARK_RADIUS: f64 = 1e-6;
@@ -202,17 +205,23 @@ impl Default for OutputOptions {
 /// Official `empQP 1.0` solver configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SolveSettings {
-    /// Minimum normalized Chebyshev radius (`>= R_MIN = 1e-7`, finite).
+    /// Minimum normalized Chebyshev radius (`>= R_MIN_FLOOR = 1e-10`, finite; default `R_MIN = 1e-7`).
     pub min_norm_radius: f64,
     /// Number of worker threads (`1` = deterministic single-thread path).
     pub threads: usize,
     pub limits: ResourceLimits,
     pub output: OutputOptions,
     /// Per-leaf visited budget for density-adaptive cooperative coarse-leaf domain decomposition:
-    /// `0` = automatic (active when `max_memory_bytes > 0 && sink.is_count_only()`, using a single
-    /// coarse leaf capped at `0.55 * max_memory_bytes` shared by all threads; monolithic otherwise);
+    /// `0` = automatic (active when `max_memory_bytes > 0 && (sink.is_count_only() || sink.is_lipschitz_only())`,
+    /// using a single coarse leaf capped at `0.55 * max_memory_bytes` shared by all threads; monolithic otherwise);
     /// `> 0` = force domain decomposition at this per-leaf visited budget.
     pub decomp_budget: usize,
+    /// When `false` (default in `v1.0.1`), critical regions whose certified Chebyshev radius interval
+    /// `[r_lower, r_upper]` straddles `min_norm_radius` after 106-bit `Dd` tightening continue safely
+    /// (keep-biased if KKT `<= 1e-9` with positive nominal radius, or demoted to `Thin`/`ZeroOrSubEps`
+    /// if nominal radius `<= 0`) and are counted in `SolveDiagnostics::n_ambiguous_radius_*`.
+    /// Set `true` to restore `v1.0.0` strict fail-closed `NumericalError` on ambiguous `r_cut` intervals.
+    pub strict_radius_cut: bool,
 }
 
 impl Default for SolveSettings {
@@ -223,6 +232,7 @@ impl Default for SolveSettings {
             limits: ResourceLimits::default(),
             output: OutputOptions::default(),
             decomp_budget: 0,
+            strict_radius_cut: false,
         }
     }
 }
@@ -242,7 +252,7 @@ impl SolveSettings {
     }
 
     pub fn validate(&self) -> Result<(), SolveStatus> {
-        if !self.min_norm_radius.is_finite() || self.min_norm_radius < R_MIN {
+        if !self.min_norm_radius.is_finite() || self.min_norm_radius < R_MIN_FLOOR {
             return Err(SolveStatus::InvalidInput);
         }
         if self.threads == 0 {
@@ -318,6 +328,23 @@ pub struct RegionView<'a> {
     pub flags: RegionFlags,
 }
 
+/// Constant-memory aggregated Lipschitz summary for streaming / domain-decomposed reduction.
+///
+/// Tracks worst-case induced matrix norms (`L2` spectral, `L1` max-col-sum, `Linf` max-row-sum,
+/// and Frobenius) of the primal law `F_z` (or projected `C * F_z` / row sub-slice `F_z[rows, :]`),
+/// together with the worst-case witness (`cheb_center_orig` and `active_set`) achieving `max_spectral_norm`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LipschitzSummary {
+    pub n_regions: usize,
+    pub max_spectral_norm: f64,
+    pub max_frobenius_norm: f64,
+    pub max_l1_norm: f64,
+    pub max_linf_norm: f64,
+    pub worst_region_idx: Option<usize>,
+    pub worst_cheb_center_orig: Vec<f64>,
+    pub worst_active_set: Vec<u32>,
+}
+
 /// Streaming sink receiving kept critical regions during enumeration.
 pub trait RegionSink {
     fn on_region(&mut self, view: &RegionView<'_>) -> Result<(), SolveStatus>;
@@ -355,6 +382,66 @@ pub trait RegionSink {
         _n_qr_protected: usize,
     ) -> bool {
         false
+    }
+
+    /// True when the sink only aggregates constant-memory streaming Lipschitz bounds (`max_R ||F_R||_2`)
+    /// and does not retain per-region halfspaces or laws.
+    fn is_lipschitz_only(&self) -> bool {
+        false
+    }
+
+    /// True when the sink implements bulk summary ingestion via [`Self::accept_lipschitz_summary`].
+    fn supports_lipschitz_summary(&self) -> bool {
+        false
+    }
+
+    /// Optional output projection `y* = C z* + d` applied before computing streaming Lipschitz norms
+    /// (`||C F_z||` instead of `||F_z||`).
+    fn lipschitz_output_map(&self) -> Option<&OutputMap> {
+        None
+    }
+
+    /// Optional primal row sub-slice indices (e.g. `u0` rows `[0..nu]`) applied before computing
+    /// streaming Lipschitz norms (`||F_z[rows, :]||`), avoiding matrix multiplication overhead when
+    /// only a subset of primal outputs is needed.
+    fn lipschitz_row_indices(&self) -> Option<&[usize]> {
+        None
+    }
+
+    /// Constant-memory bulk commit hook for Lipschitz-only sinks (returns `true` if handled).
+    fn accept_lipschitz_summary(
+        &mut self,
+        _n_regions: usize,
+        _max_spectral_norm: f64,
+        _max_frobenius_norm: f64,
+        _worst_region_idx: Option<usize>,
+    ) -> bool {
+        false
+    }
+
+    /// Rich constant-memory bulk commit hook for Lipschitz-only sinks including `L1`, `Linf`,
+    /// and worst-case witness (`cheb_center_orig`, `active_set`).
+    fn accept_lipschitz_summary_ex(&mut self, summary: &LipschitzSummary) -> bool {
+        self.accept_lipschitz_summary(
+            summary.n_regions,
+            summary.max_spectral_norm,
+            summary.max_frobenius_norm,
+            summary.worst_region_idx,
+        )
+    }
+
+    /// Record monotone-maximum Lipschitz bounds observed prior to a transactional split or timeout
+    /// rollback so partial progress (`max_L2`) is never lost.
+    fn observe_lipschitz_bound(&mut self, _max_spectral_norm: f64, _max_frobenius_norm: f64) {}
+
+    /// Rich monotone-maximum Lipschitz observation hook including `L1`, `Linf`, and worst witness.
+    fn observe_lipschitz_bound_ex(&mut self, summary: &LipschitzSummary) {
+        self.observe_lipschitz_bound(summary.max_spectral_norm, summary.max_frobenius_norm);
+    }
+
+    /// Current live maximum spectral norm `max_L2` observed so far, if tracked by this sink.
+    fn live_max_l2(&self) -> Option<f64> {
+        None
     }
 }
 
@@ -468,6 +555,12 @@ pub struct SolveDiagnostics {
     pub n_thin_traversed: usize,
     pub n_zero_vol_skipped: usize,
     pub n_licq: usize,
+    /// Number of `r_cut`-straddling regions safely kept (keep-biased, KKT `<= 1e-9`) when
+    /// `SolveSettings::strict_radius_cut == false`.
+    pub n_ambiguous_radius_kept: usize,
+    /// Number of `r_cut`-straddling sub-cutoff/zero-nominal regions safely demoted to `Thin`/`ZeroOrSubEps`
+    /// when `SolveSettings::strict_radius_cut == false`.
+    pub n_ambiguous_radius_thin: usize,
     pub n_qr_protected: usize,
     pub n_eft_ir_calls: usize,
     pub n_ray_rescues: usize,

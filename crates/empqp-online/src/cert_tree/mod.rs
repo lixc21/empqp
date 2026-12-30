@@ -38,8 +38,8 @@ use crate::index::simd_index;
 use crate::solver::{OnlineSolver, OnlineStatus, OnlineWorkspace};
 
 use ldlt_daqp::{
-    flops_for_saddle_polish, flops_for_verify_kkt_fast, flops_for_verify_kkt_orig,
-    solve_from_prefactored_with_cert_ws, DaqpSolveOutcome,
+    flops_for_online_fallback, flops_for_saddle_polish, flops_for_verify_kkt_fast,
+    flops_for_verify_kkt_orig, solve_from_prefactored_with_cert_ws, DaqpSolveOutcome,
 };
 
 /// Hard original-space scaled KKT acceptance threshold matching the `empQP 1.0` contract.
@@ -278,7 +278,7 @@ fn build_schur_core_from_raw(raw: &MpqpRaw) -> Result<SchurQpCore, String> {
     };
     let prep = PreprocessedPartition::build(&dummy_sol, Some(raw), 1e-8, false, 1)?;
     prep.qp_core.ok_or_else(|| {
-        "failed to construct SchurQpCore (non-strictly-convex or rank-deficient equalities)"
+        "failed to construct SchurQpCore (Hessian not strictly positive definite on equality nullspace or rank-deficient equalities)"
             .to_string()
     })
 }
@@ -467,12 +467,13 @@ impl CertifiedActiveSetTree {
 
         let in_box = self.in_root_box(th_p);
         let in_domain = in_box && self.in_root_poly_cuts(th_p);
-        let guaranteed_fast = leaf.certified
+        let certified_in_domain = leaf.certified && in_domain;
+        let guaranteed_fast = certified_in_domain
             && leaf.fast_accept_guaranteed
             && self.qp.n_eq == 0
-            && self.qp.well_conditioned_ru
-            && in_domain;
+            && self.qp.well_conditioned_ru;
 
+        let mut daqp_fail_flops = 0u64;
         ws.act_out.clear();
         if let Some(ru_inf) = eval_ru_with_inf(&self.qp, th_p, &mut ws.ru, tier) {
             match solve_from_prefactored_with_cert_ws(
@@ -509,7 +510,7 @@ impl CertifiedActiveSetTree {
                             && act_res_comp_ub <= 1e-10
                             && fast_cert.max_lam < 1e4;
                         if sentinel_ok {
-                            stats.certified_leaf = leaf.certified;
+                            stats.certified_leaf = certified_in_domain;
                             stats.leaf_id = leaf_idx as u32;
                             stats.kkt_res = stats.kkt_res.max(act_res_comp_ub);
                             return (true, stats);
@@ -593,7 +594,7 @@ impl CertifiedActiveSetTree {
                                 .max(stat_backsub_ub)
                                 .max(act_comp_ub)
                                 .max(m_form_ub);
-                            stats.certified_leaf = leaf.certified;
+                            stats.certified_leaf = certified_in_domain;
                             stats.leaf_id = leaf_idx as u32;
                             stats.kkt_res = est_kkt;
                             return (true, stats);
@@ -650,7 +651,7 @@ impl CertifiedActiveSetTree {
                                 .saturating_add(eq_lam_flops)
                                 .saturating_add(verify_flops);
                             if kkt_res.is_finite() && kkt_res <= KKT_ACCEPT_TOL {
-                                stats.certified_leaf = leaf.certified;
+                                stats.certified_leaf = certified_in_domain;
                                 stats.leaf_id = leaf_idx as u32;
                                 stats.kkt_res = kkt_res;
                                 return (true, stats);
@@ -688,7 +689,7 @@ impl CertifiedActiveSetTree {
                                 &mut ws.kkt_ws,
                             );
                             if kkt.max_scaled.is_finite() && kkt.max_scaled <= KKT_ACCEPT_TOL {
-                                stats.certified_leaf = leaf.certified;
+                                stats.certified_leaf = certified_in_domain;
                                 stats.leaf_id = leaf_idx as u32;
                                 stats.kkt_res = kkt.max_scaled;
                                 return (true, stats);
@@ -708,11 +709,12 @@ impl CertifiedActiveSetTree {
                     }
                     let saddle_flops = flops_for_saddle_polish(n, m, p, self.qp.n_eq, k);
                     stats.actual_flops = stats.actual_flops.saturating_add(saddle_flops);
+                    let mut saddle_kkt = f64::INFINITY;
                     if self.qp.fast_saddle_verify_cached(
                         th_p,
                         &act_u32[..k],
                         &mut z_out[..n],
-                        None,
+                        Some(&mut saddle_kkt),
                         None,
                         None,
                         0,
@@ -720,9 +722,13 @@ impl CertifiedActiveSetTree {
                         tier,
                     ) {
                         stats.used_fallback = false;
-                        stats.certified_leaf = leaf.certified;
+                        stats.certified_leaf = certified_in_domain;
                         stats.leaf_id = leaf_idx as u32;
-                        stats.kkt_res = SADDLE_POLISH_KKT_UB;
+                        stats.kkt_res = if saddle_kkt.is_finite() {
+                            saddle_kkt
+                        } else {
+                            SADDLE_POLISH_KKT_UB
+                        };
                         return (true, stats);
                     }
 
@@ -744,11 +750,24 @@ impl CertifiedActiveSetTree {
                     } else {
                         z_out[..n].fill(0.0);
                     }
+                    let fb_flops = flops_for_online_fallback(
+                        n,
+                        m,
+                        p,
+                        self.qp.n_eq,
+                        ws.online_ws.active_out.len(),
+                        it_fb,
+                    );
                     stats.iters = stats.iters.saturating_add(it_fb as u32);
+                    stats.actual_flops = stats.actual_flops.saturating_add(fb_flops);
                     stats.used_fallback = true;
-                    stats.certified_leaf = leaf.certified;
+                    stats.certified_leaf = false;
                     stats.leaf_id = leaf_idx as u32;
-                    stats.kkt_res = kkt_fb;
+                    stats.kkt_res = if st == OnlineStatus::Infeasible {
+                        0.0
+                    } else {
+                        kkt_fb
+                    };
                     return (ok, stats);
                 }
                 DaqpSolveOutcome::PrimalInfeasible(mut stats) => {
@@ -762,12 +781,14 @@ impl CertifiedActiveSetTree {
                         .saturating_add(trav_flops)
                         .saturating_add(ru_flops);
                     stats.used_fallback = false;
-                    stats.certified_leaf = leaf.certified;
+                    stats.certified_leaf = certified_in_domain;
                     stats.leaf_id = leaf_idx as u32;
                     stats.kkt_res = 0.0;
                     return (false, stats);
                 }
-                DaqpSolveOutcome::Failed => {}
+                DaqpSolveOutcome::Failed(f) => {
+                    daqp_fail_flops = f;
+                }
             }
         }
 
@@ -790,6 +811,8 @@ impl CertifiedActiveSetTree {
         } else {
             z_out[..n].fill(0.0);
         }
+        let fb_flops =
+            flops_for_online_fallback(n, m, p, self.qp.n_eq, ws.online_ws.active_out.len(), it_fb);
         (
             ok,
             DaqpQueryStats {
@@ -798,10 +821,17 @@ impl CertifiedActiveSetTree {
                 drops: 0,
                 exchanges: 0,
                 used_fallback: true,
-                certified_leaf: leaf.certified,
+                certified_leaf: false,
                 leaf_id: leaf_idx as u32,
-                actual_flops: trav_flops.saturating_add(ru_flops),
-                kkt_res: kkt_fb,
+                actual_flops: trav_flops
+                    .saturating_add(ru_flops)
+                    .saturating_add(daqp_fail_flops)
+                    .saturating_add(fb_flops),
+                kkt_res: if st == OnlineStatus::Infeasible {
+                    0.0
+                } else {
+                    kkt_fb
+                },
             },
         )
     }
@@ -904,16 +934,19 @@ impl CertifiedActiveSetTree {
                 s.n_fallbacks += 1;
             }
             if stats.certified_leaf {
+                s.n_certified_leaf_hits += 1;
+            }
+            // Budget violations apply strictly to queries inside the certified root parameter
+            // domain `Theta = [thmin, thmax] cap { A_th^T th <= b_th }` landing in a certified
+            // leaf. Out-of-domain queries are served best-effort without falsely counting as
+            // certified-domain WCET violations.
+            if self.in_root_box(th) && self.in_root_poly_cuts(th) {
                 let leaf = self.tree.leaves[stats.leaf_id as usize];
-                if !stats.used_fallback {
-                    s.n_certified_leaf_hits += 1;
-                }
-                // Every failure/fallback path sets `used_fallback = true`; the sole
-                // `(!ok && !used_fallback)` result is OnlineSolver-confirmed `PrimalInfeasible`,
-                // which is a certified terminal state and still checked against iter/FLOP bounds.
-                if stats.used_fallback
-                    || stats.iters > leaf.certified_max_iters
-                    || stats.actual_flops > leaf.certified_max_flops
+                if leaf.certified
+                    && (stats.used_fallback
+                        || !stats.certified_leaf
+                        || stats.iters > leaf.certified_max_iters
+                        || stats.actual_flops > leaf.certified_max_flops)
                 {
                     s.budget_violations += 1;
                 }
@@ -2004,5 +2037,508 @@ mod tests {
         let full_rep = full_tree.report();
         assert!(full_rep.all_certified);
         assert!(full_rep.certified_max_iters <= 6);
+    }
+
+    #[test]
+    fn test_r2_b1_eval_single_batch_parity_and_fallback_flops() {
+        // Part A: 4D strictly convex mpQP on [-0.5, 0.5]^4 with an OOD query [5, 5, -5, 5]
+        // that exhausts the certified leaf iteration budget and falls back to `OnlineSolver`.
+        let raw_4d = MpqpRaw {
+            n: 4,
+            m: 8,
+            p: 4,
+            k_th: 0,
+            n_eq: 0,
+            flags: 0,
+            h: vec![
+                2.0, 0.0, 0.0, 0.0, //
+                0.0, 2.0, 0.0, 0.0, //
+                0.0, 0.0, 2.0, 0.0, //
+                0.0, 0.0, 0.0, 2.0, //
+            ],
+            f: vec![0.0; 4],
+            f_th: vec![
+                -2.0, 0.0, 0.0, 0.0, //
+                0.0, -2.0, 0.0, 0.0, //
+                0.0, 0.0, -2.0, 0.0, //
+                0.0, 0.0, 0.0, -2.0, //
+            ],
+            a: vec![
+                1.0, 0.0, 0.0, 0.0, //
+                -1.0, 0.0, 0.0, 0.0, //
+                0.0, 1.0, 0.0, 0.0, //
+                0.0, -1.0, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, //
+                0.0, 0.0, -1.0, 0.0, //
+                0.0, 0.0, 0.0, 1.0, //
+                0.0, 0.0, 0.0, -1.0, //
+            ],
+            b: vec![1.0; 8],
+            b_th: vec![0.0; 32],
+            thmin: vec![-0.5; 4],
+            thmax: vec![0.5; 4],
+            ath: Vec::new(),
+            bth: Vec::new(),
+            eq: Vec::new(),
+            meta_json: String::new(),
+        };
+        let cfg = HybridTreeConfig {
+            target_max_iters: 2,
+            max_depth: 6,
+            max_leaves: 128,
+            n_threads: 1,
+            ..HybridTreeConfig::default()
+        };
+        let tree_4d = CertifiedActiveSetTree::build(&raw_4d, cfg.clone()).expect("build 4d");
+        let rep_4d = tree_4d.report();
+        assert!(rep_4d.all_certified);
+
+        let th_in = [0.0, 0.0, 0.0, 0.0];
+        let mut z_in = [0.0; 4];
+        let (ok_in, st_in) = tree_4d.eval(&th_in, &mut z_in);
+        assert!(ok_in);
+        assert!(st_in.certified_leaf);
+        assert!(!st_in.used_fallback);
+        let mut zb_in = [0.0; 4];
+        let sum_in = tree_4d.eval_batch_parallel(&th_in, 1, &mut zb_in, 1);
+        assert_eq!(sum_in.n_ok, 1);
+        assert_eq!(sum_in.n_certified_leaf_hits, 1);
+        assert_eq!(sum_in.n_fallbacks, 0);
+        assert_eq!(sum_in.budget_violations, 0);
+        assert_eq!(sum_in.max_actual_flops, st_in.actual_flops);
+
+        // Out-of-domain point forcing fallback: `eval` and 1-point `eval_batch_parallel`
+        // must agree 100%, report `certified_leaf == false`, `budget_violations == 0`
+        // (not in certified domain), and include fallback solver FLOPs.
+        let th_ood = [5.0, 5.0, -5.0, 5.0];
+        let mut z_ood = [0.0; 4];
+        let (ok_ood, st_ood) = tree_4d.eval(&th_ood, &mut z_ood);
+        assert!(ok_ood);
+        assert!(st_ood.kkt_res <= 1e-9);
+        assert!(st_ood.used_fallback, "expected fallback on OOD point");
+        assert!(
+            !st_ood.certified_leaf,
+            "OOD fallback must NOT report certified_leaf=true"
+        );
+        assert!(st_ood.iters > 0);
+        assert!(
+            st_ood.actual_flops > st_in.actual_flops,
+            "fallback with {} iters reported actual_flops={} <= 0-iter hit {}",
+            st_ood.iters,
+            st_ood.actual_flops,
+            st_in.actual_flops
+        );
+        assert!(
+            st_ood.actual_flops > rep_4d.certified_max_flops,
+            "fallback with {} iters reported actual_flops={} <= certified_max_flops={}",
+            st_ood.iters,
+            st_ood.actual_flops,
+            rep_4d.certified_max_flops
+        );
+
+        let mut zb_ood = [0.0; 4];
+        let sum_ood = tree_4d.eval_batch_parallel(&th_ood, 1, &mut zb_ood, 1);
+        assert_eq!(sum_ood.n_ok, 1);
+        assert_eq!(sum_ood.n_fallbacks, 1);
+        assert_eq!(sum_ood.n_certified_leaf_hits, 0);
+        assert_eq!(
+            sum_ood.budget_violations, 0,
+            "OOD query must not count as a certified-domain budget violation"
+        );
+        assert_eq!(sum_ood.max_iters, st_ood.iters);
+        assert_eq!(sum_ood.max_actual_flops, st_ood.actual_flops);
+        let online_4d = OnlineSolver::from_raw(&raw_4d).expect("online 4d");
+        let ref_ood = online_4d.solve_at(&th_ood);
+        assert_eq!(ref_ood.status, OnlineStatus::Optimal);
+        for i in 0..4 {
+            assert!((z_ood[i] - ref_ood.z[i]).abs() <= 1e-9);
+            assert!((zb_ood[i] - ref_ood.z[i]).abs() <= 1e-9);
+        }
+
+        // Part B: Polyhedral parameter cut `th0 + th1 <= 0.5` inside `[-2, 2]^2`.
+        // Point `[1.0, 1.0]` is in the outer box but violates `G_th`, so it must NOT
+        // claim `certified_leaf == true` in either `eval` or `eval_batch_parallel`.
+        let raw_gth = MpqpRaw {
+            n: 2,
+            m: 4,
+            p: 2,
+            k_th: 1,
+            n_eq: 0,
+            flags: 0,
+            h: vec![2.0, 0.0, 0.0, 2.0],
+            f: vec![0.0, 0.0],
+            f_th: vec![-2.0, 0.0, 0.0, -2.0],
+            a: vec![1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0],
+            b: vec![1.0, 1.0, 1.0, 1.0],
+            b_th: vec![0.0; 8],
+            thmin: vec![-2.0, -2.0],
+            thmax: vec![2.0, 2.0],
+            ath: vec![1.0, 1.0], // column-major p x k_th: th0 + th1 <= 0.5
+            bth: vec![0.5],
+            eq: Vec::new(),
+            meta_json: String::new(),
+        };
+        let tree_gth = CertifiedActiveSetTree::build(&raw_gth, cfg).expect("build gth");
+        assert!(tree_gth.report().all_certified);
+
+        let mut z2 = [0.0; 2];
+        let (ok_in2, st_in2) = tree_gth.eval(&[0.0, 0.0], &mut z2);
+        assert!(ok_in2 && st_in2.certified_leaf && !st_in2.used_fallback);
+
+        let (ok_cut, st_cut) = tree_gth.eval(&[1.0, 1.0], &mut z2);
+        assert!(ok_cut && st_cut.kkt_res <= 1e-9);
+        assert!(
+            !st_cut.certified_leaf,
+            "G_th-violating query must NOT report certified_leaf=true"
+        );
+        let mut zb2 = [0.0; 2];
+        let sum_cut = tree_gth.eval_batch_parallel(&[1.0, 1.0], 1, &mut zb2, 1);
+        assert_eq!(sum_cut.n_ok, 1);
+        assert_eq!(sum_cut.n_certified_leaf_hits, 0);
+        assert_eq!(sum_cut.budget_violations, 0);
+    }
+
+    #[test]
+    fn test_r2_b2_equality_nullspace_spd_cert_tree() {
+        let cfg = HybridTreeConfig {
+            target_max_iters: 6,
+            max_depth: 10,
+            max_leaves: 512,
+            n_threads: 1,
+            ..HybridTreeConfig::default()
+        };
+
+        // Case 1: `H = diag(2, 0)` with equality `z1 = 0.25 * th1` (`Z^T H Z = [2] > 0`).
+        let raw_psd_eq = MpqpRaw {
+            n: 2,
+            m: 4,
+            p: 2,
+            k_th: 0,
+            n_eq: 1,
+            flags: 0,
+            h: vec![2.0, 0.0, 0.0, 0.0],
+            f: vec![0.0, 0.1],
+            f_th: vec![-2.0, 0.0, 0.0, 0.5],
+            a: vec![
+                0.0, 1.0, // eq 0: z1 = 0.25 * th1
+                1.0, 0.0, // z0 <= 0.6
+                -1.0, 0.0, // -z0 <= 0.6
+                1.0, 1.0, // z0 + z1 <= 0.75
+            ],
+            b: vec![0.0, 0.6, 0.6, 0.75],
+            b_th: vec![0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            thmin: vec![-1.0, -1.0],
+            thmax: vec![1.0, 1.0],
+            ath: Vec::new(),
+            bth: Vec::new(),
+            eq: vec![0],
+            meta_json: String::new(),
+        };
+        let online1 = OnlineSolver::from_raw(&raw_psd_eq).expect("online case 1");
+        assert_eq!(online1.problem_class(), ProblemClass::StrictConvexQp);
+        let tree1 =
+            CertifiedActiveSetTree::build(&raw_psd_eq, cfg.clone()).expect("cert_tree case 1");
+        assert!(tree1.report().all_certified);
+        assert!(!tree1.qp_core().well_conditioned_ru);
+
+        let pts1 = generate_verification_suite(&raw_psd_eq, 200, 0xE001_0001);
+        let nq1 = pts1.len() / raw_psd_eq.p;
+        let mut z_batch1 = vec![0.0; nq1 * raw_psd_eq.n];
+        let sum1 = tree1.eval_batch_parallel(&pts1, nq1, &mut z_batch1, 1);
+        assert_eq!(sum1.n_ok, nq1);
+        assert_eq!(sum1.n_fallbacks, 0);
+        assert_eq!(sum1.n_certified_leaf_hits, nq1);
+        assert_eq!(sum1.budget_violations, 0);
+        assert!(sum1.max_kkt_res <= 1e-9);
+        let mut ows1 = OnlineWorkspace::new(raw_psd_eq.n, raw_psd_eq.m);
+        let mut ws1 = tree1.make_workspace();
+        let mut z_single1 = [0.0; 2];
+        for q in 0..nq1 {
+            let th = &pts1[q * 2..(q + 1) * 2];
+            let (ok, st) = tree1.eval_with_ws(th, &mut z_single1, &mut ws1);
+            assert!(ok && !st.used_fallback && st.certified_leaf);
+            let ref_sol = online1.solve_at_into(th, &mut ows1);
+            assert_eq!(ref_sol.status, OnlineStatus::Optimal);
+            for i in 0..2 {
+                assert!((z_single1[i] - ref_sol.z[i]).abs() <= 1e-9);
+                assert!((z_batch1[q * 2 + i] - ref_sol.z[i]).abs() <= 1e-9);
+            }
+            if q % 16 == 0 {
+                let kkt = tree1.verify_solution_kkt(
+                    th,
+                    &z_single1,
+                    &ws1.act_out,
+                    &ws1.lam_act[..ws1.act_out.len()],
+                );
+                assert!(kkt.is_finite() && kkt <= 1e-9, "case1 q={q} kkt={kkt:e}");
+            }
+        }
+
+        // Case 2: Ambient indefinite non-diagonal `H = diag(3, 3, 2) - 5 * q0 q0^T` with oblique
+        // equality `q0 = [1, 1, 0]/sqrt(2)` -> `z0 + z1 = th0` and `Z^T H Z = diag(3, 2) > 0`.
+        let raw_indef_eq = MpqpRaw {
+            n: 3,
+            m: 7,
+            p: 2,
+            k_th: 0,
+            n_eq: 1,
+            flags: 0,
+            h: vec![
+                0.5, -2.5, 0.0, //
+                -2.5, 0.5, 0.0, //
+                0.0, 0.0, 2.0, //
+            ],
+            f: vec![0.1, -0.2, 0.05],
+            f_th: vec![
+                -1.5, 0.2, //
+                0.4, -1.3, //
+                -0.3, -1.1, //
+            ],
+            a: vec![
+                1.0, 1.0, 0.0, // eq 0: z0 + z1 = 0.4 * th0
+                1.0, 0.0, 0.0, // z0 <= 0.7
+                -1.0, 0.0, 0.0, // -z0 <= 0.7
+                0.0, 1.0, 0.0, // z1 <= 0.7
+                0.0, -1.0, 0.0, // -z1 <= 0.7
+                0.0, 0.0, 1.0, // z2 <= 0.6
+                0.0, 0.0, -1.0, // -z2 <= 0.6
+            ],
+            b: vec![0.0, 0.7, 0.7, 0.7, 0.7, 0.6, 0.6],
+            b_th: vec![
+                0.4, 0.0, // eq 0
+                0.0, 0.0, //
+                0.0, 0.0, //
+                0.0, 0.0, //
+                0.0, 0.0, //
+                0.0, 0.0, //
+                0.0, 0.0, //
+            ],
+            thmin: vec![-1.0, -1.0],
+            thmax: vec![1.0, 1.0],
+            ath: Vec::new(),
+            bth: Vec::new(),
+            eq: vec![0],
+            meta_json: String::new(),
+        };
+        let online2 = OnlineSolver::from_raw(&raw_indef_eq).expect("online case 2");
+        assert_eq!(online2.problem_class(), ProblemClass::StrictConvexQp);
+        let tree2 =
+            CertifiedActiveSetTree::build(&raw_indef_eq, cfg.clone()).expect("cert_tree case 2");
+        assert!(tree2.report().all_certified);
+        let pts2 = generate_verification_suite(&raw_indef_eq, 160, 0xE002_0002);
+        let nq2 = pts2.len() / raw_indef_eq.p;
+        let mut z_batch2 = vec![0.0; nq2 * raw_indef_eq.n];
+        let sum2 = tree2.eval_batch_parallel(&pts2, nq2, &mut z_batch2, 1);
+        assert_eq!(sum2.n_ok, nq2);
+        assert_eq!(sum2.n_fallbacks, 0);
+        assert_eq!(sum2.n_certified_leaf_hits, nq2);
+        assert_eq!(sum2.budget_violations, 0);
+        let mut ows2 = OnlineWorkspace::new(raw_indef_eq.n, raw_indef_eq.m);
+        for q in 0..nq2 {
+            let th = &pts2[q * 2..(q + 1) * 2];
+            let ref_sol = online2.solve_at_into(th, &mut ows2);
+            assert_eq!(ref_sol.status, OnlineStatus::Optimal);
+            for i in 0..3 {
+                assert!((z_batch2[q * 3 + i] - ref_sol.z[i]).abs() <= 1e-8);
+            }
+        }
+
+        // Case 3: `n_eq == n` (`n_red == 0`, `H == 0`) with an inequality splitting feasible
+        // vs infeasible halves of the parameter domain.
+        let raw_full_eq = MpqpRaw {
+            n: 2,
+            m: 3,
+            p: 2,
+            k_th: 0,
+            n_eq: 2,
+            flags: 0,
+            h: vec![0.0; 4],
+            f: vec![1.0, -2.0],
+            f_th: vec![0.0; 4],
+            a: vec![
+                1.0, 1.0, // eq 0: z0 + z1 = th0
+                1.0, -1.0, // eq 1: z0 - z1 = th1
+                1.0, 0.0, // ineq 2: z0 <= 0.25
+            ],
+            b: vec![0.0, 0.0, 0.25],
+            b_th: vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            thmin: vec![-1.0, -1.0],
+            thmax: vec![1.0, 1.0],
+            ath: Vec::new(),
+            bth: Vec::new(),
+            eq: vec![0, 1],
+            meta_json: String::new(),
+        };
+        let online3 = OnlineSolver::from_raw(&raw_full_eq).expect("online case 3");
+        assert_eq!(online3.problem_class(), ProblemClass::StrictConvexQp);
+        let tree3 =
+            CertifiedActiveSetTree::build(&raw_full_eq, cfg.clone()).expect("cert_tree case 3");
+        assert!(tree3.report().all_certified);
+        let mut z3 = [0.0; 2];
+        // Feasible: z0 = (0.2 + 0.0)/2 = 0.1 <= 0.25
+        let (ok_f, st_f) = tree3.eval(&[0.2, 0.0], &mut z3);
+        assert!(ok_f && !st_f.used_fallback && st_f.certified_leaf);
+        assert!((z3[0] - 0.1).abs() <= 1e-12 && (z3[1] - 0.1).abs() <= 1e-12);
+        // Infeasible: z0 = (0.8 + 0.4)/2 = 0.6 > 0.25
+        let (ok_inf, st_inf) = tree3.eval(&[0.8, 0.4], &mut z3);
+        assert!(!ok_inf && !st_inf.used_fallback && st_inf.certified_leaf);
+
+        // Case 4: Negative tests — genuine PSD on `ker(A_eq)` and rank-deficient equalities
+        // must still be rejected cleanly.
+        let raw_still_psd = MpqpRaw {
+            n: 3,
+            m: 3,
+            p: 1,
+            k_th: 0,
+            n_eq: 1,
+            flags: 0,
+            h: vec![
+                0.0, 0.0, 0.0, //
+                0.0, 0.0, 0.0, //
+                0.0, 0.0, 2.0, //
+            ],
+            f: vec![0.0; 3],
+            f_th: vec![-1.0, 0.0, -1.0],
+            a: vec![
+                0.0, 1.0, 0.0, // eq 0: z1 = 0 -> ker(A_eq) still has zero curvature along z0!
+                1.0, 0.0, 0.0, //
+                -1.0, 0.0, 0.0, //
+            ],
+            b: vec![0.0, 1.0, 1.0],
+            b_th: vec![0.0; 3],
+            thmin: vec![-1.0],
+            thmax: vec![1.0],
+            ath: Vec::new(),
+            bth: Vec::new(),
+            eq: vec![0],
+            meta_json: String::new(),
+        };
+        let online_psd = OnlineSolver::from_raw(&raw_still_psd).expect("online still psd");
+        assert_eq!(
+            online_psd.problem_class(),
+            ProblemClass::PositiveSemidefiniteQp
+        );
+        assert!(CertifiedActiveSetTree::build(&raw_still_psd, cfg.clone()).is_err());
+
+        let raw_rank_def_eq = MpqpRaw {
+            n: 2,
+            m: 3,
+            p: 1,
+            k_th: 0,
+            n_eq: 2,
+            flags: 0,
+            h: vec![2.0, 0.0, 0.0, 0.0],
+            f: vec![0.0, 0.0],
+            f_th: vec![-1.0, 0.0],
+            a: vec![
+                0.0, 1.0, // eq 0
+                0.0, 2.0, // eq 1 (linearly dependent on eq 0!)
+                1.0, 0.0, //
+            ],
+            b: vec![0.0, 0.0, 1.0],
+            b_th: vec![0.0; 3],
+            thmin: vec![-1.0],
+            thmax: vec![1.0],
+            ath: Vec::new(),
+            bth: Vec::new(),
+            eq: vec![0, 1],
+            meta_json: String::new(),
+        };
+        assert!(CertifiedActiveSetTree::build(&raw_rank_def_eq, cfg).is_err());
+    }
+
+    #[test]
+    fn test_cert_tree_round3_infeasible_fallback_kkt_and_eq_real_kkt() {
+        // 1) Uncertified leaf hitting a genuinely infeasible query via OnlineSolver fallback:
+        //    must return `ok = false, used_fallback = true, kkt_res == 0.0` (NOT `+inf`),
+        //    and MUST NOT poison `BatchEvalSummary.max_kkt_res` with `+inf`!
+        let raw_infeas = MpqpRaw {
+            n: 1,
+            m: 2,
+            p: 1,
+            k_th: 0,
+            n_eq: 0,
+            flags: 0x03,
+            h: vec![2.0],
+            f: vec![0.0],
+            f_th: vec![-2.0],
+            a: vec![1.0, -1.0],
+            b: vec![0.3, 0.0],
+            b_th: vec![0.0, -1.0], // z <= 0.3 and z >= theta -> infeasible when theta > 0.3
+            thmin: vec![-1.0],
+            thmax: vec![1.0],
+            ath: Vec::new(),
+            bth: Vec::new(),
+            eq: Vec::new(),
+            meta_json: String::new(),
+        };
+        // Force a 1-leaf uncertified tree (`max_depth = 0`) so infeasible queries take fallback!
+        let cfg_uncert = HybridTreeConfig {
+            target_max_iters: 0,
+            max_depth: 0,
+            max_leaves: 1,
+            ..HybridTreeConfig::default()
+        };
+        let tree_uncert =
+            CertifiedActiveSetTree::build(&raw_infeas, cfg_uncert).expect("build uncert tree");
+        let mut ws = tree_uncert.make_workspace();
+        let mut z = [0.0f64; 1];
+        let (ok_inf, st_inf) = tree_uncert.eval_with_ws(&[0.8], &mut z, &mut ws);
+        assert!(!ok_inf);
+        assert_eq!(
+            st_inf.kkt_res, 0.0,
+            "infeasible fallback must report kkt_res == 0.0, not +inf: {:?}",
+            st_inf
+        );
+        let batch_th = [-0.5, 0.1, 0.8, 0.95];
+        let mut z_batch = [0.0f64; 4];
+        let summary = tree_uncert.eval_batch_parallel(&batch_th, 4, &mut z_batch, 1);
+        assert_eq!(summary.n_ok, 2);
+        assert!(
+            summary.max_kkt_res.is_finite() && summary.max_kkt_res <= 1e-9,
+            "infeasible fallback must not poison batch max_kkt_res: {:?}",
+            summary
+        );
+
+        // 2) Equality-nullspace-SPD (`m_eq > 0`, `well_conditioned_ru == false` -> saddle polish):
+        //    must propagate actual KKT residual (`<< 5e-10`), NOT hardcoded `5e-10`!
+        let raw_eq_null = MpqpRaw {
+            n: 2,
+            m: 3,
+            p: 1,
+            k_th: 0,
+            n_eq: 1,
+            flags: 0x03,
+            h: vec![
+                2.0, 0.0, //
+                0.0, -4.0, // negative outside equality nullspace `z1 = 0`!
+            ],
+            f: vec![0.0, 0.0],
+            f_th: vec![-2.0, 0.0],
+            a: vec![
+                0.0, 1.0, // eq 0: z1 = 0
+                1.0, 0.0, // z0 <= 0.5
+                -1.0, 0.0, // -z0 <= 0.5
+            ],
+            b: vec![0.0, 0.5, 0.5],
+            b_th: vec![0.0, 0.0, 0.0],
+            thmin: vec![-1.0],
+            thmax: vec![1.0],
+            ath: Vec::new(),
+            bth: Vec::new(),
+            eq: vec![0],
+            meta_json: String::new(),
+        };
+        let tree_eq = CertifiedActiveSetTree::build(&raw_eq_null, HybridTreeConfig::default())
+            .expect("build eq-nullspace-SPD tree");
+        let mut ws_eq = tree_eq.make_workspace();
+        let mut z_eq = [0.0f64; 2];
+        let (ok_eq, st_eq) = tree_eq.eval_with_ws(&[0.25], &mut z_eq, &mut ws_eq);
+        assert!(ok_eq);
+        assert!(
+            st_eq.kkt_res < 1e-12,
+            "saddle-polished m_eq>0 query must report real KKT residual (<< 5e-10), got {:e}",
+            st_eq.kkt_res
+        );
     }
 }

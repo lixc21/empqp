@@ -5120,3 +5120,1424 @@ fn test_exact_hrep_thin_region_not_hijacked_by_borderline_neighbor() {
         assert!((out_thin.z[0] - 42.0).abs() <= 1e-14, "{label} thin");
     }
 }
+
+/// Build an exact 0-gap, 0-overlap `p`-dimensional oblique-faceted partition of `[-1, 1]^p`
+/// with EXACTLY `nr` regions (split by rotated hyperplanes so every region has realistic oblique
+/// facets, exact interior Chebyshev balls, and unique affine control laws).
+fn make_oblique_partition_exact(nr: usize, p: usize, n: usize) -> ExplicitSolution {
+    assert!(nr >= 1 && p >= 2 && n >= 1);
+    // Start with `n_boxes = (nr + 1) / 2` boxes tiling `[-1, 1]^p` along axes 0..p, then split
+    // `nr - n_boxes` boxes along a rotated oblique hyperplane through their center.
+    let n_boxes = nr.div_ceil(2);
+    let n_split = nr - n_boxes;
+
+    // Factor `n_boxes` across dimensions into a balanced grid `dims[0..p]`, leaving remainder
+    // slices on axis 0 for the final row so the box count equals `n_boxes` exactly.
+    let mut dims = vec![1usize; p];
+    let mut prod = 1usize;
+    let base_side = (n_boxes as f64).powf(1.0 / (p as f64)).floor().max(1.0) as usize;
+    for d in dims.iter_mut().take(p - 1) {
+        *d = base_side;
+        prod *= *d;
+    }
+    let full_rows = n_boxes / prod;
+    let rem_cells = n_boxes % prod;
+    let total_rows = full_rows + usize::from(rem_cells > 0);
+    dims[p - 1] = total_rows.max(1);
+
+    // Collect exact axis-aligned boxes `[lo[0..p], hi[0..p]]` tiling `[-1, 1]^p`.
+    let mut boxes: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(n_boxes);
+    let mut idx = vec![0usize; p - 1];
+    for row in 0..total_rows {
+        let r_lo = -1.0 + 2.0 * (row as f64) / (total_rows as f64);
+        let r_hi = -1.0 + 2.0 * ((row + 1) as f64) / (total_rows as f64);
+        let is_last_partial = rem_cells > 0 && row + 1 == total_rows;
+        if is_last_partial {
+            // Partition the last slab along axis 0 into `rem_cells` equal boxes.
+            for c in 0..rem_cells {
+                let mut lo = vec![-1.0f64; p];
+                let mut hi = vec![1.0f64; p];
+                lo[0] = -1.0 + 2.0 * (c as f64) / (rem_cells as f64);
+                hi[0] = -1.0 + 2.0 * ((c + 1) as f64) / (rem_cells as f64);
+                lo[p - 1] = r_lo;
+                hi[p - 1] = r_hi;
+                boxes.push((lo, hi));
+            }
+        } else {
+            idx.fill(0);
+            for _ in 0..prod {
+                let mut lo = vec![0.0f64; p];
+                let mut hi = vec![0.0f64; p];
+                for j in 0..(p - 1) {
+                    let g = dims[j] as f64;
+                    lo[j] = -1.0 + 2.0 * (idx[j] as f64) / g;
+                    hi[j] = -1.0 + 2.0 * ((idx[j] + 1) as f64) / g;
+                }
+                lo[p - 1] = r_lo;
+                hi[p - 1] = r_hi;
+                boxes.push((lo, hi));
+                for j in 0..(p - 1) {
+                    idx[j] += 1;
+                    if idx[j] < dims[j] {
+                        break;
+                    }
+                    idx[j] = 0;
+                }
+            }
+        }
+    }
+    assert_eq!(boxes.len(), n_boxes);
+
+    let mut region_halfspace_offsets = Vec::with_capacity(nr + 1);
+    region_halfspace_offsets.push(0u64);
+    let mut a_reg = Vec::with_capacity(nr * (2 * p + 1) * p);
+    let mut b_reg = Vec::with_capacity(nr * (2 * p + 1));
+    let mut cheb_centers = Vec::with_capacity(nr * p);
+    let mut cheb_radii_norm = Vec::with_capacity(nr);
+    let mut f_z = Vec::with_capacity(nr * n * p);
+    let mut g_z = Vec::with_capacity(nr * n);
+
+    let mut reg_id = 0usize;
+    let push_region = |lo: &[f64],
+                       hi: &[f64],
+                       oblique: Option<(&[f64], f64)>,
+                       center: &[f64],
+                       radius: f64,
+                       r_idx: usize,
+                       region_halfspace_offsets: &mut Vec<u64>,
+                       a_reg: &mut Vec<f64>,
+                       b_reg: &mut Vec<f64>,
+                       cheb_centers: &mut Vec<f64>,
+                       cheb_radii_norm: &mut Vec<f64>,
+                       f_z: &mut Vec<f64>,
+                       g_z: &mut Vec<f64>| {
+        for j in 0..p {
+            for k in 0..p {
+                a_reg.push(if k == j { 1.0 } else { 0.0 });
+            }
+            b_reg.push(hi[j]);
+            for k in 0..p {
+                a_reg.push(if k == j { -1.0 } else { 0.0 });
+            }
+            b_reg.push(-lo[j]);
+        }
+        if let Some((normal, rhs)) = oblique {
+            a_reg.extend_from_slice(normal);
+            b_reg.push(rhs);
+        }
+        region_halfspace_offsets.push(b_reg.len() as u64);
+        cheb_centers.extend_from_slice(center);
+        cheb_radii_norm.push(radius);
+        for i in 0..n {
+            for j in 0..p {
+                f_z.push(if i % p == j {
+                    0.5 + 0.01 * ((r_idx % 17) as f64)
+                } else {
+                    0.02 * (((r_idx + i + j) % 7) as f64 - 3.0)
+                });
+            }
+            g_z.push((r_idx as f64) * 0.1 + (i as f64) * 0.01);
+        }
+    };
+
+    for (bi, (lo, hi)) in boxes.iter().enumerate() {
+        let mut mid = vec![0.0f64; p];
+        let mut half = vec![0.0f64; p];
+        let mut min_half = f64::INFINITY;
+        for j in 0..p {
+            mid[j] = 0.5 * (lo[j] + hi[j]);
+            half[j] = 0.5 * (hi[j] - lo[j]);
+            min_half = min_half.min(half[j]);
+        }
+        if bi < n_split {
+            // Varied oblique normal per cell in the (0, 1) plane (scaled to cell aspect).
+            let angle = 0.35 + 0.9 * (((bi * 7 + 3) % 19) as f64 / 19.0);
+            let mut nrm = vec![0.0f64; p];
+            nrm[0] = angle.cos() / half[0].max(1e-9);
+            nrm[1] = angle.sin() / half[1].max(1e-9);
+            let l2 = (nrm[0] * nrm[0] + nrm[1] * nrm[1]).sqrt();
+            nrm[0] /= l2;
+            nrm[1] /= l2;
+            let rhs = nrm[0] * mid[0] + nrm[1] * mid[1];
+
+            // Compute exact inscribed center on each side of the oblique plane.
+            let step = 0.35 * min_half;
+            let mut c_neg = mid.clone();
+            let mut c_pos = mid.clone();
+            c_neg[0] -= step * nrm[0];
+            c_neg[1] -= step * nrm[1];
+            c_pos[0] += step * nrm[0];
+            c_pos[1] += step * nrm[1];
+            let rad = 0.25 * min_half;
+
+            push_region(
+                lo,
+                hi,
+                Some((&nrm, rhs)),
+                &c_neg,
+                rad,
+                reg_id,
+                &mut region_halfspace_offsets,
+                &mut a_reg,
+                &mut b_reg,
+                &mut cheb_centers,
+                &mut cheb_radii_norm,
+                &mut f_z,
+                &mut g_z,
+            );
+            reg_id += 1;
+
+            let neg_nrm: Vec<f64> = nrm.iter().map(|&v| -v).collect();
+            push_region(
+                lo,
+                hi,
+                Some((&neg_nrm, -rhs)),
+                &c_pos,
+                rad,
+                reg_id,
+                &mut region_halfspace_offsets,
+                &mut a_reg,
+                &mut b_reg,
+                &mut cheb_centers,
+                &mut cheb_radii_norm,
+                &mut f_z,
+                &mut g_z,
+            );
+            reg_id += 1;
+        } else {
+            push_region(
+                lo,
+                hi,
+                None,
+                &mid,
+                min_half,
+                reg_id,
+                &mut region_halfspace_offsets,
+                &mut a_reg,
+                &mut b_reg,
+                &mut cheb_centers,
+                &mut cheb_radii_norm,
+                &mut f_z,
+                &mut g_z,
+            );
+            reg_id += 1;
+        }
+    }
+    assert_eq!(reg_id, nr);
+
+    ExplicitSolution {
+        status: SolveStatus::Solved,
+        problem_class: ProblemClass::StrictConvexQp,
+        n,
+        m: 0,
+        p,
+        min_norm_radius: R_MIN,
+        theta_center: vec![0.0; p],
+        theta_scale: vec![1.0; p],
+        n_regions: nr,
+        region_halfspace_offsets,
+        a_reg,
+        b_reg,
+        cheb_centers,
+        cheb_radii_norm,
+        region_flags: vec![0u32; nr],
+        active_offsets: vec![0u64; nr + 1],
+        active_indices: Vec::new(),
+        f_z,
+        g_z,
+        aux: None,
+        diagnostics: SolveDiagnostics::default(),
+    }
+}
+
+/// Build an exact regular `k_sides`-gon projection mpQP (`n = 2, p = 2, m = k_sides`) whose
+/// analytical KKT explicit partition has EXACTLY `nr = 2 * k_sides + 1` critical regions
+/// (1 interior polygon, `k_sides` edge-projection strips, `k_sides` vertex normal cones),
+/// verifiable directly against `OnlineSolver::from_raw(&raw)`.
+fn make_polygon_projection_mpqp(k_sides: usize) -> (MpqpRaw, ExplicitSolution) {
+    assert!(k_sides >= 4);
+    let r0 = 0.5f64;
+    let dom = 2.0f64;
+    let mut normals = Vec::with_capacity(k_sides);
+    for i in 0..k_sides {
+        let ang = 2.0 * std::f64::consts::PI * (i as f64) / (k_sides as f64);
+        normals.push([ang.cos(), ang.sin()]);
+    }
+    // Vertices: intersection of `a_i^T z = r0` and `a_{i+1}^T z = r0`.
+    let half_ang = std::f64::consts::PI / (k_sides as f64);
+    let r_vert = r0 / half_ang.cos();
+    let mut verts = Vec::with_capacity(k_sides);
+    for i in 0..k_sides {
+        let ang = 2.0 * std::f64::consts::PI * ((i as f64) + 0.5) / (k_sides as f64);
+        verts.push([r_vert * ang.cos(), r_vert * ang.sin()]);
+    }
+
+    let mut a = Vec::with_capacity(k_sides * 2);
+    for nrm in &normals {
+        a.push(nrm[0]);
+        a.push(nrm[1]);
+    }
+    let raw = MpqpRaw {
+        n: 2,
+        m: k_sides,
+        p: 2,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0x03,
+        h: vec![2.0, 0.0, 0.0, 2.0],
+        f: vec![0.0, 0.0],
+        f_th: vec![-2.0, 0.0, 0.0, -2.0],
+        a,
+        b: vec![r0; k_sides],
+        b_th: vec![0.0; k_sides * 2],
+        thmin: vec![-dom, -dom],
+        thmax: vec![dom, dom],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+
+    let nr = 2 * k_sides + 1;
+    let mut region_halfspace_offsets = Vec::with_capacity(nr + 1);
+    region_halfspace_offsets.push(0u64);
+    let mut a_reg = Vec::new();
+    let mut b_reg = Vec::new();
+    let mut cheb_centers = Vec::with_capacity(nr * 2);
+    let mut cheb_radii_norm = Vec::with_capacity(nr);
+    let mut active_offsets = Vec::with_capacity(nr + 1);
+    active_offsets.push(0u64);
+    let mut active_indices = Vec::new();
+    let mut f_z = Vec::with_capacity(nr * 4);
+    let mut g_z = Vec::with_capacity(nr * 2);
+
+    let push_box = |a_reg: &mut Vec<f64>, b_reg: &mut Vec<f64>| {
+        a_reg.extend_from_slice(&[1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0]);
+        b_reg.extend_from_slice(&[dom, dom, dom, dom]);
+    };
+
+    // Region 0: interior polygon `a_i^T theta <= r0`, `z*(theta) = theta`, active = [].
+    for nrm in &normals {
+        a_reg.push(nrm[0]);
+        a_reg.push(nrm[1]);
+        b_reg.push(r0);
+    }
+    region_halfspace_offsets.push(b_reg.len() as u64);
+    cheb_centers.extend_from_slice(&[0.0, 0.0]);
+    cheb_radii_norm.push(r0 / dom);
+    active_offsets.push(active_indices.len() as u64);
+    f_z.extend_from_slice(&[1.0, 0.0, 0.0, 1.0]);
+    g_z.extend_from_slice(&[0.0, 0.0]);
+
+    // Edge-projection regions `1..=k_sides`: active = [i].
+    // Edge tangent `t_i = (-a_i[1], a_i[0])`, half-length `L = r0 * tan(pi / K)`.
+    // Region: `a_i^T theta >= r0`, `|t_i^T theta| <= L`, plus domain box.
+    // Law: `z*(theta) = (I - a_i a_i^T) theta + r0 * a_i`.
+    let edge_half = r0 * half_ang.tan();
+    for i in 0..k_sides {
+        let ai = normals[i];
+        let ti = [-ai[1], ai[0]];
+        // -a_i^T theta <= -r0
+        a_reg.extend_from_slice(&[-ai[0], -ai[1]]);
+        b_reg.push(-r0);
+        // t_i^T theta <= edge_half
+        a_reg.extend_from_slice(&[ti[0], ti[1]]);
+        b_reg.push(edge_half);
+        // -t_i^T theta <= edge_half
+        a_reg.extend_from_slice(&[-ti[0], -ti[1]]);
+        b_reg.push(edge_half);
+        push_box(&mut a_reg, &mut b_reg);
+        region_halfspace_offsets.push(b_reg.len() as u64);
+
+        let mid_r = 0.5 * (r0 + 1.5);
+        cheb_centers.extend_from_slice(&[mid_r * ai[0], mid_r * ai[1]]);
+        cheb_radii_norm.push((edge_half / dom).min(0.25));
+        active_indices.push(i as u32);
+        active_offsets.push(active_indices.len() as u64);
+        f_z.extend_from_slice(&[
+            1.0 - ai[0] * ai[0],
+            -ai[0] * ai[1],
+            -ai[1] * ai[0],
+            1.0 - ai[1] * ai[1],
+        ]);
+        g_z.extend_from_slice(&[r0 * ai[0], r0 * ai[1]]);
+    }
+
+    // Vertex normal-cone regions `k_sides+1..2*k_sides+1`: active = [i, (i+1)%K].
+    // Normal cone at `v_i`: `theta - v_i = lam_0 a_i + lam_1 a_{i+1}`, `lam_0, lam_1 >= 0`.
+    // Equivalent halfspaces:
+    //   `(-t_i)^T (theta - v_i) <= 0`  (since `t_i = (-a_i[1], a_i[0])`, `t_i · a_{i+1} = sin(2pi/K) > 0`)
+    //   `t_{i+1}^T (theta - v_i) <= 0` (since `t_{i+1} · a_i = -sin(2pi/K) < 0`)
+    for i in 0..k_sides {
+        let j = (i + 1) % k_sides;
+        let vi = verts[i];
+        let ti = [-normals[i][1], normals[i][0]];
+        let tj = [-normals[j][1], normals[j][0]];
+        // -ti^T theta <= -ti^T vi
+        a_reg.extend_from_slice(&[-ti[0], -ti[1]]);
+        b_reg.push(-(ti[0] * vi[0] + ti[1] * vi[1]));
+        // tj^T theta <= tj^T vi
+        a_reg.extend_from_slice(&[tj[0], tj[1]]);
+        b_reg.push(tj[0] * vi[0] + tj[1] * vi[1]);
+        push_box(&mut a_reg, &mut b_reg);
+        region_halfspace_offsets.push(b_reg.len() as u64);
+
+        let dir_len = (vi[0] * vi[0] + vi[1] * vi[1]).sqrt();
+        let ux = vi[0] / dir_len;
+        let uy = vi[1] / dir_len;
+        let c_r = 1.4f64;
+        cheb_centers.extend_from_slice(&[c_r * ux, c_r * uy]);
+        let cone_half = ((c_r - r_vert) * half_ang.sin()).max(1e-4);
+        cheb_radii_norm.push((cone_half / dom).min(0.2));
+        let (a0, a1) = if i < j { (i, j) } else { (j, i) };
+        active_indices.push(a0 as u32);
+        active_indices.push(a1 as u32);
+        active_offsets.push(active_indices.len() as u64);
+        f_z.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]);
+        g_z.extend_from_slice(&[vi[0], vi[1]]);
+    }
+
+    let sol = ExplicitSolution {
+        status: SolveStatus::Solved,
+        problem_class: ProblemClass::StrictConvexQp,
+        n: 2,
+        m: k_sides,
+        p: 2,
+        min_norm_radius: R_MIN,
+        theta_center: vec![0.0, 0.0],
+        theta_scale: vec![dom, dom],
+        n_regions: nr,
+        region_halfspace_offsets,
+        a_reg,
+        b_reg,
+        cheb_centers,
+        cheb_radii_norm,
+        region_flags: vec![0u32; nr],
+        active_offsets,
+        active_indices,
+        f_z,
+        g_z,
+        aux: None,
+        diagnostics: SolveDiagnostics::default(),
+    };
+    (raw, sol)
+}
+
+/// Build a pure axis-aligned grid partition (`n_pool == 0` in `select_kdop_directions`) tiling
+/// `[-1, 1]^p` with `nr` regions along axis 0 (`p >= 2`).
+fn make_axis_grid_partition(nr: usize, p: usize) -> ExplicitSolution {
+    assert!(nr >= 1 && p >= 2);
+    let mut region_halfspace_offsets = Vec::with_capacity(nr + 1);
+    region_halfspace_offsets.push(0u64);
+    let mut a_reg = Vec::with_capacity(nr * 2 * p * p);
+    let mut b_reg = Vec::with_capacity(nr * 2 * p);
+    let mut cheb_centers = Vec::with_capacity(nr * p);
+    let mut cheb_radii_norm = Vec::with_capacity(nr);
+    let mut f_z = Vec::with_capacity(nr * 2 * p);
+    let mut g_z = Vec::with_capacity(nr * 2);
+
+    let dx = 2.0 / (nr as f64);
+    for r in 0..nr {
+        let lo0 = -1.0 + (r as f64) * dx;
+        let hi0 = lo0 + dx;
+        for j in 0..p {
+            let (lo, hi) = if j == 0 { (lo0, hi0) } else { (-1.0, 1.0) };
+            for k in 0..p {
+                a_reg.push(if k == j { 1.0 } else { 0.0 });
+            }
+            b_reg.push(hi);
+            for k in 0..p {
+                a_reg.push(if k == j { -1.0 } else { 0.0 });
+            }
+            b_reg.push(-lo);
+        }
+        region_halfspace_offsets.push(b_reg.len() as u64);
+        for j in 0..p {
+            cheb_centers.push(if j == 0 { 0.5 * (lo0 + hi0) } else { 0.0 });
+        }
+        cheb_radii_norm.push(0.5 * dx);
+        for i in 0..2 {
+            for j in 0..p {
+                f_z.push(if i == j { 1.0 } else { 0.0 });
+            }
+            g_z.push((r as f64) * 0.01 + (i as f64));
+        }
+    }
+
+    ExplicitSolution {
+        status: SolveStatus::Solved,
+        problem_class: ProblemClass::StrictConvexQp,
+        n: 2,
+        m: 0,
+        p,
+        min_norm_radius: R_MIN,
+        theta_center: vec![0.0; p],
+        theta_scale: vec![1.0; p],
+        n_regions: nr,
+        region_halfspace_offsets,
+        a_reg,
+        b_reg,
+        cheb_centers,
+        cheb_radii_norm,
+        region_flags: vec![0u32; nr],
+        active_offsets: vec![0u64; nr + 1],
+        active_indices: Vec::new(),
+        f_z,
+        g_z,
+        aux: None,
+        diagnostics: SolveDiagnostics::default(),
+    }
+}
+
+/// Build an orthonormal rotation matrix `Q` (`p x p` row-major, rows `q_0..q_{p-1}`) by composing
+/// dense Givens rotations across all coordinate pairs so every rotated axis is strongly oblique.
+fn make_dense_rotation(p: usize) -> Vec<f64> {
+    let mut q = vec![0.0f64; p * p];
+    for i in 0..p {
+        q[i * p + i] = 1.0;
+    }
+    let mut step = 0usize;
+    for pass in 0..2 {
+        for i in 0..(p - 1) {
+            let j = i + 1;
+            let ang = 0.52 + 0.11 * (((step + pass * 3) % 5) as f64); // ~30..55 deg
+            step += 1;
+            let c = ang.cos();
+            let s = ang.sin();
+            for col in 0..p {
+                let a = q[i * p + col];
+                let b = q[j * p + col];
+                q[i * p + col] = c * a - s * b;
+                q[j * p + col] = s * a + c * b;
+            }
+        }
+    }
+    q
+}
+
+/// Build an exact disjoint rotated `p`-dimensional box-grid partition whose rotated cube
+/// `Q theta in [-cube_half, cube_half]^p` lies strictly inside `[-1, 1]^p` (`cube_half = 0.9 / sqrt(p)`).
+/// Every cell has `2 * p` strongly oblique facets (`±q_j^T theta <= b`), creating heavy AABB
+/// overlap that exposes `AxesOnly` vs `AntipodalKmeans` k-DOP query & WCET behavior.
+/// Returns `(solution, rotation_q, cube_half)`.
+fn make_rotated_grid_partition(p: usize, sides: &[usize]) -> (ExplicitSolution, Vec<f64>, f64) {
+    assert_eq!(sides.len(), p);
+    let nr: usize = sides.iter().product();
+    assert!(nr >= 1 && p >= 2);
+    let q = make_dense_rotation(p);
+    let cube_half = 0.9 / (p as f64).sqrt();
+
+    let mut region_halfspace_offsets = Vec::with_capacity(nr + 1);
+    region_halfspace_offsets.push(0u64);
+    let mut a_reg = Vec::with_capacity(nr * 2 * p * p);
+    let mut b_reg = Vec::with_capacity(nr * 2 * p);
+    let mut cheb_centers = Vec::with_capacity(nr * p);
+    let mut cheb_radii_norm = Vec::with_capacity(nr);
+    let mut f_z = Vec::with_capacity(nr * 2 * p);
+    let mut g_z = Vec::with_capacity(nr * 2);
+
+    let mut idx = vec![0usize; p];
+    let mut mid_u = vec![0.0f64; p];
+    let mut c_th = vec![0.0f64; p];
+    for r in 0..nr {
+        let mut min_half = f64::INFINITY;
+        for j in 0..p {
+            let gj = sides[j] as f64;
+            let lo = -cube_half + 2.0 * cube_half * (idx[j] as f64) / gj;
+            let hi = -cube_half + 2.0 * cube_half * ((idx[j] + 1) as f64) / gj;
+            mid_u[j] = 0.5 * (lo + hi);
+            min_half = min_half.min(0.5 * (hi - lo));
+
+            let row = &q[j * p..(j + 1) * p];
+            a_reg.extend_from_slice(row);
+            b_reg.push(hi);
+            for &v in row {
+                a_reg.push(-v);
+            }
+            b_reg.push(-lo);
+        }
+        region_halfspace_offsets.push(b_reg.len() as u64);
+
+        // `c_th = Q^T mid_u` since `Q` is orthogonal (`Q * c_th = mid_u`).
+        c_th.fill(0.0);
+        for j in 0..p {
+            let mj = mid_u[j];
+            for col in 0..p {
+                c_th[col] += q[j * p + col] * mj;
+            }
+        }
+        cheb_centers.extend_from_slice(&c_th);
+        cheb_radii_norm.push(min_half);
+
+        for i in 0..2 {
+            for col in 0..p {
+                f_z.push(q[(i % p) * p + col]);
+            }
+            g_z.push((r as f64) * 0.05 + (i as f64) * 0.1);
+        }
+
+        for j in 0..p {
+            idx[j] += 1;
+            if idx[j] < sides[j] {
+                break;
+            }
+            idx[j] = 0;
+        }
+    }
+
+    let sol = ExplicitSolution {
+        status: SolveStatus::Solved,
+        problem_class: ProblemClass::StrictConvexQp,
+        n: 2,
+        m: 0,
+        p,
+        min_norm_radius: R_MIN,
+        theta_center: vec![0.0; p],
+        theta_scale: vec![1.0; p],
+        n_regions: nr,
+        region_halfspace_offsets,
+        a_reg,
+        b_reg,
+        cheb_centers,
+        cheb_radii_norm,
+        region_flags: vec![0u32; nr],
+        active_offsets: vec![0u64; nr + 1],
+        active_indices: Vec::new(),
+        f_z,
+        g_z,
+        aux: None,
+        diagnostics: SolveDiagnostics::default(),
+    };
+    (sol, q, cube_half)
+}
+
+#[test]
+fn test_evaluator_smooth_small_medium_init_thresholds_and_parity() {
+    use crate::index::{ExactSearchIndex, IndexBuildConfig, IndexMode};
+
+    // 1. Decoupled k-DOP & SuperTree thresholds on oblique MPC-like partitions (`nr = 50, 75, 143, 256, 300`).
+    for &(nr, exp_k) in &[(50usize, 2usize), (75, 8), (143, 8), (256, 8), (300, 12)] {
+        let sol = make_oblique_partition_exact(nr, 2, 6);
+
+        let ev_ps = ExplicitEvaluator::new(sol.clone());
+        assert_eq!(ev_ps.index_mode(), IndexMode::ParetoSlim);
+        assert_eq!(ev_ps.tolerance(), 1e-7);
+        assert!(
+            ev_ps.index().super_tree().is_none(),
+            "ParetoSlim nr={nr} <= 512 must skip SuperTree by default"
+        );
+        assert_eq!(
+            ev_ps.index().kdop_bvh().unwrap().k,
+            exp_k,
+            "ParetoSlim nr={nr} expected k={exp_k}"
+        );
+
+        // Verify ParetoHotAtlas orders slots by non-increasing Chebyshev radius when probe_regs is empty.
+        let hot = ev_ps.index().hot_atlas();
+        assert_eq!(hot.k_hot, nr);
+        for s in 1..hot.k_hot {
+            let r_prev = hot.orig_reg[s - 1] as usize;
+            let r_cur = hot.orig_reg[s] as usize;
+            assert!(
+                sol.cheb_radii_norm[r_prev] >= sol.cheb_radii_norm[r_cur] - 1e-15,
+                "HotAtlas ordering violated at slot {s} (nr={nr})"
+            );
+        }
+
+        let ev_us = ExplicitEvaluator::with_config(
+            sol.clone(),
+            FallbackPolicy::ExplicitOnly,
+            None,
+            1e-7,
+            0.0,
+            IndexBuildConfig::for_mode(IndexMode::UltraSlim),
+        );
+        assert_eq!(ev_us.index_mode(), IndexMode::UltraSlim);
+        assert!(ev_us.index().super_tree().is_none());
+        assert_eq!(ev_us.index().kdop_bvh().unwrap().k, exp_k);
+
+        let mut cfg_ms = IndexBuildConfig::for_mode(IndexMode::MaxSpeed);
+        if nr > 256 {
+            // Keep debug unit test fast while still testing MaxSpeed > 256 SuperTree path.
+            cfg_ms.n_offline_probes = 2_048;
+        }
+        let ev_ms = ExplicitEvaluator::with_config(
+            sol.clone(),
+            FallbackPolicy::ExplicitOnly,
+            None,
+            1e-7,
+            0.0,
+            cfg_ms,
+        );
+        assert_eq!(ev_ms.index_mode(), IndexMode::MaxSpeed);
+        assert_eq!(ev_ms.index().kdop_bvh().unwrap().k, exp_k);
+        if nr <= 256 {
+            assert!(ev_ms.index().super_tree().is_none());
+        } else {
+            assert!(ev_ms.index().super_tree().is_some());
+        }
+
+        // Brute-force halfspace parity across 64 deterministic interior points for all 3 modes
+        // and both active + Scalar CPU tiers.
+        let mut seed = 0x51A7_0000_0000_0001u64 ^ (nr as u64);
+        let mut z_ev = vec![0.0f64; 6];
+        let mut z_idx = vec![0.0f64; 6];
+        let mut z_sca = vec![0.0f64; 6];
+        let mut ws = OnlineWorkspace::new(6, 0);
+        let mut iws_ps = ev_ps.index().make_workspace();
+        let mut iws_ms = ev_ms.index().make_workspace();
+        let mut iws_us = ev_us.index().make_workspace();
+        for _ in 0..64 {
+            let mut th = [0.0f64; 2];
+            for tj in &mut th {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let u = ((seed >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                *tj = -0.998 + 1.996 * u;
+            }
+            let out = ev_ps.evaluate_into(&th, &mut z_ev, &mut ws);
+            assert_eq!(out.status, EvalStatus::HitExplicit);
+            let r_ev = out.region_idx.unwrap();
+            let (a_ev, b_ev) = sol.region_halfspaces(r_ev);
+            for h in 0..b_ev.len() {
+                assert!(a_ev[h * 2] * th[0] + a_ev[h * 2 + 1] * th[1] - b_ev[h] <= 1e-6);
+            }
+
+            for (idx, iws) in [
+                (ev_ps.index(), &mut iws_ps),
+                (ev_ms.index(), &mut iws_ms),
+                (ev_us.index(), &mut iws_us),
+            ] {
+                let res = idx.eval_into(&th, &mut z_idx, iws);
+                let res_s = idx.eval_into_with_tier(&th, &mut z_sca, iws, CpuTier::Scalar);
+                let r_got = res.region_idx.expect("ExactSearchIndex must hit");
+                assert_eq!(res_s.region_idx, Some(r_got));
+                let (a_g, b_g) = sol.region_halfspaces(r_got);
+                for h in 0..b_g.len() {
+                    assert!(a_g[h * 2] * th[0] + a_g[h * 2 + 1] * th[1] - b_g[h] <= 1e-6);
+                }
+                for i in 0..6 {
+                    assert!((z_idx[i] - z_sca[i]).abs() < 1e-12);
+                }
+            }
+        }
+    }
+
+    // 2. Pure axis-aligned partition (`n_pool == 0`): zero extra LP directions even for `nr > 64`.
+    let sol_axis = make_axis_grid_partition(120, 4);
+    let idx_axis = ExactSearchIndex::build(&sol_axis, None, &IndexBuildConfig::default())
+        .expect("build axis partition");
+    assert!(idx_axis.super_tree().is_none());
+    assert_eq!(
+        idx_axis.kdop_bvh().unwrap().k,
+        4,
+        "pure axis-aligned partition must collapse to AxesOnly (k == p) with 0 extra LPs"
+    );
+
+    // 3. Explicit overrides: `n_offline_probes > 0` MUST NOT implicitly alter unspecified `k_dirs`,
+    //    and `kdop_k > 0` is honored independently of `use_supertree`.
+    let sol50 = make_oblique_partition_exact(50, 2, 4);
+    let mut cfg_p50 = IndexBuildConfig::for_mode(IndexMode::ParetoSlim);
+    cfg_p50.n_offline_probes = 512;
+    cfg_p50.threads = 1;
+    let idx_p50 = ExactSearchIndex::build(&sol50, None, &cfg_p50).expect("build nr=50 probes");
+    assert!(idx_p50.super_tree().is_some());
+    assert_eq!(
+        idx_p50.kdop_bvh().unwrap().k,
+        2,
+        "n_offline_probes > 0 at nr <= 64 must not implicitly change k_dirs"
+    );
+
+    let sol75 = make_oblique_partition_exact(75, 2, 4);
+    let mut cfg_k16 = IndexBuildConfig::for_mode(IndexMode::ParetoSlim);
+    cfg_k16.kdop_k = 16;
+    cfg_k16.threads = 1;
+    let idx_k16 = ExactSearchIndex::build(&sol75, None, &cfg_k16).expect("build explicit kdop_k");
+    assert!(idx_k16.super_tree().is_none());
+    assert_eq!(idx_k16.kdop_bvh().unwrap().k, 16);
+
+    let mut cfg_k2 = IndexBuildConfig::for_mode(IndexMode::ParetoSlim);
+    cfg_k2.kdop_k = 2;
+    cfg_k2.n_offline_probes = 512;
+    cfg_k2.threads = 1;
+    let idx_k2 = ExactSearchIndex::build(&sol75, None, &cfg_k2).expect("build explicit kdop_k=p");
+    assert!(idx_k2.super_tree().is_some());
+    assert_eq!(idx_k2.kdop_bvh().unwrap().k, 2);
+
+    // 4. Exact OnlineSolver parity across polygon projection QPs (`nr = 51, 75, 103, 143, 301`)
+    //    AND smooth initialization time check (no 50ms cliff between nr=51 and nr=143).
+    let mut t_51 = Duration::ZERO;
+    let mut t_75 = Duration::ZERO;
+    let mut t_143 = Duration::ZERO;
+    for &(k_sides, exp_k) in &[(25usize, 2usize), (37, 8), (51, 8), (71, 8), (150, 12)] {
+        let (raw, sol) = make_polygon_projection_mpqp(k_sides);
+        let nr = sol.n_regions;
+        let online = OnlineSolver::from_raw(&raw).expect("valid polygon QP");
+
+        let t0 = Instant::now();
+        let ev = ExplicitEvaluator::from_table(sol.clone(), Some(online.clone()));
+        let dt = t0.elapsed();
+        if nr == 51 {
+            t_51 = dt;
+        } else if nr == 75 {
+            t_75 = dt;
+        } else if nr == 143 {
+            t_143 = dt;
+        }
+
+        assert!(ev.index().super_tree().is_none());
+        assert_eq!(ev.index().kdop_bvh().unwrap().k, exp_k);
+
+        let mut ws = OnlineWorkspace::new(2, k_sides);
+        let mut iws = ev.index().make_workspace();
+        let mut z_ev = [0.0f64; 2];
+        let mut z_idx = [0.0f64; 2];
+        let mut seed = 0xD0B1_E107_0000_0000u64 ^ (nr as u64);
+        for _ in 0..64 {
+            let mut th = [0.0f64; 2];
+            for tj in &mut th {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let u = ((seed >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                *tj = -1.98 + 3.96 * u;
+            }
+            let ref_sol = online.solve_at_into(&th, &mut ws);
+            assert_eq!(ref_sol.status, OnlineStatus::Optimal);
+
+            let out = ev.evaluate_into(&th, &mut z_ev, &mut ws);
+            assert_eq!(out.status, EvalStatus::HitExplicit, "nr={nr} th={th:?}");
+            let idx_res = ev.index().eval_into(&th, &mut z_idx, &mut iws);
+            assert!(idx_res.region_idx.is_some(), "nr={nr} th={th:?}");
+            for i in 0..2 {
+                assert!(
+                    (z_ev[i] - ref_sol.z[i]).abs() < 1e-9,
+                    "ExplicitEvaluator mismatch nr={nr}: {} vs {}",
+                    z_ev[i],
+                    ref_sol.z[i]
+                );
+                assert!(
+                    (z_idx[i] - ref_sol.z[i]).abs() < 1e-9,
+                    "ExactSearchIndex mismatch nr={nr}: {} vs {}",
+                    z_idx[i],
+                    ref_sol.z[i]
+                );
+            }
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(
+            t_75 < Duration::from_millis(25),
+            "nr=75 init cliff detected: {t_75:?} (nr=51 was {t_51:?})"
+        );
+        assert!(
+            t_143 < Duration::from_millis(25),
+            "nr=143 init cliff detected: {t_143:?} (nr=51 was {t_51:?})"
+        );
+    }
+    #[cfg(debug_assertions)]
+    {
+        let cap = (t_51.saturating_mul(25)).max(Duration::from_millis(250));
+        assert!(
+            t_75 <= cap && t_143 <= cap,
+            "debug init cliff detected: nr=51 {t_51:?}, nr=75 {t_75:?}, nr=143 {t_143:?} (cap {cap:?})"
+        );
+    }
+}
+
+#[test]
+fn test_index_boundaries_rotated_high_dim_and_nan_radii() {
+    use crate::index::{ExactSearchIndex, IndexBuildConfig, IndexMode};
+
+    // 1. Rotated 4D (`nr = 81`) and 6D (`nr = 144`) oblique partitions: decoupled k-DOP MUST
+    //    strictly tighten WCET candidate counts vs AxesOnly and match across active + Scalar tiers!
+    for &(p, sides, exp_k) in &[
+        (4usize, &[3usize, 3, 3, 3][..], 8usize),
+        (6usize, &[3usize, 3, 2, 2, 2, 2][..], 12usize),
+    ] {
+        let (sol, q, cube_half) = make_rotated_grid_partition(p, sides);
+        let nr = sol.n_regions;
+        let mut cfg_auto = IndexBuildConfig::for_mode(IndexMode::ParetoSlim);
+        cfg_auto.threads = 1;
+        let idx_auto = ExactSearchIndex::build(&sol, None, &cfg_auto).expect("build rotated auto");
+        assert!(idx_auto.super_tree().is_none());
+        assert_eq!(idx_auto.kdop_bvh().unwrap().k, exp_k);
+
+        let mut cfg_ax = IndexBuildConfig::for_mode(IndexMode::ParetoSlim);
+        cfg_ax.kdop_k = p;
+        cfg_ax.threads = 1;
+        let idx_ax = ExactSearchIndex::build(&sol, None, &cfg_ax).expect("build rotated axes");
+        assert_eq!(idx_ax.kdop_bvh().unwrap().k, p);
+
+        let cert_auto = idx_auto.certify_static_wcet(64);
+        let cert_ax = idx_ax.certify_static_wcet(64);
+        assert!(
+            cert_auto.cert_max_bvh_cands < cert_ax.cert_max_bvh_cands,
+            "p={p} nr={nr}: decoupled k-DOP must strictly tighten WCET cands ({} < {})",
+            cert_auto.cert_max_bvh_cands,
+            cert_ax.cert_max_bvh_cands
+        );
+
+        let ev = ExplicitEvaluator::try_with_config(
+            sol.clone(),
+            FallbackPolicy::ExplicitOnly,
+            None,
+            1e-7,
+            0.0,
+            cfg_auto,
+        )
+        .expect("build rotated evaluator");
+        let rep = ev.memory_report();
+        assert!(rep.total_bytes > 0 && rep.bvh_bytes > 0);
+        let wb = ev.wcet_bounds();
+        assert_eq!(wb.n_regions, nr);
+        assert_eq!(wb.p, p);
+
+        // Query 32 interior points generated in rotated cube coordinates `theta = Q^T u`.
+        let mut ws_ev = OnlineWorkspace::new(2, 0);
+        let mut iws = idx_auto.make_workspace();
+        let mut z_ev = [0.0f64; 2];
+        let mut z_act = [0.0f64; 2];
+        let mut z_sca = [0.0f64; 2];
+        let mut u = vec![0.0f64; p];
+        let mut th = vec![0.0f64; p];
+        let mut seed = 0x4D6D_0000_0001u64 ^ (p as u64);
+        for _ in 0..32 {
+            for uj in &mut u {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let rnd = ((seed >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                *uj = (-0.98 + 1.96 * rnd) * cube_half;
+            }
+            th.fill(0.0);
+            for j in 0..p {
+                for col in 0..p {
+                    th[col] += q[j * p + col] * u[j];
+                }
+            }
+            let out = ev.evaluate_into(&th, &mut z_ev, &mut ws_ev);
+            assert_eq!(out.status, EvalStatus::HitExplicit);
+            let r_act = idx_auto.eval_into(&th, &mut z_act, &mut iws);
+            let r_sca = idx_auto.eval_into_with_tier(&th, &mut z_sca, &mut iws, CpuTier::Scalar);
+            assert_eq!(r_act.region_idx, out.region_idx);
+            assert_eq!(r_sca.region_idx, out.region_idx);
+            for i in 0..2 {
+                assert!((z_act[i] - z_ev[i]).abs() < 1e-11);
+                assert!((z_sca[i] - z_ev[i]).abs() < 1e-11);
+            }
+        }
+    }
+
+    // 2. Exact boundary region counts `nr = 0, 1, 2, 64, 65, 256, 257, 512, 513` across all 4 modes,
+    //    verifying SuperTree activation, k-DOP k, memory_report, wcet_bounds, AMAC-12, and Scalar parity.
+    let make_empty_sol = || ExplicitSolution {
+        status: SolveStatus::Solved,
+        problem_class: ProblemClass::StrictConvexQp,
+        n: 2,
+        m: 0,
+        p: 2,
+        min_norm_radius: R_MIN,
+        theta_center: vec![0.0, 0.0],
+        theta_scale: vec![1.0, 1.0],
+        n_regions: 0,
+        region_halfspace_offsets: vec![0],
+        a_reg: Vec::new(),
+        b_reg: Vec::new(),
+        cheb_centers: Vec::new(),
+        cheb_radii_norm: Vec::new(),
+        region_flags: Vec::new(),
+        active_offsets: vec![0],
+        active_indices: Vec::new(),
+        f_z: Vec::new(),
+        g_z: Vec::new(),
+        aux: None,
+        diagnostics: SolveDiagnostics::default(),
+    };
+    for mode in [
+        IndexMode::ParetoSlim,
+        IndexMode::MaxSpeed,
+        IndexMode::UltraSlim,
+        IndexMode::TondelOhdd,
+    ] {
+        let idx0 =
+            ExactSearchIndex::build(&make_empty_sol(), None, &IndexBuildConfig::for_mode(mode))
+                .expect("nr=0 build");
+        assert!(idx0.super_tree().is_none());
+        assert_eq!(idx0.wcet_bounds().n_regions, 0);
+        let (res0, _) = idx0.eval_single(&[0.0, 0.0]);
+        assert_eq!(res0.region_idx, None);
+    }
+
+    for &nr in &[1usize, 2, 64, 65, 256, 257, 512, 513] {
+        let sol = make_oblique_partition_exact(nr, 2, 2);
+        // Build 16 query points inside `[-1, 1]^2` to exercise `eval_batch_amac` (`n_queries >= 12`).
+        let mut batch_th = Vec::with_capacity(16 * 2);
+        for q in 0..16 {
+            let r = (q * nr) / 16;
+            let c = sol.region_cheb_center(r);
+            batch_th.extend_from_slice(c);
+        }
+
+        for mode in [
+            IndexMode::ParetoSlim,
+            IndexMode::MaxSpeed,
+            IndexMode::UltraSlim,
+            IndexMode::TondelOhdd,
+        ] {
+            // Skip duplicate default heavy 12k-probe build in debug mode for UltraSlim@513 while
+            // still verifying ParetoSlim@513 and MaxSpeed@257 with real default auto probes!
+            let mut cfg = IndexBuildConfig::for_mode(mode);
+            if cfg!(debug_assertions) && mode == IndexMode::UltraSlim && nr == 513 {
+                cfg.n_offline_probes = 1_024;
+            }
+            if cfg!(debug_assertions) && mode == IndexMode::MaxSpeed && nr >= 512 {
+                cfg.n_offline_probes = 1_024;
+            }
+            let idx = ExactSearchIndex::build(&sol, None, &cfg)
+                .unwrap_or_else(|e| panic!("mode={mode:?} nr={nr}: {e}"));
+
+            let expect_st = match mode {
+                IndexMode::ParetoSlim | IndexMode::UltraSlim => nr > 512,
+                IndexMode::MaxSpeed => nr > 256,
+                IndexMode::TondelOhdd => false,
+            };
+            assert_eq!(
+                idx.super_tree().is_some(),
+                expect_st,
+                "mode={mode:?} nr={nr} super_tree mismatch"
+            );
+
+            let exp_k = if mode == IndexMode::TondelOhdd || nr <= 64 {
+                2
+            } else if nr <= 256 {
+                8
+            } else if nr <= 512 {
+                12
+            } else {
+                16
+            };
+            assert_eq!(
+                idx.kdop_bvh().unwrap().k,
+                exp_k,
+                "mode={mode:?} nr={nr} k mismatch"
+            );
+
+            let mem = idx.memory_report();
+            let wb = idx.wcet_bounds();
+            assert_eq!(wb.n_regions, nr);
+            assert_eq!(wb.mode, mode);
+            if expect_st {
+                assert!(mem.super_tree_bytes > 0);
+            } else {
+                assert_eq!(mem.super_tree_bytes, 0);
+            }
+
+            // Minor #2: `MaxSpeed` must NOT pre-allocate `t1_seen`/`t1_rejected` (8 KiB) when
+            // `super_tree` is absent (`nr <= 256`), and MUST allocate them once `super_tree` is built.
+            if mode == IndexMode::MaxSpeed {
+                let ws_chk = idx.make_workspace();
+                assert_eq!(ws_chk.t1_seen.is_allocated(), expect_st);
+                assert_eq!(ws_chk.t1_rejected.is_allocated(), expect_st);
+            }
+
+            // AMAC-12 active vs Scalar parity (exercises live AMAC on MaxSpeed nr=257 & ParetoSlim nr=513).
+            let mut z_a = vec![0.0f64; 16 * 2];
+            let mut r_a = vec![u32::MAX; 16];
+            let mut z_s = vec![0.0f64; 16 * 2];
+            let mut r_s = vec![u32::MAX; 16];
+            idx.eval_batch_amac(&batch_th, &mut z_a, Some(&mut r_a));
+            idx.eval_batch_amac_with_tier(&batch_th, &mut z_s, Some(&mut r_s), CpuTier::Scalar);
+            assert_eq!(
+                r_a, r_s,
+                "AMAC Scalar parity mismatch mode={mode:?} nr={nr}"
+            );
+            for q in 0..16 {
+                let want_r = ((q * nr) / 16) as u32;
+                assert_eq!(
+                    r_a[q], want_r,
+                    "AMAC center miss mode={mode:?} nr={nr} q={q}"
+                );
+                for i in 0..2 {
+                    assert!((z_a[q * 2 + i] - z_s[q * 2 + i]).abs() < 1e-12);
+                }
+            }
+        }
+    }
+
+    // 3. `NaN`, `+Inf`, and `-Inf` Chebyshev radii MUST sink to the bottom in `ParetoHotAtlas`
+    //    (both `k_hot == nr` and `k_hot < nr`) and NEVER hijack L3-Hot slot 0!
+    let mut sol_nan = make_oblique_partition_exact(20, 2, 2);
+    for r in 0..20 {
+        sol_nan.cheb_radii_norm[r] = 0.01 * ((r + 1) as f64);
+    }
+    sol_nan.cheb_radii_norm[0] = f64::NAN;
+    sol_nan.cheb_radii_norm[1] = f64::INFINITY;
+    sol_nan.cheb_radii_norm[2] = f64::NEG_INFINITY;
+    // Largest finite radius is region 19 (`0.20`).
+    let idx_all = ExactSearchIndex::build(&sol_nan, None, &IndexBuildConfig::default())
+        .expect("build NaN-radii full hot");
+    let hot_all = idx_all.hot_atlas();
+    assert_eq!(
+        hot_all.orig_reg[0], 19,
+        "largest finite region must take L3-Hot slot 0"
+    );
+    assert_eq!(hot_all.orig_reg[1], 18);
+    // All three non-finite regions (0, 1, 2) must be at the tail in ascending index order!
+    assert_eq!(&hot_all.orig_reg[17..20], &[0u32, 1, 2]);
+
+    let mut cfg_sub = IndexBuildConfig::for_mode(IndexMode::ParetoSlim);
+    cfg_sub.hot_k = Some(5);
+    cfg_sub.threads = 1;
+    let idx_sub = ExactSearchIndex::build(&sol_nan, None, &cfg_sub).expect("build NaN-radii top-5");
+    let hot_sub = idx_sub.hot_atlas();
+    assert_eq!(&hot_sub.orig_reg[..5], &[19u32, 18, 17, 16, 15]);
+    for &bad_r in &[0usize, 1, 2] {
+        assert_eq!(
+            hot_sub.orig_to_slot[bad_r],
+            u32::MAX,
+            "non-finite radius region {bad_r} must be excluded from Top-5 HotAtlas"
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_v101_init_and_query_matrix() {
+    use crate::index::{IndexBuildConfig, IndexMode};
+
+    println!(
+        "\n=== BENCH 1: 2D Polygon Projection QP (AxesOnly vs Decoupled k-DOP vs MaxSpeed) ==="
+    );
+    println!(
+        "{:>5} | {:>4} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>7} | {:>7}",
+        "nr",
+        "k_PS",
+        "ax_ev_ns",
+        "PS_ev_ns",
+        "ax_ix_ns",
+        "PS_ix_ns",
+        "MS_ix_ns",
+        "PS_ms",
+        "wc_ax",
+        "wc_PS"
+    );
+    for &k_sides in &[25usize, 37, 51, 71, 150, 250, 300] {
+        let (raw, sol) = make_polygon_projection_mpqp(k_sides);
+        let nr = sol.n_regions;
+        let online = OnlineSolver::from_raw(&raw).unwrap();
+
+        let mut cfg_ax = IndexBuildConfig::for_mode(IndexMode::ParetoSlim);
+        cfg_ax.kdop_k = 2;
+        let ev_ax = ExplicitEvaluator::with_config(
+            sol.clone(),
+            FallbackPolicy::AllowOnlineFallback,
+            Some(online.clone()),
+            1e-7,
+            0.0,
+            cfg_ax,
+        );
+
+        let t0 = Instant::now();
+        let ev_ps = ExplicitEvaluator::from_table(sol.clone(), Some(online.clone()));
+        let ps_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let ev_ms = ExplicitEvaluator::with_config(
+            sol.clone(),
+            FallbackPolicy::AllowOnlineFallback,
+            Some(online.clone()),
+            1e-7,
+            0.0,
+            IndexBuildConfig::for_mode(IndexMode::MaxSpeed),
+        );
+
+        let nq = 2048usize;
+        let mut pts = Vec::with_capacity(nq * 2);
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        for _ in 0..nq {
+            for _ in 0..2 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((seed >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                pts.push(-1.98 + 3.96 * u);
+            }
+        }
+        let mut z = [0.0f64; 2];
+        let mut ws = OnlineWorkspace::new(2, k_sides);
+
+        let t = Instant::now();
+        for q in 0..nq {
+            let _ = ev_ax.evaluate_into(&pts[q * 2..(q + 1) * 2], &mut z, &mut ws);
+        }
+        let ax_ev_ns = t.elapsed().as_secs_f64() * 1e9 / (nq as f64);
+
+        let t = Instant::now();
+        for q in 0..nq {
+            let _ = ev_ps.evaluate_into(&pts[q * 2..(q + 1) * 2], &mut z, &mut ws);
+        }
+        let ps_ev_ns = t.elapsed().as_secs_f64() * 1e9 / (nq as f64);
+
+        let mut iws = ev_ax.index().make_workspace();
+        let t = Instant::now();
+        for q in 0..nq {
+            let _ = ev_ax
+                .index()
+                .eval_into(&pts[q * 2..(q + 1) * 2], &mut z, &mut iws);
+        }
+        let ax_ix_ns = t.elapsed().as_secs_f64() * 1e9 / (nq as f64);
+
+        let mut iws = ev_ps.index().make_workspace();
+        let t = Instant::now();
+        for q in 0..nq {
+            let _ = ev_ps
+                .index()
+                .eval_into(&pts[q * 2..(q + 1) * 2], &mut z, &mut iws);
+        }
+        let ps_ix_ns = t.elapsed().as_secs_f64() * 1e9 / (nq as f64);
+
+        let mut iws = ev_ms.index().make_workspace();
+        let t = Instant::now();
+        for q in 0..nq {
+            let _ = ev_ms
+                .index()
+                .eval_into(&pts[q * 2..(q + 1) * 2], &mut z, &mut iws);
+        }
+        let ms_ix_ns = t.elapsed().as_secs_f64() * 1e9 / (nq as f64);
+
+        let wc_ax = ev_ax.index().certify_static_wcet(64).cert_max_bvh_cands;
+        let wc_ps = ev_ps.index().certify_static_wcet(64).cert_max_bvh_cands;
+
+        println!(
+            "{:>5} | {:>4} | {:>8.1} | {:>8.1} | {:>8.1} | {:>8.1} | {:>8.1} | {:>8.3} | {:>7} | {:>7}",
+            nr,
+            ev_ps.index().kdop_bvh().unwrap().k,
+            ax_ev_ns,
+            ps_ev_ns,
+            ax_ix_ns,
+            ps_ix_ns,
+            ms_ix_ns,
+            ps_ms,
+            wc_ax,
+            wc_ps
+        );
+    }
+
+    println!("\n=== BENCH 2: 4D / 6D / 8D Rotated Partitions (AxesOnly vs Decoupled k-DOP) ===");
+    println!(
+        "{:>4} | {:>4} | {:>4} | {:>8} | {:>8} | {:>9} | {:>9} | {:>9} | {:>9} | {:>6} | {:>6}",
+        "dim",
+        "nr",
+        "k_PS",
+        "ax_ms",
+        "PS_ms",
+        "ax_ev_ns",
+        "PS_ev_ns",
+        "ax_ix_ns",
+        "PS_ix_ns",
+        "wc_ax",
+        "wc_PS"
+    );
+    let cases: &[(usize, &[usize])] = &[
+        (4, &[3, 3, 3, 3]),             // 81
+        (4, &[4, 3, 3, 4]),             // 144
+        (4, &[4, 4, 4, 4]),             // 256
+        (4, &[5, 5, 5, 4]),             // 500
+        (6, &[3, 2, 2, 2, 2, 2]),       // 96
+        (6, &[3, 3, 2, 2, 2, 2]),       // 144
+        (6, &[3, 3, 3, 3, 3, 2]),       // 486
+        (8, &[3, 2, 2, 2, 2, 2, 1, 1]), // 96
+        (8, &[2, 2, 2, 2, 2, 2, 2, 2]), // 256
+        (8, &[4, 2, 2, 2, 2, 2, 2, 2]), // 512
+    ];
+    for &(p, sides) in cases {
+        let (sol, q, cube_half) = make_rotated_grid_partition(p, sides);
+        let nr = sol.n_regions;
+
+        let mut cfg_ax = IndexBuildConfig::for_mode(IndexMode::ParetoSlim);
+        cfg_ax.kdop_k = p;
+        let t0 = Instant::now();
+        let ev_ax = ExplicitEvaluator::with_config(
+            sol.clone(),
+            FallbackPolicy::ExplicitOnly,
+            None,
+            1e-7,
+            0.0,
+            cfg_ax,
+        );
+        let ax_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let ev_ps = ExplicitEvaluator::new(sol.clone());
+        let ps_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        let nq = 1024usize;
+        let mut pts = vec![0.0f64; nq * p];
+        let mut u = vec![0.0f64; p];
+        let mut seed = 0x8888_7777_6666_5555u64 ^ (nr as u64);
+        for qi in 0..nq {
+            for uj in &mut u {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let rnd = ((seed >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                *uj = (-0.98 + 1.96 * rnd) * cube_half;
+            }
+            for j in 0..p {
+                for col in 0..p {
+                    pts[qi * p + col] += q[j * p + col] * u[j];
+                }
+            }
+        }
+        let mut z = [0.0f64; 2];
+        let mut ws = OnlineWorkspace::new(2, 0);
+
+        let t = Instant::now();
+        for qi in 0..nq {
+            let out = ev_ax.evaluate_into(&pts[qi * p..(qi + 1) * p], &mut z, &mut ws);
+            assert_eq!(out.status, EvalStatus::HitExplicit);
+        }
+        let ax_ev_ns = t.elapsed().as_secs_f64() * 1e9 / (nq as f64);
+
+        let t = Instant::now();
+        for qi in 0..nq {
+            let out = ev_ps.evaluate_into(&pts[qi * p..(qi + 1) * p], &mut z, &mut ws);
+            assert_eq!(out.status, EvalStatus::HitExplicit);
+        }
+        let ps_ev_ns = t.elapsed().as_secs_f64() * 1e9 / (nq as f64);
+
+        let mut iws = ev_ax.index().make_workspace();
+        let t = Instant::now();
+        for qi in 0..nq {
+            let res = ev_ax
+                .index()
+                .eval_into(&pts[qi * p..(qi + 1) * p], &mut z, &mut iws);
+            assert!(res.region_idx.is_some());
+        }
+        let ax_ix_ns = t.elapsed().as_secs_f64() * 1e9 / (nq as f64);
+
+        let mut iws = ev_ps.index().make_workspace();
+        let t = Instant::now();
+        for qi in 0..nq {
+            let res = ev_ps
+                .index()
+                .eval_into(&pts[qi * p..(qi + 1) * p], &mut z, &mut iws);
+            assert!(res.region_idx.is_some());
+        }
+        let ps_ix_ns = t.elapsed().as_secs_f64() * 1e9 / (nq as f64);
+
+        let wc_ax = ev_ax.index().certify_static_wcet(64).cert_max_bvh_cands;
+        let wc_ps = ev_ps.index().certify_static_wcet(64).cert_max_bvh_cands;
+
+        println!(
+            "{:>4} | {:>4} | {:>4} | {:>8.3} | {:>8.3} | {:>9.1} | {:>9.1} | {:>9.1} | {:>9.1} | {:>6} | {:>6}",
+            p,
+            nr,
+            ev_ps.index().kdop_bvh().unwrap().k,
+            ax_ms,
+            ps_ms,
+            ax_ev_ns,
+            ps_ev_ns,
+            ax_ix_ns,
+            ps_ix_ns,
+            wc_ax,
+            wc_ps
+        );
+    }
+
+    println!("\n=== BENCH 3: Smoothness Sweep (nr = 51..3000 across ParetoSlim / MaxSpeed / UltraSlim) ===");
+    println!(
+        "{:>5} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>9}",
+        "nr", "PS_ms", "MS_ms", "US_ms", "PS_ix_ns", "MS_ix_ns", "US_ix_ns", "MS_amac_ns"
+    );
+    for &nr in &[
+        51usize, 64, 65, 75, 103, 143, 256, 257, 300, 500, 512, 513, 600, 1000, 1024, 1025, 2000,
+        3000,
+    ] {
+        let sol = make_oblique_partition_exact(nr, 2, 6);
+
+        let t0 = Instant::now();
+        let ev_ps = ExplicitEvaluator::new(sol.clone());
+        let ps_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let ev_ms = ExplicitEvaluator::with_config(
+            sol.clone(),
+            FallbackPolicy::ExplicitOnly,
+            None,
+            1e-7,
+            0.0,
+            IndexBuildConfig::for_mode(IndexMode::MaxSpeed),
+        );
+        let ms_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        let t2 = Instant::now();
+        let ev_us = ExplicitEvaluator::with_config(
+            sol.clone(),
+            FallbackPolicy::ExplicitOnly,
+            None,
+            1e-7,
+            0.0,
+            IndexBuildConfig::for_mode(IndexMode::UltraSlim),
+        );
+        let us_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+        let nq = 2048usize;
+        let mut pts = Vec::with_capacity(nq * 2);
+        let mut seed = 0x1111_2222_3333_4444u64 ^ (nr as u64);
+        for _ in 0..nq {
+            for _ in 0..2 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((seed >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                pts.push(-0.998 + 1.996 * u);
+            }
+        }
+        let mut z = [0.0f64; 6];
+
+        let mut iws = ev_ps.index().make_workspace();
+        let t = Instant::now();
+        for q in 0..nq {
+            let _ = ev_ps
+                .index()
+                .eval_into(&pts[q * 2..(q + 1) * 2], &mut z, &mut iws);
+        }
+        let ps_ix_ns = t.elapsed().as_secs_f64() * 1e9 / (nq as f64);
+
+        let mut iws = ev_ms.index().make_workspace();
+        let t = Instant::now();
+        for q in 0..nq {
+            let _ = ev_ms
+                .index()
+                .eval_into(&pts[q * 2..(q + 1) * 2], &mut z, &mut iws);
+        }
+        let ms_ix_ns = t.elapsed().as_secs_f64() * 1e9 / (nq as f64);
+
+        let mut iws = ev_us.index().make_workspace();
+        let t = Instant::now();
+        for q in 0..nq {
+            let _ = ev_us
+                .index()
+                .eval_into(&pts[q * 2..(q + 1) * 2], &mut z, &mut iws);
+        }
+        let us_ix_ns = t.elapsed().as_secs_f64() * 1e9 / (nq as f64);
+
+        let mut z_all = vec![0.0f64; nq * 6];
+        let mut r_all = vec![u32::MAX; nq];
+        let t = Instant::now();
+        ev_ms
+            .index()
+            .eval_batch_amac(&pts, &mut z_all, Some(&mut r_all));
+        let ms_amac_ns = t.elapsed().as_secs_f64() * 1e9 / (nq as f64);
+        assert!(r_all.iter().all(|&r| (r as usize) < nr));
+
+        println!(
+            "{:>5} | {:>8.3} | {:>8.3} | {:>8.3} | {:>8.1} | {:>8.1} | {:>8.1} | {:>9.1}",
+            nr, ps_ms, ms_ms, us_ms, ps_ix_ns, ms_ix_ns, us_ix_ns, ms_amac_ns
+        );
+    }
+}

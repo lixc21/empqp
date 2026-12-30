@@ -31,12 +31,12 @@ prof = ["empqp-offline/prof"]
 cuda = ["empqp-cuda/cuda"]
 
 [dependencies]
-empqp-core = { version = "1.0.0", path = "../empqp-core" }
-empqp-online = { version = "1.0.0", path = "../empqp-online" }
-empqp-offline = { version = "1.0.0", path = "../empqp-offline" }
-empqp-verify = { version = "1.0.0", path = "../empqp-verify" }
-empqp-codegen-c = { version = "1.0.0", path = "../empqp-codegen-c" }
-empqp-cuda = { version = "1.0.0", path = "../empqp-cuda" }
+empqp-core = { version = "1.0.1", path = "../empqp-core" }
+empqp-online = { version = "1.0.1", path = "../empqp-online" }
+empqp-offline = { version = "1.0.1", path = "../empqp-offline" }
+empqp-verify = { version = "1.0.1", path = "../empqp-verify" }
+empqp-codegen-c = { version = "1.0.1", path = "../empqp-codegen-c" }
+empqp-cuda = { version = "1.0.1", path = "../empqp-cuda" }
 
 [lints]
 workspace = true

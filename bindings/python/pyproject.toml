@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "empqp"
-version = "1.0.0"
+version = "1.0.1"
 description = "Explicit multi-parametric QP/LP solver, linear MPC builder, embedded C99 exporter, and differentiable PyTorch/CUDA layer."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -40,7 +40,7 @@ Issues = "https://github.com/lixc21/empqp/issues"
 numpy = []
 viz = ["matplotlib>=3.7"]
 torch = ["torch>=2.0"]
-cuda = ["empqp-cuda==1.0.0; (sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64')"]
+cuda = ["empqp-cuda==1.0.1; (sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64')"]
 all = ["matplotlib>=3.7", "torch>=2.0"]
 dev = ["matplotlib>=3.7", "pytest>=7.0"]
 

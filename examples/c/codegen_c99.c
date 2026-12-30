@@ -145,6 +145,22 @@ int main(int argc, char **argv) {
            (unsigned long long)rep_tree.stack_bytes_est,
            (unsigned long long)rep_tree.worst_case_flops);
 
+    /*
+     * Firmware status-handling pattern for generated <prefix>_eval():
+     *   empqp_cg_status_t st = demo_u0_f32_eval(theta, u, &rid);
+     *   if (st == EMPQP_CG_OK || st == EMPQP_CG_EXTRAPOLATED) {
+     *       apply_actuator(u);
+     *   } else if (st == EMPQP_CG_THIN) {
+     *       // On tondel/bvh f32, THIN means theta sits within the 1e-5 facet band.
+     *       // Acceptable with output_clip, or re-evaluate with an f64/backup law
+     *       // when strict constraint satisfaction (< 1e-6) is required.
+     *       apply_or_fallback_f64(theta, u);
+     *   } else {
+     *       // OUT_OF_DOMAIN (2), NOT_FOUND (3), ERR_NULL (-1): u is zero-filled.
+     *       command_safe_stop();
+     *   }
+     */
+
 cleanup:
     empqp_codegen_output_free(cg_tree);
     empqp_codegen_output_free(cg_bvh);

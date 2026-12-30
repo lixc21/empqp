@@ -382,6 +382,7 @@ fn make_empty_tier2_eval(
         psd_max_inact_u_norm: f64::INFINITY,
         psd_max_inact_raw_err: f64::INFINITY,
         psd_inact_dropped_near_const: true,
+        ambiguous_radius_kept: false,
     };
     KktEvalResult::Evaluated {
         sys,
@@ -1146,9 +1147,10 @@ fn try_screen_tier2_coarse_ws(
         }
         return CoarseScreenOut::Done(make_infeasible_tier2_eval(key, p_eff, false, true));
     }
+    let z_sliver = ZERO_SLIVER_TOL.min(0.01 * r_cut.max(0.0));
     if cheb.status == ChebStatus::Optimal
         && cheb.r_upper_64 < r_cut - eps_target
-        && !(cheb.r_lower_64 <= 0.0 && cheb.r_upper_64 > ZERO_SLIVER_TOL)
+        && !(cheb.r_lower_64 <= 0.0 && cheb.r_upper_64 > z_sliver)
     {
         if cheb.r_lower_64 <= 0.0 {
             return CoarseScreenOut::Done(make_empty_tier2_eval(key, p_eff, false, true, cheb));
@@ -1190,6 +1192,107 @@ fn try_screen_tier2_coarse_ws(
     CoarseScreenOut::Continue(coarse_center)
 }
 
+/// Explicit 3-state result of nominal (`row_err = None`) Chebyshev ball certification on `sys`:
+/// distinguishes certified `Optimal` / `Infeasible` from LP numerical failure (`Failed`) so
+/// `NumericalError` / `AmbiguousConstantRow` is never conflated with nominal infeasibility.
+#[derive(Clone, Debug)]
+pub(crate) enum NominalBall {
+    Optimal {
+        center: CenterVec,
+        r_nom: f64,
+        r_hi: f64,
+    },
+    Infeasible,
+    Failed,
+}
+
+/// Solve nominal (`row_err = None`) Chebyshev ball LP on `sys` and classify into [`NominalBall`].
+/// Only `ChebStatus::Optimal` supplies a certified nominal upper bound `r_hi` (never fabricated
+/// from a single-point lower bound); `NumericalError` / `AmbiguousConstantRow` return `Failed`.
+pub(crate) fn compute_nominal_ball_on_sys(
+    sys: &KktSystem,
+    cheb: &ChebLpResult,
+    p_eff: usize,
+) -> NominalBall {
+    let mut c_nom =
+        solve_chebyshev_ball_lp(&sys.a_rows, &sys.b_rhs, None, sys.q_rows, p_eff, false);
+    let mut r_ch = f64::NEG_INFINITY;
+    let cheb_pt_valid = cheb.center.len() == p_eff && cheb.center.iter().all(|v| v.is_finite());
+    if cheb_pt_valid {
+        let s_ch = crate::kkt_polish::min_nominal_slack_on_sys(sys, &cheb.center);
+        if s_ch.is_finite() && cheb.radius.is_finite() {
+            r_ch = cheb.radius.min(s_ch);
+        }
+    }
+    match c_nom.status {
+        ChebStatus::Optimal => {
+            let zero_err = vec![0.0f64; sys.q_rows];
+            crate::kkt_polish::tighten_cheb_r_upper_slices(
+                &sys.a_rows,
+                &sys.b_rhs,
+                &zero_err,
+                sys.q_rows,
+                p_eff,
+                &mut c_nom,
+            );
+            if !c_nom.r_upper_64.is_finite() {
+                return NominalBall::Failed;
+            }
+            let c_nom_valid =
+                c_nom.center.len() == p_eff && c_nom.center.iter().all(|v| v.is_finite());
+            let r_nom_lp = if c_nom_valid && c_nom.radius.is_finite() {
+                let s_nom = crate::kkt_polish::min_nominal_slack_on_sys(sys, &c_nom.center);
+                if s_nom.is_finite() {
+                    c_nom.radius.min(s_nom)
+                } else {
+                    f64::NEG_INFINITY
+                }
+            } else {
+                f64::NEG_INFINITY
+            };
+            if cheb_pt_valid
+                && r_ch.is_finite()
+                && r_ch > 0.0
+                && (!r_nom_lp.is_finite() || r_ch > r_nom_lp)
+            {
+                return NominalBall::Optimal {
+                    center: cheb.center.clone(),
+                    r_nom: r_ch,
+                    r_hi: c_nom.r_upper_64.max(r_ch),
+                };
+            }
+            if c_nom_valid && r_nom_lp.is_finite() && r_nom_lp > 0.0 {
+                return NominalBall::Optimal {
+                    center: c_nom.center,
+                    r_nom: r_nom_lp,
+                    r_hi: c_nom.r_upper_64.max(r_nom_lp),
+                };
+            }
+            if c_nom.r_upper_64 <= 0.0 {
+                return NominalBall::Infeasible;
+            }
+            NominalBall::Optimal {
+                center: if c_nom_valid {
+                    c_nom.center
+                } else {
+                    CenterVec::zeros(0)
+                },
+                r_nom: 0.0,
+                r_hi: c_nom.r_upper_64,
+            }
+        }
+        ChebStatus::Infeasible => {
+            if cheb_pt_valid && r_ch.is_finite() && r_ch > 0.0 {
+                // Contradiction between LP infeasibility and a strictly interior point: fail closed.
+                NominalBall::Failed
+            } else {
+                NominalBall::Infeasible
+            }
+        }
+        ChebStatus::NumericalError | ChebStatus::AmbiguousConstantRow { .. } => NominalBall::Failed,
+    }
+}
+
 /// Profiled Tier-2 unwhitened QR-nullspace (+ saddle-point fallback) KKT evaluator using `ws.active_idx_buf`.
 pub(crate) fn evaluate_tier2_unwhitened_prof(
     prob: &NormalizedProblem<'_>,
@@ -1197,6 +1300,35 @@ pub(crate) fn evaluate_tier2_unwhitened_prof(
     r_cut: f64,
     eps_target: f64,
     facet_hint: Option<FacetHint<'_>>,
+    ws: &mut KktWorkspace,
+    prof: Option<&mut PhaseProfiler>,
+) -> KktEvalResult {
+    evaluate_tier2_unwhitened_prof_opts(prob, key, r_cut, eps_target, facet_hint, false, ws, prof)
+}
+
+/// Strictly history-independent Tier-2 evaluator for `evaluate_canonical_full_domain`
+/// (skips stateful `coarse_attempts`/`coarse_hits`/`coarse_skips` circuit breaker, skips
+/// lazy Stage-B `sub_center` witness shortcuts, and forces cold `PackedChebBasis::empty()`
+/// over canonical ascending rows so `theta_canon(A)` is bit-exact across leaves & threads).
+pub(crate) fn evaluate_tier2_canonical_prof(
+    prob: &NormalizedProblem<'_>,
+    key: &ActiveSetKey,
+    r_cut: f64,
+    eps_target: f64,
+    ws: &mut KktWorkspace,
+    prof: Option<&mut PhaseProfiler>,
+) -> KktEvalResult {
+    evaluate_tier2_unwhitened_prof_opts(prob, key, r_cut, eps_target, None, true, ws, prof)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_tier2_unwhitened_prof_opts(
+    prob: &NormalizedProblem<'_>,
+    key: &ActiveSetKey,
+    r_cut: f64,
+    eps_target: f64,
+    facet_hint: Option<FacetHint<'_>>,
+    canonical_deterministic: bool,
     ws: &mut KktWorkspace,
     mut prof: Option<&mut PhaseProfiler>,
 ) -> KktEvalResult {
@@ -1243,46 +1375,49 @@ pub(crate) fn evaluate_tier2_unwhitened_prof(
         esc.tried_nullspace = true;
         let ns_res = match factor_tier2_qr_h22_ws(prob, k, a_svd_ratio, &mut ws.tier2) {
             Ok(fac) => {
-                let fwd_coarse =
-                    32.0 * ((n_red + p_eff) as f64) * f64::EPSILON / fac.eff_rcond.max(1e-15);
-                let coarse_paused = ws.tier2.coarse_attempts >= 32
-                    && ws.tier2.coarse_hits.saturating_mul(16) < ws.tier2.coarse_attempts;
-                let probe_now = if coarse_paused {
-                    ws.tier2.coarse_skips = ws.tier2.coarse_skips.saturating_add(1);
-                    if ws.tier2.coarse_skips >= 64 {
-                        ws.tier2.coarse_skips = 0;
-                        true
+                if !canonical_deterministic {
+                    let fwd_coarse =
+                        32.0 * ((n_red + p_eff) as f64) * f64::EPSILON / fac.eff_rcond.max(1e-15);
+                    let coarse_paused = ws.tier2.coarse_attempts >= 32
+                        && ws.tier2.coarse_hits.saturating_mul(16) < ws.tier2.coarse_attempts;
+                    let probe_now = if coarse_paused {
+                        ws.tier2.coarse_skips = ws.tier2.coarse_skips.saturating_add(1);
+                        if ws.tier2.coarse_skips >= 64 {
+                            ws.tier2.coarse_skips = 0;
+                            true
+                        } else {
+                            false
+                        }
                     } else {
-                        false
-                    }
-                } else {
-                    true
-                };
-                if fwd_coarse <= 5e-2 && probe_now {
-                    ws.tier2.coarse_attempts = ws.tier2.coarse_attempts.saturating_add(1);
-                    if let Ok(fc) = solve_kkt_qr_nullspace_coarse_ws(prob, &fac, ws) {
-                        match try_screen_tier2_coarse_ws(
-                            prob,
-                            key,
-                            fc,
-                            fac.a_sigma_min_lb,
-                            fac.eff_rcond,
-                            r_cut,
-                            eps_target,
-                            facet_hint,
-                            ws,
-                            prof.as_deref_mut(),
-                        ) {
-                            CoarseScreenOut::Done(early_res) => {
-                                if coarse_paused {
-                                    ws.tier2.coarse_attempts = 1;
-                                    ws.tier2.coarse_hits = 1;
-                                } else {
-                                    ws.tier2.coarse_hits = ws.tier2.coarse_hits.saturating_add(1);
+                        true
+                    };
+                    if fwd_coarse <= 5e-2 && probe_now {
+                        ws.tier2.coarse_attempts = ws.tier2.coarse_attempts.saturating_add(1);
+                        if let Ok(fc) = solve_kkt_qr_nullspace_coarse_ws(prob, &fac, ws) {
+                            match try_screen_tier2_coarse_ws(
+                                prob,
+                                key,
+                                fc,
+                                fac.a_sigma_min_lb,
+                                fac.eff_rcond,
+                                r_cut,
+                                eps_target,
+                                facet_hint,
+                                ws,
+                                prof.as_deref_mut(),
+                            ) {
+                                CoarseScreenOut::Done(early_res) => {
+                                    if coarse_paused {
+                                        ws.tier2.coarse_attempts = 1;
+                                        ws.tier2.coarse_hits = 1;
+                                    } else {
+                                        ws.tier2.coarse_hits =
+                                            ws.tier2.coarse_hits.saturating_add(1);
+                                    }
+                                    return early_res;
                                 }
-                                return early_res;
+                                CoarseScreenOut::Continue(cc) => coarse_center_hint = cc,
                             }
-                            CoarseScreenOut::Continue(cc) => coarse_center_hint = cc,
                         }
                     }
                 }
@@ -1351,7 +1486,10 @@ pub(crate) fn evaluate_tier2_unwhitened_prof(
             });
         let (mut sys, const_infeas) = if let Some(pair) = prebuilt_sys.take() {
             pair
-        } else if exact_ref.is_none() && prob.m_ineq.saturating_sub(k) >= 64 {
+        } else if !canonical_deterministic
+            && exact_ref.is_none()
+            && prob.m_ineq.saturating_sub(k) >= 64
+        {
             match try_lazy_tier2_stage_b_ws(prob, key, &laws, r_cut, eps_target, ws, &mut prof) {
                 LazyStageBOut::EarlyDone(early_res) => {
                     ws.tier2.recycle_laws(laws);
@@ -1371,6 +1509,9 @@ pub(crate) fn evaluate_tier2_unwhitened_prof(
         } else {
             assemble_tier2_system_ws(prob, key, &laws, exact_ref, ws)
         };
+        if canonical_deterministic {
+            sys.set_warm_basis(empqp_core::lp::PackedChebBasis::empty());
+        }
         sys.tier2_a_sigma_min_lb = a_sigma_min_lb;
         if const_infeas {
             learn_tier2_const_infeas_from_last_kind(prob, ws, &mut prof);
@@ -1609,7 +1750,41 @@ pub(crate) fn evaluate_tier2_unwhitened_prof(
         }
 
         // Cold gray-band tightening (`r_lower_64 < r_cut <= r_upper_64`).
+        // Layer 1a: exact EFT-IR slice upper-bound tightening before outer LP.
         let mut outer_center_opt: Option<CenterVec> = None;
+        if cheb.r_lower_64 < r_cut && cheb.r_upper_64 >= r_cut - eps_target {
+            crate::kkt_polish::tighten_cheb_r_upper_slices(
+                &sys.a_rows,
+                &sys.b_rhs,
+                &sys.row_err_norm,
+                sys.q_rows,
+                p_eff,
+                &mut cheb,
+            );
+            if cheb.r_upper_64 < 0.0 {
+                ws.cheb_scratch.cert_rows.clear();
+                for (row_idx, &yi) in cheb.dual_y.iter().enumerate() {
+                    if yi.is_finite() && yi > 0.0 && row_idx < sys.row_kinds.len() {
+                        ws.cheb_scratch.cert_rows.push((row_idx as u32, yi));
+                    }
+                }
+                learn_tier2_lp_clause(
+                    prob,
+                    ws,
+                    &mut prof,
+                    &laws.f_lam,
+                    &laws.f_z_red,
+                    &sys.row_kinds,
+                );
+                cheb.status = ChebStatus::Infeasible;
+                ws.tier2.recycle_laws(laws);
+                return KktEvalResult::Evaluated {
+                    sys,
+                    cheb,
+                    max_kkt_residual: 0.0,
+                };
+            }
+        }
         if cheb.r_lower_64 < r_cut && cheb.r_upper_64 >= r_cut - eps_target {
             let mut b_outer = Vec::with_capacity(sys.q_rows);
             let mut norms_q = Vec::with_capacity(sys.q_rows);
@@ -1621,7 +1796,7 @@ pub(crate) fn evaluate_tier2_unwhitened_prof(
                 norms_q.push(nrm);
                 b_outer.push(sys.b_rhs[i] + nrm * pos_fail_closed(sys.row_err_norm[i]));
             }
-            let outer_cheb =
+            let mut outer_cheb =
                 solve_chebyshev_ball_lp(&sys.a_rows, &b_outer, None, sys.q_rows, p_eff, false);
             match outer_cheb.status {
                 ChebStatus::Infeasible => {
@@ -1679,10 +1854,37 @@ pub(crate) fn evaluate_tier2_unwhitened_prof(
                         ) {
                             if r_up_tight < cheb.r_upper_64 {
                                 cheb.r_upper_64 = r_up_tight;
-                                cheb.dual_y = outer_cheb.dual_y;
-                                cheb.active_rows = outer_cheb.active_rows;
+                                cheb.dual_y = outer_cheb.dual_y.clone();
+                                cheb.active_rows = outer_cheb.active_rows.clone();
                             }
                         }
+                    }
+                    // Also refine `r_upper_64` directly from `outer_cheb.active_rows` with EFT-IR.
+                    if outer_cheb.active_rows.len() == p_eff + 1 {
+                        outer_cheb.r_upper_64 = cheb.r_upper_64;
+                        outer_cheb.radius = cheb.radius.min(outer_cheb.radius);
+                        crate::kkt_polish::tighten_cheb_r_upper_slices(
+                            &sys.a_rows,
+                            &sys.b_rhs,
+                            &sys.row_err_norm,
+                            sys.q_rows,
+                            p_eff,
+                            &mut outer_cheb,
+                        );
+                        if outer_cheb.r_upper_64 < cheb.r_upper_64 {
+                            cheb.r_upper_64 = outer_cheb.r_upper_64;
+                            cheb.dual_y = outer_cheb.dual_y;
+                            cheb.active_rows = outer_cheb.active_rows;
+                        }
+                    }
+                    if cheb.r_upper_64 < 0.0 {
+                        cheb.status = ChebStatus::Infeasible;
+                        ws.tier2.recycle_laws(laws);
+                        return KktEvalResult::Evaluated {
+                            sys,
+                            cheb,
+                            max_kkt_residual: 0.0,
+                        };
                     }
                     if cheb.radius <= 0.0 && outer_cheb.radius > 0.0 {
                         outer_center_opt = Some(outer_cheb.center);
@@ -1694,9 +1896,29 @@ pub(crate) fn evaluate_tier2_unwhitened_prof(
 
         let mut kkt_res = 0.0f64;
         if cheb.r_upper_64 >= r_cut {
-            let check_pt_vec = outer_center_opt
-                .clone()
-                .unwrap_or_else(|| cheb.center.clone());
+            // Layer 1b (post-DD, non-strict only): inspect nominal (`row_err = None`) Chebyshev
+            // ball so tiny-gradient rows with huge `err_norm = raw_err / norm` neither mask a
+            // clean nominal interior nor force KKT verification onto an error-bloated infeasible
+            // `outer_center_opt`. Gated on `!ws.strict_radius_cut` to preserve exact v1.0.0 behavior.
+            let mut nom_ball_opt: Option<NominalBall> = None;
+            if !ws.strict_radius_cut && esc.tried_dd && cheb.r_lower_64 < r_cut {
+                nom_ball_opt = Some(compute_nominal_ball_on_sys(&sys, &cheb, p_eff));
+            }
+            let check_pt_vec = match nom_ball_opt {
+                Some(NominalBall::Optimal {
+                    ref center, r_nom, ..
+                }) if r_nom > 0.0
+                    && center.len() == p_eff
+                    && (outer_center_opt.is_some()
+                        || cheb.radius <= 0.0
+                        || cheb.center.len() != p_eff) =>
+                {
+                    center.clone()
+                }
+                _ => outer_center_opt
+                    .clone()
+                    .unwrap_or_else(|| cheb.center.clone()),
+            };
             let mut best_det = ws.check_orig_kkt_detail(prob, &sys, &check_pt_vec);
             kkt_res = best_det.max_scaled;
             if !kkt_res.is_finite() || kkt_res > 1e-9 {
@@ -1759,7 +1981,9 @@ pub(crate) fn evaluate_tier2_unwhitened_prof(
                     }
                 }
             }
-            let outer_slack_only = outer_center_opt.is_some()
+            let outer_slack_only = (outer_center_opt.is_some()
+                || (!ws.strict_radius_cut
+                    && matches!(nom_ball_opt, Some(NominalBall::Infeasible))))
                 && cheb.r_lower_64 < r_cut
                 && best_det.stationarity.is_finite()
                 && best_det.comp.is_finite()
@@ -1803,48 +2027,173 @@ pub(crate) fn evaluate_tier2_unwhitened_prof(
                     .iter()
                     .filter_map(|&ar| sys.row_err_norm.get(ar).copied())
                     .fold(0.0f64, max_fail_closed);
-                if max_basis_err > eps_target || outer_slack_only {
-                    if !tried_gray_local_anchor && !esc.tried_dd {
-                        tried_gray_local_anchor = true;
-                        let rad = bound_outer_poly_rad_from_apt(&sys, &check_pt_vec);
-                        if let Some((zc, lc, z_fwd_apt, fwd_apt)) =
-                            reanchor_tier2_laws_at_center_with_fwd(
-                                prob,
-                                &mut sys,
-                                &check_pt_vec,
-                                ws,
-                            )
-                        {
-                            anchor_data =
-                                Some((check_pt_vec, zc, lc, z_fwd_apt, fwd_apt, Some(rad)));
-                            ws.recycle_sys(sys);
-                            continue;
-                        }
-                    }
-                    if esc.try_escalate(
-                        prob,
-                        key,
-                        a_svd_ratio,
-                        k,
-                        Some(&check_pt_vec),
-                        max_basis_err.is_finite(),
-                        &mut laws,
-                        &mut prebuilt_sys,
-                        ws,
-                    ) {
+                // Any active set whose certified `[r_lower_64, r_upper_64]` straddles `r_cut`
+                // escalates all the way through 106-bit `Dd` before final classification, so both
+                // strict and default modes share the exact same certified post-DD radius interval.
+                let _ = eps_target;
+                if !tried_gray_local_anchor && !esc.tried_dd {
+                    tried_gray_local_anchor = true;
+                    let rad = bound_outer_poly_rad_from_apt(&sys, &check_pt_vec);
+                    if let Some((zc, lc, z_fwd_apt, fwd_apt)) =
+                        reanchor_tier2_laws_at_center_with_fwd(prob, &mut sys, &check_pt_vec, ws)
+                    {
+                        anchor_data = Some((check_pt_vec, zc, lc, z_fwd_apt, fwd_apt, Some(rad)));
                         ws.recycle_sys(sys);
                         continue;
                     }
-                    if !(esc.tried_dd
-                        && !outer_slack_only
-                        && kkt_res.is_finite()
-                        && kkt_res <= 1e-9
-                        && cheb.r_lower_64 >= 0.5 * r_cut
-                        && max_basis_err.is_finite()
-                        && max_basis_err <= 1e-2 * r_cut)
-                    {
-                        ws.recycle_sys(sys);
-                        return classify_tier2_near_licq_or_err(
+                }
+                if esc.try_escalate(
+                    prob,
+                    key,
+                    a_svd_ratio,
+                    k,
+                    Some(&check_pt_vec),
+                    max_basis_err.is_finite(),
+                    &mut laws,
+                    &mut prebuilt_sys,
+                    ws,
+                ) {
+                    ws.recycle_sys(sys);
+                    continue;
+                }
+                if !ws.strict_radius_cut
+                    && esc.tried_dd
+                    && !outer_slack_only
+                    && kkt_res.is_finite()
+                    && kkt_res <= 1e-9
+                    && cheb.r_lower_64 >= 0.5 * r_cut
+                    && max_basis_err.is_finite()
+                    && max_basis_err <= 1e-2 * r_cut
+                {
+                    sys.ambiguous_radius_kept = true;
+                } else {
+                    // Layer 2: Safe continuation when `!ws.strict_radius_cut` after 106-bit DD
+                    // has already been attempted. Case C (KKT > 1e-9) still fails closed.
+                    // Margin `r_cut - 5e-9` leaves `5e-9` headroom for `a_norm -> a_orig -> a_norm`
+                    // round-trip rounding against `empqp-verify`'s `min_norm_radius - 1e-8` gate.
+                    if !ws.strict_radius_cut && esc.tried_dd {
+                        let r_cut_keep_lb = r_cut - 5e-9_f64.min(0.05 * r_cut);
+                        let nom_ball = nom_ball_opt
+                            .unwrap_or_else(|| compute_nominal_ball_on_sys(&sys, &cheb, p_eff));
+                        match nom_ball {
+                            NominalBall::Optimal {
+                                center: nom_c,
+                                r_nom,
+                                r_hi: nom_r_hi,
+                            } => {
+                                if nom_r_hi >= r_cut_keep_lb {
+                                    // Case A: nominal feasible with `r_nom > 0`, certified
+                                    // `nom_r_hi >= r_cut - 5e-9`, and original-space KKT `<= 1e-9`
+                                    // -> keep-biased Region (counted transactionally on commit).
+                                    if r_nom > 0.0 && nom_c.len() == p_eff {
+                                        let nom_det = ws.check_orig_kkt_detail(prob, &sys, &nom_c);
+                                        if nom_det.max_scaled.is_finite()
+                                            && nom_det.max_scaled <= 1e-9
+                                        {
+                                            cheb.center = nom_c;
+                                            cheb.radius = r_nom;
+                                            cheb.r_lower_64 = cheb.r_lower_64.min(r_nom);
+                                            sys.ambiguous_radius_kept = true;
+                                            ws.tier2.recycle_laws(laws);
+                                            return KktEvalResult::Evaluated {
+                                                sys,
+                                                cheb,
+                                                max_kkt_residual: nom_det.max_scaled,
+                                            };
+                                        }
+                                    }
+                                } else {
+                                    // Case B1: nominal LP certified `nom_r_hi < r_cut - 5e-9`
+                                    // (only error-inflated `r_upper` crossed `r_cut`). Verify
+                                    // stationarity & complementarity `<= 1e-9`, then demote to
+                                    // `ZeroOrSubEps` so parent outward ray-rescue jumps over
+                                    // the sliver cleanly without dropping neighbors.
+                                    let det_b = if nom_c.len() == p_eff
+                                        && nom_c.iter().all(|v| v.is_finite())
+                                    {
+                                        ws.check_orig_kkt_detail(prob, &sys, &nom_c)
+                                    } else {
+                                        best_det
+                                    };
+                                    if det_b.stationarity.is_finite()
+                                        && det_b.comp.is_finite()
+                                        && det_b.stationarity <= 1e-9
+                                        && det_b.comp <= 1e-9
+                                    {
+                                        cheb.r_upper_64 = (0.5 * r_cut).max(0.0);
+                                        cheb.r_lower_64 = cheb.r_lower_64.min(0.0);
+                                        cheb.radius = 0.0;
+                                        ws.n_ambiguous_radius_thin += 1;
+                                        ws.tier2.recycle_laws(laws);
+                                        return KktEvalResult::Evaluated {
+                                            sys,
+                                            cheb,
+                                            max_kkt_residual: 0.0,
+                                        };
+                                    }
+                                }
+                            }
+                            NominalBall::Infeasible => {
+                                // Case B2: nominal LP certified `Infeasible` while stationarity
+                                // & complementarity are `<= 1e-9` -> demote to `ZeroOrSubEps`.
+                                if best_det.stationarity.is_finite()
+                                    && best_det.comp.is_finite()
+                                    && best_det.stationarity <= 1e-9
+                                    && best_det.comp <= 1e-9
+                                {
+                                    cheb.r_upper_64 = (0.5 * r_cut).max(0.0);
+                                    cheb.r_lower_64 = cheb.r_lower_64.min(0.0);
+                                    cheb.radius = 0.0;
+                                    ws.n_ambiguous_radius_thin += 1;
+                                    ws.tier2.recycle_laws(laws);
+                                    return KktEvalResult::Evaluated {
+                                        sys,
+                                        cheb,
+                                        max_kkt_residual: 0.0,
+                                    };
+                                }
+                            }
+                            NominalBall::Failed => {
+                                // Nominal LP failed (`NumericalError` / `AmbiguousConstantRow`):
+                                // NEVER silently prune! Keep-bias only if `cheb.center` has
+                                // strictly positive nominal slack and original KKT `<= 1e-9`,
+                                // otherwise fail closed with `NumericalError`.
+                                if cheb.center.len() == p_eff
+                                    && cheb.center.iter().all(|v| v.is_finite())
+                                    && cheb.radius.is_finite()
+                                {
+                                    let s_ch = crate::kkt_polish::min_nominal_slack_on_sys(
+                                        &sys,
+                                        &cheb.center,
+                                    );
+                                    let r_ch = if s_ch.is_finite() {
+                                        cheb.radius.min(s_ch)
+                                    } else {
+                                        f64::NEG_INFINITY
+                                    };
+                                    if r_ch.is_finite() && r_ch > 0.0 {
+                                        let det_ch =
+                                            ws.check_orig_kkt_detail(prob, &sys, &cheb.center);
+                                        if det_ch.max_scaled.is_finite()
+                                            && det_ch.max_scaled <= 1e-9
+                                        {
+                                            cheb.radius = r_ch;
+                                            cheb.r_lower_64 = cheb.r_lower_64.min(r_ch);
+                                            sys.ambiguous_radius_kept = true;
+                                            ws.tier2.recycle_laws(laws);
+                                            return KktEvalResult::Evaluated {
+                                                sys,
+                                                cheb,
+                                                max_kkt_residual: det_ch.max_scaled,
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ws.recycle_sys(sys);
+                    return classify_tier2_near_licq_or_err(
                             prob,
                             ws,
                             exact_a_svd_opt,
@@ -1854,7 +2203,6 @@ pub(crate) fn evaluate_tier2_unwhitened_prof(
                                 cheb.r_lower_64, cheb.r_upper_64
                             ),
                         );
-                    }
                 }
             }
             if !esc.tried_dd && tier2_sys_has_high_facet_err(&sys, 0.25 * r_cut) {

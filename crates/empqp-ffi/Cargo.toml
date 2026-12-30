@@ -31,11 +31,11 @@ name = "empqp_ffi"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-empqp-codegen-c = { version = "1.0.0", path = "../empqp-codegen-c" }
-empqp-core = { version = "1.0.0", path = "../empqp-core" }
-empqp-offline = { version = "1.0.0", path = "../empqp-offline" }
-empqp-online = { version = "1.0.0", path = "../empqp-online" }
-empqp-verify = { version = "1.0.0", path = "../empqp-verify" }
+empqp-codegen-c = { version = "1.0.1", path = "../empqp-codegen-c" }
+empqp-core = { version = "1.0.1", path = "../empqp-core" }
+empqp-offline = { version = "1.0.1", path = "../empqp-offline" }
+empqp-online = { version = "1.0.1", path = "../empqp-online" }
+empqp-verify = { version = "1.0.1", path = "../empqp-verify" }
 
 [lints]
 workspace = true

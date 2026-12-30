@@ -767,7 +767,9 @@ pub(crate) struct DaqpFastCert {
 pub(crate) enum DaqpSolveOutcome {
     Optimal(DaqpQueryStats, DaqpFastCert),
     PrimalInfeasible(DaqpQueryStats),
-    Failed,
+    /// DAQP aborted before reaching a certified terminal state, carrying the
+    /// FLOPs already executed prior to aborting.
+    Failed(u64),
 }
 
 /// Rigorous dual-verification of a linearly dependent, unblocked DAQP step
@@ -1168,6 +1170,48 @@ pub(crate) fn flops_for_saddle_polish(n: usize, m: usize, p: usize, n_eq: usize,
         .saturating_add(flops_for_verify_kkt_orig(n, m, p))
 }
 
+/// Conservative FLOP count for one `OnlineSolver::solve_at_warm_noalloc` fallback solve
+/// (parametric RHS/gradient evaluation, initial KKT solve and feasibility check, `iters`
+/// active-set iterations with effective working-set size `k_eff = (k_act + n_eq).min(n)`,
+/// plus the 106-bit EFT original-space KKT verification in `finalize_solution_ws`).
+#[inline]
+pub(crate) fn flops_for_online_fallback(
+    n: usize,
+    m: usize,
+    p: usize,
+    n_eq: usize,
+    k_act: usize,
+    iters: usize,
+) -> u64 {
+    let n64 = n as u64;
+    let m64 = m as u64;
+    let p64 = p as u64;
+    let k_eff = k_act.saturating_add(n_eq).min(n) as u64;
+    let it = iters as u64;
+
+    let rhs_eval = n64
+        .saturating_add(m64)
+        .saturating_mul(p64)
+        .saturating_mul(2);
+    let init_step = n64
+        .saturating_mul(n64)
+        .saturating_mul(2)
+        .saturating_add(m64.saturating_mul(n64).saturating_mul(2));
+    let k3 = k_eff.saturating_mul(k_eff).saturating_mul(k_eff);
+    let per_iter = n64
+        .saturating_mul(n64)
+        .saturating_mul(2)
+        .saturating_add(k_eff.saturating_mul(n64).saturating_mul(2))
+        .saturating_add(m64.saturating_mul(n64).saturating_mul(4))
+        .saturating_add((k3.saturating_mul(2)) / 3)
+        .saturating_add(16);
+    let iter_flops = it.saturating_mul(per_iter);
+    rhs_eval
+        .saturating_add(init_step)
+        .saturating_add(iter_flops)
+        .saturating_add(flops_for_verify_kkt_orig(n, m, p))
+}
+
 /// Complete certified leaf solve FLOP budget (excluding root-to-leaf tree traversal),
 /// aligned 1-to-1 with [`super::CertifiedActiveSetTree::eval_with_ws`].
 #[inline]
@@ -1358,7 +1402,7 @@ pub fn solve_from_prefactored(
 ) -> Option<DaqpQueryStats> {
     match solve_from_prefactored_outcome(qp, pf, th, ru, max_iters, z_out, lam_act_out, act_out) {
         DaqpSolveOutcome::Optimal(stats, _) => Some(stats),
-        DaqpSolveOutcome::PrimalInfeasible(_) | DaqpSolveOutcome::Failed => None,
+        DaqpSolveOutcome::PrimalInfeasible(_) | DaqpSolveOutcome::Failed(_) => None,
     }
 }
 
@@ -1378,12 +1422,12 @@ pub(crate) fn solve_from_prefactored_outcome(
     let m = qp.raw.m;
     let p = qp.raw.p;
     if th.len() < p || ru.len() < m || !th[..p].iter().all(|v| v.is_finite()) {
-        return DaqpSolveOutcome::Failed;
+        return DaqpSolveOutcome::Failed(0);
     }
     let mut ru_inf = 0.0f64;
     for &rv in &ru[..m] {
         if !rv.is_finite() {
-            return DaqpSolveOutcome::Failed;
+            return DaqpSolveOutcome::Failed(0);
         }
         let av = rv.abs();
         if av > ru_inf {
@@ -1447,7 +1491,7 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
         || z_out.len() < n
         || !ru_inf.is_finite()
     {
-        return DaqpSolveOutcome::Failed;
+        return DaqpSolveOutcome::Failed(0);
     }
 
     let k0 = pf.act.len();
@@ -1458,7 +1502,7 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
     // 0-Iter Zero-Unpack Fast Path: solve directly on packed `pf` without touching `ldlt_ws`.
     // -----------------------------------------------------------------------
     if !pf.solve_neg_ru(&ru[..m], &mut lam_cur) {
-        return DaqpSolveOutcome::Failed;
+        return DaqpSolveOutcome::Failed(actual_flops);
     }
 
     let mut min_lam_score = 0.0f64;
@@ -1466,11 +1510,11 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
     for r in 0..k0 {
         let v = lam_cur[r];
         if !v.is_finite() {
-            return DaqpSolveOutcome::Failed;
+            return DaqpSolveOutcome::Failed(actual_flops);
         }
         let sc = v * qp.daqp_p0_scale[pf.act[r] as usize];
         if !sc.is_finite() {
-            return DaqpSolveOutcome::Failed;
+            return DaqpSolveOutcome::Failed(actual_flops);
         }
         if sc < 0.0 {
             let better = match init_drop_pos {
@@ -1536,14 +1580,14 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
             }
             let s_val = slack_slice[j];
             if !s_val.is_finite() {
-                return DaqpSolveOutcome::Failed;
+                return DaqpSolveOutcome::Failed(actual_flops);
             }
             if s_val < min_raw_s {
                 min_raw_s = s_val;
             }
             let s_sc = s_val * qp.daqp_p1_scale[j];
             if !s_sc.is_finite() {
-                return DaqpSolveOutcome::Failed;
+                return DaqpSolveOutcome::Failed(actual_flops);
             }
             let j_u16 = j as u16;
             let better = match worst_j {
@@ -1581,7 +1625,7 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
                     act_out,
                 ) {
                     Some((stats, cert)) => DaqpSolveOutcome::Optimal(stats, cert),
-                    None => DaqpSolveOutcome::Failed,
+                    None => DaqpSolveOutcome::Failed(actual_flops),
                 };
             }
             Some(_) if min_s_scaled >= -CERT_ZERO_TOL => {
@@ -1607,19 +1651,19 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
                     act_out,
                 ) {
                     Some((stats, cert)) => DaqpSolveOutcome::Optimal(stats, cert),
-                    None => DaqpSolveOutcome::Failed,
+                    None => DaqpSolveOutcome::Failed(actual_flops),
                 };
             }
             Some(j_u16) => {
                 if max_iters == 0 {
-                    return DaqpSolveOutcome::Failed;
+                    return DaqpSolveOutcome::Failed(actual_flops);
                 }
                 pending_add = Some(j_u16);
                 first_pending_slack = Some(worst_raw_s);
             }
         }
     } else if max_iters == 0 {
-        return DaqpSolveOutcome::Failed;
+        return DaqpSolveOutcome::Failed(actual_flops);
     }
 
     // Lazily unpack active `k0 x k0` lower triangle into reusable `ldlt_ws` (zero 32 KiB memset).
@@ -1639,7 +1683,7 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
     if let Some(mut pos) = init_drop_pos {
         loop {
             if iters >= max_iters {
-                return DaqpSolveOutcome::Failed;
+                return DaqpSolveOutcome::Failed(actual_flops);
             }
             iters += 1;
             drops += 1;
@@ -1649,11 +1693,11 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
                 .saturating_add(k_before as u64)
                 .saturating_add(drop_flops(k_before, pos));
             if !ldlt_ws.drop_at(pos) {
-                return DaqpSolveOutcome::Failed;
+                return DaqpSolveOutcome::Failed(actual_flops);
             }
             actual_flops = actual_flops.saturating_add(tri_solve_flops(ldlt_ws.k));
             if !ldlt_ws.solve_neg_ru(ru, &mut lam_cur) {
-                return DaqpSolveOutcome::Failed;
+                return DaqpSolveOutcome::Failed(actual_flops);
             }
 
             let mut min_score = 0.0f64;
@@ -1661,11 +1705,11 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
             for r in 0..ldlt_ws.k {
                 let v = lam_cur[r];
                 if !v.is_finite() {
-                    return DaqpSolveOutcome::Failed;
+                    return DaqpSolveOutcome::Failed(actual_flops);
                 }
                 let sc = v * qp.daqp_p0_scale[ldlt_ws.act[r] as usize];
                 if !sc.is_finite() {
-                    return DaqpSolveOutcome::Failed;
+                    return DaqpSolveOutcome::Failed(actual_flops);
                 }
                 if sc < 0.0 {
                     let better = match next_drop {
@@ -1708,7 +1752,7 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
                 actual_flops =
                     actual_flops.saturating_add(((ldlt_ws.k + 1) as u64).saturating_mul(2));
                 if !s_val.is_finite() {
-                    return DaqpSolveOutcome::Failed;
+                    return DaqpSolveOutcome::Failed(actual_flops);
                 }
                 if s_val >= -CERT_ZERO_TOL && lam_pending <= 0.0 {
                     pending_add = None;
@@ -1752,14 +1796,14 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
                 }
                 let s_val = slack_slice[j];
                 if !s_val.is_finite() {
-                    return DaqpSolveOutcome::Failed;
+                    return DaqpSolveOutcome::Failed(actual_flops);
                 }
                 if s_val < min_raw_s {
                     min_raw_s = s_val;
                 }
                 let s_sc = s_val * qp.daqp_p1_scale[j];
                 if !s_sc.is_finite() {
-                    return DaqpSolveOutcome::Failed;
+                    return DaqpSolveOutcome::Failed(actual_flops);
                 }
                 let better = match worst_j {
                     None => true,
@@ -1790,13 +1834,13 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
         };
 
         if iters >= max_iters {
-            return DaqpSolveOutcome::Failed;
+            return DaqpSolveOutcome::Failed(actual_flops);
         }
         iters += 1;
 
         let k = ldlt_ws.k;
         let Some(d_new) = ldlt_ws.solve_add_direction(qp, j_star, &mut p_dir, &mut y_buf) else {
-            return DaqpSolveOutcome::Failed;
+            return DaqpSolveOutcome::Failed(actual_flops);
         };
         actual_flops = actual_flops.saturating_add(
             (k as u64)
@@ -1814,7 +1858,7 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
             if pr < -BLOCKING_DIR_TOL {
                 let tr = lam_cur[r] / (-pr);
                 if !tr.is_finite() {
-                    return DaqpSolveOutcome::Failed;
+                    return DaqpSolveOutcome::Failed(actual_flops);
                 }
                 let better = match blk_pos {
                     None => true,
@@ -1830,7 +1874,7 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
         let t_full = if is_indep {
             let tf = (-s_j).max(0.0) / d_new;
             if !tf.is_finite() {
-                return DaqpSolveOutcome::Failed;
+                return DaqpSolveOutcome::Failed(actual_flops);
             }
             tf
         } else {
@@ -1842,17 +1886,17 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
             // Full Step: append `j_star` to the working set and re-solve `L D L^T lam = -ru_{W'}`
             // directly to eliminate accumulated floating-point drift from preceding partial steps.
             if k >= CERT_MAX_K {
-                return DaqpSolveOutcome::Failed;
+                return DaqpSolveOutcome::Failed(actual_flops);
             }
             if !ldlt_ws.append_from_cached_y(j_star, &y_buf, d_new) {
-                return DaqpSolveOutcome::Failed;
+                return DaqpSolveOutcome::Failed(actual_flops);
             }
             if !ldlt_ws.solve_neg_ru(ru, &mut lam_cur) {
-                return DaqpSolveOutcome::Failed;
+                return DaqpSolveOutcome::Failed(actual_flops);
             }
             for v in &mut lam_cur[..ldlt_ws.k] {
                 if !v.is_finite() {
-                    return DaqpSolveOutcome::Failed;
+                    return DaqpSolveOutcome::Failed(actual_flops);
                 }
                 *v = v.max(0.0);
             }
@@ -1871,21 +1915,21 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
                 }
                 let v = fmadd(t_blk, p_dir[r], lam_cur[r]);
                 if !v.is_finite() {
-                    return DaqpSolveOutcome::Failed;
+                    return DaqpSolveOutcome::Failed(actual_flops);
                 }
                 lam_cur[r] = v.max(0.0);
             }
             lam_cur.copy_within((r_blk + 1)..k, r_blk);
             lam_pending += t_blk;
             if !lam_pending.is_finite() {
-                return DaqpSolveOutcome::Failed;
+                return DaqpSolveOutcome::Failed(actual_flops);
             }
 
             actual_flops = actual_flops
                 .saturating_add((k as u64).saturating_mul(2))
                 .saturating_add(drop_flops(k, r_blk));
             if !ldlt_ws.drop_at(r_blk) {
-                return DaqpSolveOutcome::Failed;
+                return DaqpSolveOutcome::Failed(actual_flops);
             }
             drops += 1;
             if !is_indep {
@@ -1914,7 +1958,7 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
                     kkt_res: 0.0,
                 });
             }
-            return DaqpSolveOutcome::Failed;
+            return DaqpSolveOutcome::Failed(actual_flops);
         }
     }
 
@@ -1960,7 +2004,7 @@ pub(crate) fn solve_from_prefactored_with_cert_ws(
         act_out,
     ) {
         Some((stats, cert)) => DaqpSolveOutcome::Optimal(stats, cert),
-        None => DaqpSolveOutcome::Failed,
+        None => DaqpSolveOutcome::Failed(actual_flops),
     }
 }
 

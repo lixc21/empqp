@@ -1090,7 +1090,7 @@ fn split_subpoly_excluding_thin_cr(
         EmptySplitOutcome::Split
     } else {
         EmptySplitOutcome::Failed(format!(
-            "[gap] exact thin CR failed to partition remaining zero-region polytope at {:?}",
+            "[gap] exact thin CR failed to partition remaining zero-region polytope at theta_norm={:?}",
             node.center
         ))
     }
@@ -1403,7 +1403,7 @@ fn audit_empty_regions_exact(
                         worker_acc.record_unresolved(
                             (0, iter),
                             format!(
-                                "[gap] infeasible 0-region center without valid separating Farkas cut at {:?}",
+                                "[gap] infeasible 0-region center without valid separating Farkas cut at theta_norm={:?}",
                                 node.center
                             ),
                             remaining_cap,
@@ -1418,7 +1418,7 @@ fn audit_empty_regions_exact(
                             worker_acc.record_unresolved(
                                 (0, iter),
                                 format!(
-                                    "[gap] unresolved feasibility at 0-region center {:?}",
+                                    "[gap] unresolved feasibility at 0-region center theta_norm={:?}",
                                     node.center
                                 ),
                                 remaining_cap,
@@ -1432,7 +1432,7 @@ fn audit_empty_regions_exact(
                 worker_acc.record_unresolved(
                     (0, iter),
                     format!(
-                        "[gap] OnlineSolver returned {other:?} at 0-region center {:?}",
+                        "[gap] OnlineSolver returned {other:?} at 0-region center theta_norm={:?}",
                         node.center
                     ),
                     remaining_cap,
@@ -1624,7 +1624,7 @@ fn audit_empty_regions_exact(
                 worker_acc.record_unresolved(
                     (0, iter),
                     format!(
-                        "[gap] 0-region witness at {:?} could not be certified with Farkas or thin-CR partition",
+                        "[gap] 0-region witness at theta_norm={:?} could not be certified with Farkas or thin-CR partition",
                         node.center
                     ),
                     remaining_cap,

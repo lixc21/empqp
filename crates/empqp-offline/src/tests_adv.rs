@@ -10220,3 +10220,2150 @@ fn test_zero_a_parameter_cut_slit_cheb_ball_and_no_silent_empty_solved() {
     );
     assert_eq!(sol_zm.n_regions, 0);
 }
+
+#[test]
+fn test_v101_straddling_rcut_strict_vs_safe_continuation() {
+    use crate::{solve_with_settings, solve_with_sink, CountOnlySink};
+    use empqp_core::types::{MpqpRaw, RegionFlags, SolveSettings, SolveStatus};
+    use empqp_verify::{verify_solution_with_config, VerifyConfig, VerifyStatus};
+
+    // Construct an oblique SPD mpQP (`H` rotated so diagonal primal equilibration does NOT fire)
+    // with `cond(H) = 1e12..1e13` (`lam_big`, `lam_small = 1.0`, so `f64` seeding succeeds while
+    // `v1^T z*(th) = (1/lam_big) (v1^T th)` has tiny gradient `1/lam_big >> input_slope_quant`),
+    // causing `err_norm = raw_err / norm` to inflate `[r_lower_64, r_upper_64]` across `r_cut = 1e-6`.
+    let build_straddle = |lam_big: f64, half_w: f64, add_infeas_shadow_row: bool| -> MpqpRaw {
+        let (c, s) = (0.6_f64, 0.8_f64);
+        let lam_small = 1.0_f64;
+        let h00 = lam_big * c * c + lam_small * s * s;
+        let h01 = (lam_big - lam_small) * c * s;
+        let h11 = lam_big * s * s + lam_small * c * c;
+        // `-F_th = v1 v1^T + v2 v2^T = I` => unconstrained `z*(th) = (1/lam_big)(v1^T th) v1 + (v2^T th) v2`.
+        let ft00 = -1.0_f64;
+        let ft01 = 0.0_f64;
+        let ft11 = -1.0_f64;
+        let inv_l = 1.0 / lam_big;
+        let mut a = vec![c, s, -c, -s, -s, c, s, -c];
+        let mut b = vec![(0.2 + half_w) * inv_l, (-0.2 + half_w) * inv_l, 0.5, 0.5];
+        let mut b_th = vec![0.0; 8];
+        if add_infeas_shadow_row {
+            // A feasible-domain shadow constraint slightly behind row 0 (`1e-7` deeper in theta,
+            // with tiny `b_th` tilt so presolve does not dedup it as identical) whose singleton
+            // active set `{4}` is nominally infeasible (`r_nom < 0`) while error inflation pushes
+            // `r_upper >= r_cut`.
+            a.extend_from_slice(&[c, s]);
+            b.push((0.2 + half_w + 1e-7) * inv_l);
+            b_th.extend_from_slice(&[0.0, 1e-21]);
+        }
+        MpqpRaw {
+            n: 2,
+            m: b.len(),
+            p: 2,
+            k_th: 0,
+            n_eq: 0,
+            flags: 0,
+            h: vec![h00, h01, h01, h11],
+            f: vec![0.0, 0.0],
+            f_th: vec![ft00, ft01, ft01, ft11],
+            a,
+            b,
+            b_th,
+            thmin: vec![-1.0, -1.0],
+            thmax: vec![1.0, 1.0],
+            ath: Vec::new(),
+            bth: Vec::new(),
+            eq: Vec::new(),
+            meta_json: String::new(),
+        }
+    };
+
+    let r_cut = 1e-6_f64;
+    let mut s_strict = SolveSettings::with_min_radius(r_cut);
+    s_strict.strict_radius_cut = true;
+
+    // Pick a stiffness in `[1e12, 5e13]` that hits `renders r_cut=` on strict mode.
+    let mut lam_hit = None;
+    for &lam in &[1e12_f64, 3e12, 1e13, 3e13, 5e13] {
+        let probe = build_straddle(lam, 2.0 * r_cut, false);
+        let sol = solve_with_settings(&probe, &s_strict);
+        if matches!(
+            &sol.status,
+            SolveStatus::NumericalError { reason } if reason.contains("renders r_cut=")
+        ) {
+            lam_hit = Some(lam);
+            break;
+        }
+    }
+    let lam_big = lam_hit.expect("must find stiffness hitting 'renders r_cut=' in strict mode");
+
+    // Case A: nominal feasible slab of half-width `2e-6 >= r_cut`, straddling `[r_lo, r_hi]`.
+    let raw_ca = build_straddle(lam_big, 2.0 * r_cut, false);
+    let sol_ca_strict = solve_with_settings(&raw_ca, &s_strict);
+    assert!(
+        matches!(
+            &sol_ca_strict.status,
+            SolveStatus::NumericalError { reason } if reason.contains("renders r_cut=")
+        ),
+        "strict_radius_cut=true must fail closed with 'renders r_cut=' NumericalError, got {:?}",
+        sol_ca_strict.status
+    );
+
+    // Default `strict_radius_cut = false` must succeed across 1T, MT, and domain_decomp!
+    let mut ref_kept_count: Option<usize> = None;
+    for (threads, decomp_budget) in [(1usize, 0usize), (4, 0), (1, 2), (4, 2)] {
+        let mut s_safe = SolveSettings::with_min_radius(r_cut);
+        s_safe.strict_radius_cut = false;
+        s_safe.threads = threads;
+        s_safe.decomp_budget = decomp_budget;
+        let sol_safe = solve_with_settings(&raw_ca, &s_safe);
+        assert_eq!(
+            sol_safe.status,
+            SolveStatus::Solved,
+            "Case A (threads={threads}, budget={decomp_budget}) must solve cleanly, got {:?}",
+            sol_safe.status
+        );
+        assert!(
+            sol_safe.diagnostics.n_ambiguous_radius_kept > 0
+                && sol_safe.diagnostics.n_ambiguous_radius_kept <= sol_safe.n_regions,
+            "Case A (threads={threads}, budget={decomp_budget}) must have 0 < n_ambiguous_radius_kept <= n_regions, got {:?}",
+            sol_safe.diagnostics
+        );
+        if let Some(expected_kept) = ref_kept_count {
+            assert_eq!(
+                sol_safe.diagnostics.n_ambiguous_radius_kept, expected_kept,
+                "Case A (threads={threads}, budget={decomp_budget}) transactional n_ambiguous_radius_kept must match 1T baseline without rollback inflation"
+            );
+        } else {
+            ref_kept_count = Some(sol_safe.diagnostics.n_ambiguous_radius_kept);
+        }
+        assert!(
+            sol_safe.diagnostics.max_kkt_residual <= 1e-9,
+            "max_kkt_residual={:e}",
+            sol_safe.diagnostics.max_kkt_residual
+        );
+        assert!(
+            sol_safe
+                .region_flags
+                .iter()
+                .any(|&f| RegionFlags(f).contains(RegionFlags::IS_RADIUS_LOWER_BOUND)),
+            "keep-biased ambiguous region must carry IS_RADIUS_LOWER_BOUND"
+        );
+        let rep = verify_solution_with_config(&raw_ca, &sol_safe, &VerifyConfig::default());
+        assert_eq!(
+            rep.status,
+            VerifyStatus::Pass,
+            "Case A (threads={threads}, budget={decomp_budget}) verify failed: {:?}",
+            rep.fail_reasons
+        );
+        assert!(rep.max_kkt_err <= 1e-9);
+
+        // Also check CountOnlySink & LipschitzSink transactional diagnostic propagation.
+        let mut cs = CountOnlySink::new();
+        let (st_c, _, diag_c) = solve_with_sink(&raw_ca, &s_safe, &mut cs);
+        assert_eq!(st_c, SolveStatus::Solved);
+        assert_eq!(cs.n_regions, sol_safe.n_regions);
+        assert_eq!(
+            diag_c.n_ambiguous_radius_kept,
+            sol_safe.diagnostics.n_ambiguous_radius_kept
+        );
+        assert!(diag_c.n_ambiguous_radius_kept <= cs.n_regions);
+
+        let mut ls = crate::sinks::LipschitzSink::new(2, 2);
+        let (st_l, _, diag_l) = solve_with_sink(&raw_ca, &s_safe, &mut ls);
+        assert_eq!(st_l, SolveStatus::Solved);
+        assert_eq!(ls.n_regions, sol_safe.n_regions);
+        assert_eq!(
+            diag_l.n_ambiguous_radius_kept,
+            sol_safe.diagnostics.n_ambiguous_radius_kept
+        );
+        assert!(diag_l.n_ambiguous_radius_kept <= ls.n_regions);
+    }
+
+    // Case B: genuinely feasible QP with a thin sandwiched unconstrained sliver (`half_w = 2e-7 < r_cut`)
+    // whose error-inflated `r_upper >= r_cut` straddles `r_cut` (plus infeasible shadow row for Case B2).
+    let raw_cb = build_straddle(lam_big, 2.0e-7, true);
+    let sol_cb_strict = solve_with_settings(&raw_cb, &s_strict);
+    assert!(
+        matches!(
+            &sol_cb_strict.status,
+            SolveStatus::NumericalError { reason } if reason.contains("renders r_cut=")
+        ),
+        "Case B strict_radius_cut=true must fail closed, got {:?}",
+        sol_cb_strict.status
+    );
+    for (threads, decomp_budget) in [(1usize, 0usize), (4, 0), (1, 2)] {
+        let mut s_safe_b = SolveSettings::with_min_radius(r_cut);
+        s_safe_b.strict_radius_cut = false;
+        s_safe_b.threads = threads;
+        s_safe_b.decomp_budget = decomp_budget;
+        let sol_cb_safe = solve_with_settings(&raw_cb, &s_safe_b);
+        assert_eq!(
+            sol_cb_safe.status,
+            SolveStatus::Solved,
+            "Case B (threads={threads}, budget={decomp_budget}) must solve cleanly, got {:?}",
+            sol_cb_safe.status
+        );
+        assert_eq!(
+            sol_cb_safe.diagnostics.n_ambiguous_radius_kept, 0,
+            "Case B (threads={threads}, budget={decomp_budget}) must not double-count pruned slivers as kept"
+        );
+        assert!(
+            sol_cb_safe.diagnostics.n_ambiguous_radius_thin > 0,
+            "Case B (threads={threads}, budget={decomp_budget}) must increment n_ambiguous_radius_thin, got {:?}",
+            sol_cb_safe.diagnostics
+        );
+        assert!(sol_cb_safe.diagnostics.max_kkt_residual <= 1e-9);
+        let rep_b = verify_solution_with_config(&raw_cb, &sol_cb_safe, &VerifyConfig::default());
+        assert_eq!(
+            rep_b.status,
+            VerifyStatus::Pass,
+            "Case B (threads={threads}, budget={decomp_budget}) verify failed: {:?}",
+            rep_b.fail_reasons
+        );
+        assert!(rep_b.max_kkt_err <= 1e-9);
+    }
+}
+
+#[test]
+fn test_v101_lipschitz_sink_output_map_row_indices_witness_and_decomp_parity() {
+    use crate::domain_decomp::compute_leaf_mem_cap;
+    use crate::sinks::LipschitzSink;
+    use crate::{solve_with_settings, solve_with_sink};
+    use empqp_core::types::{
+        LipschitzSummary, MpqpRaw, OutputMap, RegionSink, ResourceLimits, SolveSettings,
+        SolveStatus,
+    };
+
+    // 1. Verify `compute_leaf_mem_cap` uses 75% / 80% for streaming O(1) MT sinks (`count_only || lipschitz_only`)
+    //    vs 55% for non-streaming sinks.
+    let gib = 1024usize * 1024 * 1024;
+    assert_eq!(compute_leaf_mem_cap(100 * gib, true, 4, 300), 75 * gib);
+    assert_eq!(compute_leaf_mem_cap(100 * gib, true, 4, 128), 80 * gib);
+    assert_eq!(compute_leaf_mem_cap(100 * gib, false, 4, 300), 55 * gib);
+
+    // 2. Non-trivial 4-decision, 3-parameter mpQP (asymmetric, non-zero center, non-uniform scale)
+    //    PLUS a Z_2-symmetric variant to exercise both orbit-invariant and projected-orbit paths.
+    let raw_asym = MpqpRaw {
+        n: 4,
+        m: 12,
+        p: 3,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![
+            2.4, 0.3, -0.2, 0.1, //
+            0.3, 1.8, 0.25, -0.15, //
+            -0.2, 0.25, 3.1, 0.4, //
+            0.1, -0.15, 0.4, 1.5,
+        ],
+        f: vec![0.15, -0.25, 0.1, -0.05],
+        f_th: vec![
+            -1.2, 0.3, -0.1, //
+            0.2, -1.7, 0.4, //
+            -0.3, 0.25, -2.1, //
+            0.5, -0.4, 0.6,
+        ],
+        a: vec![
+            1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, //
+            1.0, 1.0, 0.0, 0.0, -1.0, 0.5, 0.5, 0.0, //
+            0.0, 1.0, -1.0, 0.5, 0.5, 0.0, 0.5, -1.0,
+        ],
+        b: vec![
+            0.35, 0.45, 0.40, 0.30, 0.38, 0.42, 0.50, 0.45, 0.55, 0.60, 0.58, 0.65,
+        ],
+        b_th: vec![
+            0.1, 0.0, 0.0, -0.05, 0.05, 0.0, //
+            0.0, 0.1, 0.0, 0.0, -0.1, 0.05, //
+            0.0, 0.0, 0.1, 0.05, 0.0, -0.08, //
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, //
+            0.05, -0.05, 0.0, 0.0, 0.05, 0.05, //
+            0.0, 0.0, -0.05, 0.05, 0.0, 0.0,
+        ],
+        thmin: vec![-0.8, -1.5, -0.5],
+        thmax: vec![1.6, 0.9, 1.9],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+
+    let raw_sym = MpqpRaw {
+        n: 3,
+        m: 10,
+        p: 3,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![1.5, 0.2, 0.0, 0.2, 2.3, 0.0, 0.0, 0.0, 3.7],
+        f: vec![0.0; 3],
+        f_th: vec![-1.2, 0.0, 0.0, 0.0, -2.3, 0.0, 0.0, 0.0, -3.7],
+        a: vec![
+            1.0, 0.0, 0.0, -1.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, -1.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, 0.0, -1.0, //
+            1.0, 1.5, 0.0, -1.0, -1.5, 0.0, //
+            0.0, 1.0, -2.0, 0.0, -1.0, 2.0,
+        ],
+        b: vec![0.25, 0.25, 0.35, 0.35, 0.45, 0.45, 0.55, 0.55, 0.65, 0.65],
+        b_th: vec![0.0; 30],
+        thmin: vec![-1.0; 3],
+        thmax: vec![1.0; 3],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+
+    let compute_ref = |sol: &empqp_core::types::ExplicitSolution,
+                       om: Option<&OutputMap>,
+                       rows: Option<&[usize]>|
+     -> (f64, f64, f64, f64) {
+        let (mut ml2, mut mfro, mut ml1, mut mlinf) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for r in 0..sol.n_regions {
+            let (fz, _) = sol.region_law(r).expect("primal laws present");
+            let (l2, fro, l1, linf) = if let Some(o) = om {
+                LipschitzSink::matrix_norms_projected(fz, sol.n, sol.p, o)
+            } else if let Some(ri) = rows {
+                LipschitzSink::matrix_norms_rows(fz, sol.n, sol.p, ri)
+            } else {
+                LipschitzSink::matrix_norms(fz, sol.n, sol.p)
+            };
+            ml2 = ml2.max(l2);
+            mfro = mfro.max(fro);
+            ml1 = ml1.max(l1);
+            mlinf = mlinf.max(linf);
+        }
+        (ml2, mfro, ml1, mlinf)
+    };
+
+    let om_asym = OutputMap {
+        ny: 2,
+        c: vec![1.5, -0.7, 0.2, 0.9, -0.4, 1.1, -1.3, 0.3],
+        d: vec![0.1, -0.2],
+    };
+    let rows_asym = vec![0usize, 1usize];
+    let om_sym = OutputMap {
+        ny: 2,
+        c: vec![2.0, -0.5, 0.3, 0.1, 1.7, -1.2],
+        d: vec![0.0, 0.0],
+    };
+    let rows_sym = vec![0usize, 2usize];
+
+    for (label, raw, om, rows) in [
+        ("asym", &raw_asym, &om_asym, &rows_asym),
+        ("z2_sym", &raw_sym, &om_sym, &rows_sym),
+    ] {
+        let sol_ref = solve_with_settings(raw, &SolveSettings::with_min_radius(1e-6));
+        assert_eq!(sol_ref.status, SolveStatus::Solved, "{label}");
+        assert!(sol_ref.n_regions >= 10, "{label}");
+
+        let ref_full = compute_ref(&sol_ref, None, None);
+        let ref_om = compute_ref(&sol_ref, Some(om), None);
+        let ref_rows = compute_ref(&sol_ref, None, Some(rows));
+
+        // Test 1T monolithic, 4T monolithic, 1T forced decomp, 4T forced decomp,
+        // and auto-decomp triggered by `max_memory_bytes > 0 && decomp_budget == 0`!
+        let configs = [
+            ("1t_mono", 1usize, 0usize, None),
+            ("4t_mono", 4, 0, None),
+            ("1t_decomp", 1, 4, None),
+            ("4t_decomp", 4, 4, None),
+            ("4t_auto_mem", 4, 0, Some(64 * 1024 * 1024)),
+        ];
+        for &(cname, threads, budget, max_mem) in &configs {
+            let mut settings = SolveSettings::with_min_radius(1e-6);
+            settings.threads = threads;
+            settings.decomp_budget = budget;
+            settings.limits = ResourceLimits {
+                max_memory_bytes: max_mem,
+                ..ResourceLimits::default()
+            };
+
+            // (a) Full F_z
+            let mut s_full = LipschitzSink::new(raw.n, raw.p);
+            let (st, _, _) = solve_with_sink(raw, &settings, &mut s_full);
+            assert_eq!(st, SolveStatus::Solved, "{label}/{cname}/full");
+            assert_eq!(
+                s_full.n_regions, sol_ref.n_regions,
+                "{label}/{cname}/full n"
+            );
+            assert!(
+                (s_full.max_spectral_norm - ref_full.0).abs() <= 1e-10,
+                "{label}/{cname}/full L2"
+            );
+            assert!(
+                (s_full.max_frobenius_norm - ref_full.1).abs() <= 1e-10,
+                "{label}/{cname}/full Fro"
+            );
+            assert!(
+                (s_full.max_l1_norm - ref_full.2).abs() <= 1e-10,
+                "{label}/{cname}/full L1"
+            );
+            assert!(
+                (s_full.max_linf_norm - ref_full.3).abs() <= 1e-10,
+                "{label}/{cname}/full Linf"
+            );
+            assert_eq!(
+                s_full.worst_cheb_center_orig.len(),
+                raw.p,
+                "{label}/{cname}/full witness center"
+            );
+            assert!(s_full
+                .worst_region_idx
+                .is_some_and(|idx| idx < s_full.n_regions));
+            // Verify worst witness active set matches a real region achieving `max_spectral_norm`!
+            let matched_witness = (0..sol_ref.n_regions).any(|r| {
+                let mut a_ref = sol_ref.region_active_set(r).to_vec();
+                a_ref.sort_unstable();
+                if a_ref != s_full.worst_active_set {
+                    return false;
+                }
+                let l2_r =
+                    LipschitzSink::spectral_norm(sol_ref.region_law(r).unwrap().0, raw.n, raw.p);
+                (l2_r - s_full.max_spectral_norm).abs() <= 1e-9
+            });
+            assert!(
+                matched_witness,
+                "{label}/{cname}/full worst_active_set {:?} did not achieve max_L2={:.6e}",
+                s_full.worst_active_set, s_full.max_spectral_norm
+            );
+
+            // (b) OutputMap projection `||C F_z||`
+            let mut s_om = LipschitzSink::with_output_map(raw.n, raw.p, om.clone());
+            let (st_om, _, _) = solve_with_sink(raw, &settings, &mut s_om);
+            assert_eq!(st_om, SolveStatus::Solved, "{label}/{cname}/om");
+            assert_eq!(s_om.n_regions, sol_ref.n_regions);
+            assert!(
+                (s_om.max_spectral_norm - ref_om.0).abs() <= 1e-10,
+                "{label}/{cname}/om L2"
+            );
+            assert!(
+                (s_om.max_frobenius_norm - ref_om.1).abs() <= 1e-10,
+                "{label}/{cname}/om Fro"
+            );
+            assert!(
+                (s_om.max_l1_norm - ref_om.2).abs() <= 1e-10,
+                "{label}/{cname}/om L1"
+            );
+            assert!(
+                (s_om.max_linf_norm - ref_om.3).abs() <= 1e-10,
+                "{label}/{cname}/om Linf"
+            );
+            assert_eq!(s_om.worst_cheb_center_orig.len(), raw.p);
+
+            // (c) Row sub-slice `F_z[rows, :]` (`u0` slice)
+            let mut s_rows = LipschitzSink::with_row_indices(raw.n, raw.p, rows.clone());
+            let (st_r, _, _) = solve_with_sink(raw, &settings, &mut s_rows);
+            assert_eq!(st_r, SolveStatus::Solved, "{label}/{cname}/rows");
+            assert_eq!(s_rows.n_regions, sol_ref.n_regions);
+            assert!(
+                (s_rows.max_spectral_norm - ref_rows.0).abs() <= 1e-10,
+                "{label}/{cname}/rows L2"
+            );
+            assert!(
+                (s_rows.max_frobenius_norm - ref_rows.1).abs() <= 1e-10,
+                "{label}/{cname}/rows Fro"
+            );
+            assert!(
+                (s_rows.max_l1_norm - ref_rows.2).abs() <= 1e-10,
+                "{label}/{cname}/rows L1"
+            );
+            assert!(
+                (s_rows.max_linf_norm - ref_rows.3).abs() <= 1e-10,
+                "{label}/{cname}/rows Linf"
+            );
+            assert_eq!(s_rows.worst_cheb_center_orig.len(), raw.p);
+            let matched_row_witness = (0..sol_ref.n_regions).any(|r| {
+                let mut a_ref = sol_ref.region_active_set(r).to_vec();
+                a_ref.sort_unstable();
+                if a_ref != s_rows.worst_active_set {
+                    return false;
+                }
+                let (l2_r, _, _, _) = LipschitzSink::matrix_norms_rows(
+                    sol_ref.region_law(r).unwrap().0,
+                    raw.n,
+                    raw.p,
+                    rows,
+                );
+                (l2_r - s_rows.max_spectral_norm).abs() <= 1e-9
+            });
+            assert!(
+                matched_row_witness,
+                "{label}/{cname}/rows worst_active_set {:?} did not achieve max_L2={:.6e}",
+                s_rows.worst_active_set, s_rows.max_spectral_norm
+            );
+        }
+    }
+
+    // 3. Verify `ParamLiftSink` (unused parameter), independent block decomposition, and
+    //    `LipschitzSink` monotonicity when `observe_lipschitz_bound_ex` precedes weaker commits.
+    let raw_unused = MpqpRaw {
+        n: 2,
+        m: 4,
+        p: 3, // theta[2] is unused!
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![2.0, 0.3, 0.3, 1.5],
+        f: vec![0.0, 0.0],
+        f_th: vec![-1.0, 0.0, 0.0, 0.0, -1.0, 0.0],
+        a: vec![1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0],
+        b: vec![0.4, 0.4, 0.4, 0.4],
+        b_th: vec![0.0; 12],
+        thmin: vec![-1.0, -1.0, 2.0],
+        thmax: vec![1.0, 1.0, 4.0],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+    let sol_u = solve_with_settings(&raw_unused, &SolveSettings::with_min_radius(1e-6));
+    assert_eq!(sol_u.status, SolveStatus::Solved);
+    let ref_u = compute_ref(&sol_u, None, Some(&[0]));
+    let mut lip_u = LipschitzSink::with_row_indices(2, 3, vec![0]);
+    let mut s_u = SolveSettings::with_min_radius(1e-6);
+    s_u.decomp_budget = 2;
+    let (st_u, _, _) = solve_with_sink(&raw_unused, &s_u, &mut lip_u);
+    assert_eq!(st_u, SolveStatus::Solved);
+    assert!((lip_u.max_spectral_norm - ref_u.0).abs() <= 1e-10);
+    assert_eq!(lip_u.worst_cheb_center_orig.len(), 3);
+    assert!((lip_u.worst_cheb_center_orig[2] - 3.0).abs() <= 1e-12);
+
+    // Block-decomposable 2x2 independent blocks with `LipschitzSink` + `row_indices` + `--max-mem`.
+    let raw_blk = MpqpRaw {
+        n: 2,
+        m: 4,
+        p: 2,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![2.0, 0.0, 0.0, 0.5],
+        f: vec![0.0, 0.0],
+        f_th: vec![-1.0, 0.0, 0.0, -1.0],
+        a: vec![1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0],
+        b: vec![0.3, 0.3, 0.4, 0.4],
+        b_th: vec![0.0; 8],
+        thmin: vec![-1.0, -1.0],
+        thmax: vec![1.0, 1.0],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+    let sol_blk = solve_with_settings(&raw_blk, &SolveSettings::with_min_radius(1e-6));
+    let ref_blk = compute_ref(&sol_blk, None, None);
+    let mut lip_blk = LipschitzSink::new(2, 2);
+    let mut s_blk = SolveSettings::with_min_radius(1e-6);
+    s_blk.limits.max_memory_bytes = Some(64 * 1024 * 1024);
+    let (st_blk, _, _) = solve_with_sink(&raw_blk, &s_blk, &mut lip_blk);
+    assert_eq!(st_blk, SolveStatus::Solved);
+    assert_eq!(lip_blk.n_regions, sol_blk.n_regions);
+    assert!((lip_blk.max_spectral_norm - ref_blk.0).abs() <= 1e-10);
+    assert!((lip_blk.max_frobenius_norm - ref_blk.1).abs() <= 1e-10);
+    assert!((lip_blk.max_l1_norm - ref_blk.2).abs() <= 1e-10);
+    assert!((lip_blk.max_linf_norm - ref_blk.3).abs() <= 1e-10);
+    assert_eq!(lip_blk.worst_cheb_center_orig.len(), 2);
+
+    // Primal-equilibrated multiscale problem (triggers `PrimalUnscaleSink` in `presolve.rs`):
+    // verify O(1) `scaled_output_map` forwarding matches brute-force full explicit norms across
+    // default, `row_indices`, and `output_map` modes in `domain_decomp`.
+    let raw_ms = MpqpRaw {
+        n: 2,
+        m: 4,
+        p: 2,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![1e8, 0.0, 0.0, 1.0],
+        f: vec![0.0, 0.0],
+        f_th: vec![-1e4, -5e3, -0.4, -1.2],
+        a: vec![1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0],
+        b: vec![5e-5, 5e-5, 0.6, 0.6],
+        b_th: vec![0.0; 8],
+        thmin: vec![-1.0, -1.0],
+        thmax: vec![1.0, 1.0],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+    let sol_ms = solve_with_settings(&raw_ms, &SolveSettings::with_min_radius(1e-6));
+    assert_eq!(sol_ms.status, SolveStatus::Solved);
+    let om_ms = OutputMap {
+        ny: 1,
+        c: vec![2e3, -0.7],
+        d: vec![0.0],
+    };
+    let rows_ms = vec![0usize];
+    let ref_ms_full = compute_ref(&sol_ms, None, None);
+    let ref_ms_om = compute_ref(&sol_ms, Some(&om_ms), None);
+    let ref_ms_rows = compute_ref(&sol_ms, None, Some(&rows_ms));
+    let mut s_ms = SolveSettings::with_min_radius(1e-6);
+    s_ms.decomp_budget = 2;
+    s_ms.threads = 2;
+    let mut lip_ms_full = LipschitzSink::new(2, 2);
+    let (st_mf, _, _) = solve_with_sink(&raw_ms, &s_ms, &mut lip_ms_full);
+    assert_eq!(st_mf, SolveStatus::Solved);
+    assert_eq!(lip_ms_full.n_regions, sol_ms.n_regions);
+    assert!((lip_ms_full.max_spectral_norm - ref_ms_full.0).abs() <= 1e-10 * (1.0 + ref_ms_full.0));
+    assert!(
+        (lip_ms_full.max_frobenius_norm - ref_ms_full.1).abs() <= 1e-10 * (1.0 + ref_ms_full.1)
+    );
+    let mut lip_ms_om = LipschitzSink::with_output_map(2, 2, om_ms);
+    let (st_mo, _, _) = solve_with_sink(&raw_ms, &s_ms, &mut lip_ms_om);
+    assert_eq!(st_mo, SolveStatus::Solved);
+    assert!((lip_ms_om.max_spectral_norm - ref_ms_om.0).abs() <= 1e-10 * (1.0 + ref_ms_om.0));
+    let mut lip_ms_rows = LipschitzSink::with_row_indices(2, 2, rows_ms);
+    let (st_mr, _, _) = solve_with_sink(&raw_ms, &s_ms, &mut lip_ms_rows);
+    assert_eq!(st_mr, SolveStatus::Solved);
+    assert!((lip_ms_rows.max_spectral_norm - ref_ms_rows.0).abs() <= 1e-10 * (1.0 + ref_ms_rows.0));
+
+    // Monotonicity check: observing a split bound of `7.5` must NEVER be overwritten by a weaker `2.0` commit.
+    let mut mono_lip = LipschitzSink::new(2, 2);
+    mono_lip.observe_lipschitz_bound_ex(&LipschitzSummary {
+        n_regions: 5,
+        max_spectral_norm: 7.5,
+        max_frobenius_norm: 8.0,
+        max_l1_norm: 9.0,
+        max_linf_norm: 10.0,
+        worst_region_idx: Some(2),
+        worst_cheb_center_orig: vec![0.125, -0.25],
+        worst_active_set: vec![1, 3],
+    });
+    assert_eq!(mono_lip.live_max_l2(), Some(7.5));
+    assert!(mono_lip.accept_lipschitz_summary_ex(&LipschitzSummary {
+        n_regions: 3,
+        max_spectral_norm: 2.0,
+        max_frobenius_norm: 2.5,
+        max_l1_norm: 3.0,
+        max_linf_norm: 3.5,
+        worst_region_idx: Some(0),
+        worst_cheb_center_orig: vec![0.5, 0.5],
+        worst_active_set: vec![0],
+    }));
+    assert_eq!(mono_lip.n_regions, 3);
+    assert_eq!(mono_lip.max_spectral_norm, 7.5);
+    assert_eq!(mono_lip.max_frobenius_norm, 8.0);
+    assert_eq!(mono_lip.max_l1_norm, 9.0);
+    assert_eq!(mono_lip.max_linf_norm, 10.0);
+    assert_eq!(mono_lip.worst_cheb_center_orig, vec![0.125, -0.25]);
+    assert_eq!(mono_lip.worst_active_set, vec![1, 3]);
+}
+
+#[test]
+fn test_v101_lipschitz_decomp_preserves_bound_on_split_and_timeout() {
+    use crate::sinks::LipschitzSink;
+    use crate::{solve_with_settings, solve_with_sink};
+    use empqp_core::types::{MpqpRaw, RegionSink, ResourceLimits, SolveSettings, SolveStatus};
+
+    // Dense coupled 5D mpQP with hundreds of critical regions so forced small `decomp_budget`
+    // triggers multiple splits and a tight timeout reliably fires after >= 1 split.
+    let n = 5usize;
+    let p = 5usize;
+    let mut h = vec![0.0; n * n];
+    for i in 0..n {
+        h[i * n + i] = 2.0 + 0.3 * (i as f64);
+        if i + 1 < n {
+            h[i * n + (i + 1)] = 0.45;
+            h[(i + 1) * n + i] = 0.45;
+        }
+    }
+    let mut f_th = vec![0.0; n * p];
+    for i in 0..n {
+        f_th[i * p + i] = -(1.5 + 0.2 * (i as f64));
+        if i + 1 < p {
+            f_th[i * p + (i + 1)] = 0.25;
+        }
+    }
+    let m = 2 * n + 4;
+    let mut a = vec![0.0; m * n];
+    let mut b = vec![0.0; m];
+    for i in 0..n {
+        a[(2 * i) * n + i] = 1.0;
+        b[2 * i] = 0.25 + 0.03 * (i as f64);
+        a[(2 * i + 1) * n + i] = -1.0;
+        b[2 * i + 1] = 0.28 + 0.02 * (i as f64);
+    }
+    // Coupled cross inequalities to break symmetry and multiply partitions.
+    for k in 0..4 {
+        let row = 2 * n + k;
+        a[row * n + k] = 1.0;
+        a[row * n + (k + 1)] = if k % 2 == 0 { 0.8 } else { -0.8 };
+        b[row] = 0.38;
+    }
+    let raw = MpqpRaw {
+        n,
+        m,
+        p,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h,
+        f: vec![0.05, -0.04, 0.03, -0.02, 0.01],
+        f_th,
+        a,
+        b,
+        b_th: vec![0.0; m * p],
+        thmin: vec![-1.0; p],
+        thmax: vec![1.0; p],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+
+    // Reference exact `max_L2` via full solve (or Lipschitz without timeout).
+    let mut ref_lip = LipschitzSink::new(n, p);
+    let mut s_ref = SolveSettings::with_min_radius(1e-6);
+    s_ref.threads = 4;
+    let (st_ref, _, _) = solve_with_sink(&raw, &s_ref, &mut ref_lip);
+    assert_eq!(st_ref, SolveStatus::Solved);
+    assert!(
+        ref_lip.n_regions >= 100,
+        "expected >= 100 regions, got {}",
+        ref_lip.n_regions
+    );
+    assert!(ref_lip.max_spectral_norm > 0.0);
+
+    // Run with tiny `decomp_budget = 6` and tight `max_time_secs` (adaptive ladder to guarantee
+    // catching `TimeLimitReached` mid-decomp) in both 1T and 4T modes!
+    for threads in [1usize, 4usize] {
+        let mut saw_timeout_with_bound = false;
+        for &t_lim in &[0.002_f64, 0.005, 0.01, 0.02, 0.05] {
+            let mut lip = LipschitzSink::new(n, p);
+            let mut s = SolveSettings::with_min_radius(1e-6);
+            s.threads = threads;
+            s.decomp_budget = 6;
+            s.limits = ResourceLimits {
+                max_time_secs: Some(t_lim),
+                ..ResourceLimits::default()
+            };
+            let (st, _, _) = solve_with_sink(&raw, &s, &mut lip);
+            if st == SolveStatus::TimeLimitReached && lip.max_spectral_norm > 0.0 {
+                assert!(
+                    lip.max_spectral_norm <= ref_lip.max_spectral_norm + 1e-9,
+                    "partial max_L2 {:e} must not exceed exact {:e}",
+                    lip.max_spectral_norm,
+                    ref_lip.max_spectral_norm
+                );
+                assert!(lip.max_frobenius_norm > 0.0);
+                assert!(lip.max_l1_norm > 0.0);
+                assert!(lip.max_linf_norm > 0.0);
+                assert_eq!(lip.worst_cheb_center_orig.len(), p);
+                assert_eq!(lip.live_max_l2(), Some(lip.max_spectral_norm));
+                saw_timeout_with_bound = true;
+                break;
+            }
+        }
+        // Fallback check using deterministic `max_regions` cap right after splits in case machine
+        // is fast enough to finish in < 2ms.
+        let mut lip_mr = LipschitzSink::new(n, p);
+        let mut s_mr = SolveSettings::with_min_radius(1e-6);
+        s_mr.threads = threads;
+        s_mr.decomp_budget = 6;
+        s_mr.limits = ResourceLimits {
+            max_regions: Some(15),
+            ..ResourceLimits::default()
+        };
+        let (st_mr, _, _) = solve_with_sink(&raw, &s_mr, &mut lip_mr);
+        assert_eq!(st_mr, SolveStatus::RegionLimitReached);
+        assert!(lip_mr.max_spectral_norm > 0.0);
+        assert!(lip_mr.max_spectral_norm <= ref_lip.max_spectral_norm + 1e-9);
+        assert_eq!(lip_mr.worst_cheb_center_orig.len(), p);
+        assert!(
+            saw_timeout_with_bound || lip_mr.max_spectral_norm > 0.0,
+            "threads={threads}: must preserve valid lower bound on abort"
+        );
+    }
+
+    // Also verify `solve_with_settings` stays unaffected when `decomp_budget == 0`.
+    let sol_check = solve_with_settings(&raw, &s_ref);
+    assert_eq!(sol_check.status, SolveStatus::Solved);
+    assert_eq!(sol_check.n_regions, ref_lip.n_regions);
+}
+
+#[test]
+fn test_v101_non_monomial_hadamard_symmetry_lipschitz_l1_linf_exact_parity() {
+    use crate::domain_decomp::find_z2_axis_flip_dim;
+    use crate::sinks::LipschitzSink;
+    use crate::symmetry::SymmetryGroup;
+    use crate::{solve_with_settings, solve_with_sink};
+    use empqp_core::problem::NormalizedProblem;
+    use empqp_core::types::{MpqpRaw, ResourceLimits, SolveSettings, SolveStatus};
+
+    // Exact 4D Hadamard reflection `Q4 = 0.5 * H_4` (all entries dyadic ±0.5 => `max_rel_err == 0.0`,
+    // `!g.is_signed_perm()`) combined with commuting 5th-axis flip `R5 = diag(1,1,1,1,-1)` so the
+    // full symmetry group `<Q5, R5>` has order 4, `find_z2_axis_flip_dim` is `Some(4)`, and
+    // `domain_decomp` runs with full `|G| = 4` symmetry at `depth = 0`!
+    // Crucially, `L1` and `Linf` of `F_z = I - (a a^T)/(a^T a)` are NOT invariant under `0.5 * H_4`,
+    // catching any broken `orbit_norms_invariant` shortcut that omits `g.is_signed_perm()`.
+    let h4: [[f64; 4]; 4] = [
+        [0.5, 0.5, 0.5, 0.5],
+        [0.5, -0.5, 0.5, -0.5],
+        [0.5, 0.5, -0.5, -0.5],
+        [0.5, -0.5, -0.5, 0.5],
+    ];
+    let apply_q5 = |v: &[f64; 5]| -> [f64; 5] {
+        let mut out = [0.0; 5];
+        for i in 0..4 {
+            for j in 0..4 {
+                out[i] += h4[i][j] * v[j];
+            }
+        }
+        out[4] = v[4];
+        out
+    };
+    let apply_r5 = |v: &[f64; 5]| -> [f64; 5] { [v[0], v[1], v[2], v[3], -v[4]] };
+
+    // Asymmetric seed normal whose Hadamard image has strictly different `L1` / `Linf` norms.
+    let a0 = [1.0, 0.25, 0.0, 0.0, 0.5];
+    let a1 = apply_q5(&a0);
+    let a2 = apply_r5(&a0);
+    let a3 = apply_r5(&a1);
+    let mut a = Vec::with_capacity(4 * 5);
+    for row in [a0, a1, a2, a3] {
+        a.extend_from_slice(&row);
+    }
+
+    // Domain polytope strictly inside `[-1.5, 1.5]^5` and exactly invariant under `<Q5, R5>`:
+    // `±e_i^T th <= r_i` and `±(Q4 e_i)^T th_{0..4} <= r_i` (distinct `r_i` per orbit keep the
+    // orthogonal frame DFS tiny while preserving exact `Q5` & `R5` invariance).
+    // Note `MpqpRaw::ath` is `(p, k_th)` row-major (`A_theta^T`, column `c` = normal `a_{th,c}`).
+    let orbit_rhs = [1.0_f64, 0.95, 0.90, 0.85, 0.80];
+    let mut normals_th: Vec<[f64; 5]> = Vec::with_capacity(18);
+    let mut bth: Vec<f64> = Vec::with_capacity(18);
+    for i in 0..5 {
+        let mut r_pos = [0.0; 5];
+        let mut r_neg = [0.0; 5];
+        r_pos[i] = 1.0;
+        r_neg[i] = -1.0;
+        normals_th.push(r_pos);
+        bth.push(orbit_rhs[i]);
+        normals_th.push(r_neg);
+        bth.push(orbit_rhs[i]);
+    }
+    for (i, row) in h4.iter().enumerate() {
+        normals_th.push([row[0], row[1], row[2], row[3], 0.0]);
+        bth.push(orbit_rhs[i]);
+        normals_th.push([-row[0], -row[1], -row[2], -row[3], 0.0]);
+        bth.push(orbit_rhs[i]);
+    }
+    let k_th = normals_th.len();
+    let mut ath = vec![0.0; 5 * k_th];
+    for (c, nrm) in normals_th.iter().enumerate() {
+        for d in 0..5 {
+            ath[d * k_th + c] = nrm[d];
+        }
+    }
+    let mut h = vec![0.0; 25];
+    let mut f_th = vec![0.0; 25];
+    for i in 0..5 {
+        h[i * 5 + i] = 2.0;
+        f_th[i * 5 + i] = -2.0;
+    }
+
+    let raw = MpqpRaw {
+        n: 5,
+        m: 4,
+        p: 5,
+        k_th,
+        n_eq: 0,
+        flags: 1,
+        h,
+        f: vec![0.0; 5],
+        f_th,
+        a,
+        b: vec![0.45; 4],
+        b_th: vec![0.0; 20],
+        thmin: vec![-1.5; 5],
+        thmax: vec![1.5; 5],
+        ath,
+        bth,
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+
+    let prob = NormalizedProblem::from_raw(&raw).expect("valid Hadamard mpQP");
+    let sym = SymmetryGroup::detect(&prob).expect("must detect <Q5, R5> symmetry");
+    assert!(
+        sym.elements
+            .iter()
+            .any(|g| g.max_rel_err == 0.0 && !g.is_signed_perm()),
+        "symmetry group must contain exact non-signed-perm element 0.5*H_4 (got order {})",
+        sym.order()
+    );
+    assert!(
+        find_z2_axis_flip_dim(&sym).is_some(),
+        "symmetry group must contain a Z_2 axis-flip subgroup for domain_decomp"
+    );
+
+    let sol_full = solve_with_settings(&raw, &SolveSettings::with_min_radius(1e-6));
+    assert_eq!(sol_full.status, SolveStatus::Solved);
+    assert!(sol_full.n_regions >= 4);
+
+    // Brute-force reference norms over all explicit regions.
+    let (mut ref_l2, mut ref_fro, mut ref_l1, mut ref_linf) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for r in 0..sol_full.n_regions {
+        let (fz, _) = sol_full.region_law(r).expect("primal law");
+        let (s, f, l1, li) = LipschitzSink::matrix_norms(fz, 5, 5);
+        ref_l2 = ref_l2.max(s);
+        ref_fro = ref_fro.max(f);
+        ref_l1 = ref_l1.max(l1);
+        ref_linf = ref_linf.max(li);
+    }
+
+    // Verify exact parity across auto-decomp (`max_memory_bytes`, runs full `|G|` at `depth=0`)
+    // and forced-split `domain_decomp` in both 1T and 2T!
+    for (threads, max_mem, budget) in [
+        (1usize, Some(64 * 1024 * 1024), 0usize),
+        (2, Some(64 * 1024 * 1024), 0),
+        (1, None, 2),
+        (2, None, 2),
+    ] {
+        let mut lip = LipschitzSink::new(5, 5);
+        let mut s = SolveSettings::with_min_radius(1e-6);
+        s.threads = threads;
+        s.decomp_budget = budget;
+        s.limits = ResourceLimits {
+            max_memory_bytes: max_mem,
+            ..ResourceLimits::default()
+        };
+        let (st, _, _) = solve_with_sink(&raw, &s, &mut lip);
+        assert_eq!(st, SolveStatus::Solved);
+        assert_eq!(lip.n_regions, sol_full.n_regions);
+        assert!((lip.max_spectral_norm - ref_l2).abs() <= 1e-11);
+        assert!((lip.max_frobenius_norm - ref_fro).abs() <= 1e-11);
+        assert!(
+            (lip.max_l1_norm - ref_l1).abs() <= 1e-11,
+            "L1 mismatch under 0.5*H_4 (threads={threads}, budget={budget}): got {}, ref {}",
+            lip.max_l1_norm,
+            ref_l1
+        );
+        assert!(
+            (lip.max_linf_norm - ref_linf).abs() <= 1e-11,
+            "Linf mismatch under 0.5*H_4 (threads={threads}, budget={budget}): got {}, ref {}",
+            lip.max_linf_norm,
+            ref_linf
+        );
+    }
+}
+
+#[test]
+fn test_v101_lipschitz_sink_resets_stale_worst_idx_and_witness_on_strict_improvement() {
+    use crate::sinks::LipschitzSink;
+    use crate::solve_with_sink;
+    use empqp_core::types::{
+        LipschitzSummary, MpqpRaw, RegionSink, ResourceLimits, SolveSettings, SolveStatus,
+    };
+
+    // 1. Direct unit tests for all 4 summary/observe hooks when `strictly_better` arrives with
+    //    `worst_region_idx = None` (e.g., `max_regions` truncation filtered out the local idx)
+    //    or empty witness: MUST unconditionally reset stale `worst_region_idx` and witness.
+    let mut s_ex = LipschitzSink::new(2, 2);
+    assert!(s_ex.accept_lipschitz_summary_ex(&LipschitzSummary {
+        n_regions: 2,
+        max_spectral_norm: 2.0,
+        max_frobenius_norm: 2.5,
+        max_l1_norm: 3.0,
+        max_linf_norm: 3.5,
+        worst_region_idx: Some(1),
+        worst_cheb_center_orig: vec![0.1, -0.2],
+        worst_active_set: vec![0],
+    }));
+    assert_eq!(s_ex.worst_region_idx, Some(1));
+    assert_eq!(s_ex.worst_cheb_center_orig, vec![0.1, -0.2]);
+
+    // Strictly larger L2 with `worst_region_idx = None` and new witness -> old `Some(1)` MUST become `None`.
+    assert!(s_ex.accept_lipschitz_summary_ex(&LipschitzSummary {
+        n_regions: 1,
+        max_spectral_norm: 5.0,
+        max_frobenius_norm: 5.5,
+        max_l1_norm: 6.0,
+        max_linf_norm: 6.5,
+        worst_region_idx: None,
+        worst_cheb_center_orig: vec![0.8, 0.9],
+        worst_active_set: vec![2, 3],
+    }));
+    assert_eq!(s_ex.max_spectral_norm, 5.0);
+    assert_eq!(s_ex.worst_region_idx, None);
+    assert_eq!(s_ex.worst_cheb_center_orig, vec![0.8, 0.9]);
+    assert_eq!(s_ex.worst_active_set, vec![2, 3]);
+
+    // Strictly larger L2 with empty witness -> old witness MUST also be cleared (not left stale!).
+    assert!(s_ex.accept_lipschitz_summary_ex(&LipschitzSummary {
+        n_regions: 1,
+        max_spectral_norm: 9.0,
+        max_frobenius_norm: 9.5,
+        max_l1_norm: 10.0,
+        max_linf_norm: 10.5,
+        worst_region_idx: None,
+        worst_cheb_center_orig: Vec::new(),
+        worst_active_set: Vec::new(),
+    }));
+    assert_eq!(s_ex.worst_region_idx, None);
+    assert!(s_ex.worst_cheb_center_orig.is_empty());
+    assert!(s_ex.worst_active_set.is_empty());
+
+    // Legacy `accept_lipschitz_summary` and `observe_lipschitz_bound` / `_ex` also clear stale fields.
+    let mut s_leg = LipschitzSink::new(2, 2);
+    assert!(s_leg.accept_lipschitz_summary_ex(&LipschitzSummary {
+        n_regions: 3,
+        max_spectral_norm: 3.0,
+        max_frobenius_norm: 3.0,
+        max_l1_norm: 3.0,
+        max_linf_norm: 3.0,
+        worst_region_idx: Some(2),
+        worst_cheb_center_orig: vec![0.25, 0.25],
+        worst_active_set: vec![1],
+    }));
+    assert!(s_leg.accept_lipschitz_summary(2, 6.0, 6.0, None));
+    assert_eq!(s_leg.worst_region_idx, None);
+    assert!(s_leg.worst_cheb_center_orig.is_empty());
+    assert!(s_leg.worst_active_set.is_empty());
+
+    assert!(s_leg.accept_lipschitz_summary_ex(&LipschitzSummary {
+        n_regions: 1,
+        max_spectral_norm: 7.0,
+        max_frobenius_norm: 7.0,
+        max_l1_norm: 7.0,
+        max_linf_norm: 7.0,
+        worst_region_idx: Some(0),
+        worst_cheb_center_orig: vec![-0.5, 0.5],
+        worst_active_set: vec![0],
+    }));
+    assert_eq!(s_leg.worst_region_idx, Some(5));
+    s_leg.observe_lipschitz_bound(12.0, 12.0);
+    assert_eq!(s_leg.worst_region_idx, None);
+    assert!(s_leg.worst_cheb_center_orig.is_empty());
+    assert!(s_leg.worst_active_set.is_empty());
+
+    // 2. End-to-end `domain_decomp` `max_regions` truncation test: even if a leaf commit is
+    //    truncated by `max_regions`, `worst_region_idx` must either be `None` or `< n_regions`.
+    let raw = MpqpRaw {
+        n: 2,
+        m: 4,
+        p: 2,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![2.0, 0.2, 0.2, 1.5],
+        f: vec![0.0, 0.0],
+        f_th: vec![-2.0, -0.3, -0.2, -3.5],
+        a: vec![1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0],
+        b: vec![0.3, 0.3, 0.4, 0.4],
+        b_th: vec![0.0; 8],
+        thmin: vec![-1.0, -1.0],
+        thmax: vec![1.0, 1.0],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+    let mut lip_cap = LipschitzSink::new(2, 2);
+    let mut s_cap = SolveSettings::with_min_radius(1e-6);
+    s_cap.decomp_budget = 100;
+    s_cap.limits = ResourceLimits {
+        max_regions: Some(2),
+        ..ResourceLimits::default()
+    };
+    let (st_cap, _, _) = solve_with_sink(&raw, &s_cap, &mut lip_cap);
+    assert_eq!(st_cap, SolveStatus::RegionLimitReached);
+    assert_eq!(lip_cap.n_regions, 2);
+    assert!(lip_cap
+        .worst_region_idx
+        .is_none_or(|i| i < lip_cap.n_regions));
+}
+
+#[test]
+fn test_v101_lipschitz_norms_scale_nan_bounds_and_row_indices_validation() {
+    use crate::sinks::LipschitzSink;
+    use empqp_core::types::{LipschitzSummary, RegionSink};
+
+    // 1. Extreme large scale `1e200` (must NOT overflow to `inf` inside Jacobi SVD).
+    let big = [3e200, 0.0, 0.0, 4e200];
+    let (s_big, f_big, l1_big, li_big) = LipschitzSink::matrix_norms(&big, 2, 2);
+    assert!((s_big - 4e200).abs() <= 1e188, "s_big={s_big:e}");
+    assert!((f_big - 5e200).abs() <= 1e188, "f_big={f_big:e}");
+    assert!((l1_big - 4e200).abs() <= 1e188);
+    assert!((li_big - 4e200).abs() <= 1e188);
+
+    // 2. Extreme tiny scale `1e-200` (must NOT underflow to `0.0` inside Jacobi SVD).
+    let tiny = [3e-200, 0.0, 0.0, 4e-200];
+    let (s_tiny, f_tiny, l1_tiny, li_tiny) = LipschitzSink::matrix_norms(&tiny, 2, 2);
+    assert!((s_tiny - 4e-200).abs() <= 1e-212, "s_tiny={s_tiny:e}");
+    assert!((f_tiny - 5e-200).abs() <= 1e-212, "f_tiny={f_tiny:e}");
+    assert!((l1_tiny - 4e-200).abs() <= 1e-212);
+    assert!((li_tiny - 4e-200).abs() <= 1e-212);
+
+    // 3. Wide matrix `2 x 3` at `1e200` exercises the transpose branch in `spectral_norm`.
+    let wide_big = [3e200, 4e200, 0.0, 0.0, 0.0, 2e200];
+    let s_wb = LipschitzSink::spectral_norm(&wide_big, 2, 3);
+    assert!((s_wb - 5e200).abs() <= 1e188, "s_wb={s_wb:e}");
+
+    // 4. `NaN` propagation: neither `spectral_norm`, `matrix_norms`, nor `LipschitzSink` may swallow `NaN`.
+    let with_nan = [1.0, f64::NAN, 2.0, 3.0];
+    assert!(LipschitzSink::spectral_norm(&with_nan, 2, 2).is_nan());
+    let (sn, fnm, l1n, lin) = LipschitzSink::matrix_norms(&with_nan, 2, 2);
+    assert!(sn.is_nan() && fnm.is_nan() && l1n.is_nan() && lin.is_nan());
+    let mut lip_nan = LipschitzSink::new(2, 2);
+    lip_nan.observe_lipschitz_bound(2.0, 2.0);
+    lip_nan.observe_lipschitz_bound_ex(&LipschitzSummary {
+        n_regions: 1,
+        max_spectral_norm: f64::NAN,
+        max_frobenius_norm: 1.0,
+        max_l1_norm: f64::NAN,
+        max_linf_norm: 1.0,
+        worst_region_idx: None,
+        worst_cheb_center_orig: Vec::new(),
+        worst_active_set: Vec::new(),
+    });
+    assert!(lip_nan.max_spectral_norm.is_nan());
+    assert!(lip_nan.max_l1_norm.is_nan());
+
+    // 5. Short slice, `rows * cols` overflow, and `1 x N` extra trailing elements.
+    assert_eq!(LipschitzSink::spectral_norm(&[1.0, 2.0], 2, 2), 0.0);
+    assert_eq!(LipschitzSink::spectral_norm(&[1.0], usize::MAX, 2), 0.0);
+    assert_eq!(
+        LipschitzSink::matrix_norms(&[1.0, 2.0], 2, 2),
+        (0.0, 0.0, 0.0, 0.0)
+    );
+    let extra_tail = [3.0, 4.0, 100.0, 200.0];
+    assert!((LipschitzSink::spectral_norm(&extra_tail, 1, 2) - 5.0).abs() <= 1e-14);
+    assert!((LipschitzSink::spectral_norm(&extra_tail, 2, 1) - 5.0).abs() <= 1e-14);
+    assert!((LipschitzSink::matrix_norms(&extra_tail, 1, 2).0 - 5.0).abs() <= 1e-14);
+
+    // 6. `try_with_row_indices` validation.
+    assert!(LipschitzSink::try_with_row_indices(4, 3, vec![]).is_err());
+    assert!(LipschitzSink::try_with_row_indices(4, 3, vec![0, 4]).is_err());
+    let ok_sink = LipschitzSink::try_with_row_indices(4, 3, vec![0, 2]).expect("valid indices");
+    assert_eq!(ok_sink.lipschitz_row_indices(), Some(&[0usize, 2][..]));
+}
+
+#[test]
+fn test_v101_kkt_polish_below_rcut_dd_recal_and_nominal_ball_failed_fail_closed() {
+    use crate::kkt::{
+        polish_region_for_export, KktSystem, KktWorkspace, PolishExportOutcome, RowKind,
+    };
+    use crate::kkt_tier2::{compute_nominal_ball_on_sys, NominalBall};
+    use empqp_core::cheb_lp::{CenterVec, ChebLpResult, ChebStatus};
+    use empqp_core::problem::NormalizedProblem;
+    use empqp_core::types::{ActiveSetKey, MpqpRaw};
+
+    // 1. Direct unit test of `compute_nominal_ball_on_sys`:
+    //    - A system with a `NaN` RHS causes `solve_chebyshev_ball_lp` to return `NumericalError`,
+    //      which MUST map to `NominalBall::Failed` (NEVER `NominalBall::Infeasible`!).
+    let mut sys_nan = KktSystem::empty(ActiveSetKey::empty(1), 1);
+    sys_nan.q_rows = 2;
+    sys_nan.a_rows = vec![1.0, -1.0];
+    sys_nan.b_rhs = vec![f64::NAN, 1.0];
+    sys_nan.row_err_norm = vec![0.0, 0.0];
+    sys_nan.row_raw_grad_norm = vec![1.0, 1.0];
+    sys_nan.row_kinds = vec![RowKind::DomainBox(0, 1), RowKind::DomainBox(0, -1)];
+    let dummy_cheb = ChebLpResult {
+        status: ChebStatus::Optimal,
+        center: CenterVec::from_slice(&[0.0]),
+        radius: 0.5,
+        r_lower_64: -1.0,
+        r_upper_64: 1.0,
+        dual_y: Vec::new(),
+        active_rows: Vec::new(),
+        iterations: 0,
+    };
+    assert!(
+        matches!(
+            compute_nominal_ball_on_sys(&sys_nan, &dummy_cheb, 1),
+            NominalBall::Failed
+        ),
+        "NaN/NumericalError nominal LP must map to NominalBall::Failed, not Infeasible"
+    );
+
+    //    - An optimal nominal slab `[-0.5, 0.5]` with an off-center `cheb.center = [0.4]` must keep
+    //      certified `r_hi >= 0.5`, never fabricating `r_hi` from the smaller single-point slack `0.1`.
+    let mut sys_ok = KktSystem::empty(ActiveSetKey::empty(1), 1);
+    sys_ok.q_rows = 2;
+    sys_ok.a_rows = vec![1.0, -1.0];
+    sys_ok.b_rhs = vec![0.5, 0.5];
+    sys_ok.row_err_norm = vec![0.0, 0.0];
+    sys_ok.row_raw_grad_norm = vec![1.0, 1.0];
+    sys_ok.row_kinds = vec![RowKind::DomainBox(0, 1), RowKind::DomainBox(0, -1)];
+    let off_cheb = ChebLpResult {
+        status: ChebStatus::Optimal,
+        center: CenterVec::from_slice(&[0.4]),
+        radius: 0.1,
+        r_lower_64: 0.1,
+        r_upper_64: 0.1,
+        dual_y: Vec::new(),
+        active_rows: Vec::new(),
+        iterations: 0,
+    };
+    match compute_nominal_ball_on_sys(&sys_ok, &off_cheb, 1) {
+        NominalBall::Optimal { r_nom, r_hi, .. } => {
+            assert!((r_nom - 0.5).abs() <= 1e-12);
+            assert!(r_hi >= 0.5 - 1e-12);
+        }
+        other => panic!("expected NominalBall::Optimal, got {other:?}"),
+    }
+
+    // 2. `polish_region_for_export` Step 2 -> Step 6 (`*radius < r_cut`) after 106-bit DD:
+    //    Construct a 1D QP whose unconstrained region is a genuinely thin slab `[-2e-7, 2e-7]`
+    //    (`r_nom = 2e-7 < r_cut = 1e-6`), inject a clean initial center with `*radius = 1e-7 < r_cut`
+    //    and bloated `row_err_norm = 1e-3` so `cheb.r_upper_64 >= r_cut` while nominal `r_upper < r_cut - 5e-9`.
+    //    Step 6 MUST trigger `recalibrate_export_ball(..., ran_dd = true)` and cleanly `Prune`
+    //    rather than skipping recal and exporting a `< r_cut` region!
+    let raw_thin = MpqpRaw {
+        n: 1,
+        m: 2,
+        p: 1,
+        k_th: 0,
+        n_eq: 0,
+        flags: 1,
+        h: vec![2.0],
+        f: vec![0.0],
+        f_th: vec![-2.0],
+        a: vec![1.0, -1.0],
+        b: vec![2e-7, 2e-7],
+        b_th: vec![0.0, 0.0],
+        thmin: vec![-1.0],
+        thmax: vec![1.0],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+    let prob_thin = NormalizedProblem::from_raw(&raw_thin).expect("valid 1D thin QP");
+    let mut ws = KktWorkspace::new(&prob_thin);
+    ws.set_strict_radius_cut(false);
+    let mut sys_thin = KktSystem::empty(ActiveSetKey::empty(2), 1);
+    sys_thin.q_rows = 4;
+    sys_thin.a_rows = vec![1.0, -1.0, 1.0, -1.0];
+    sys_thin.b_rhs = vec![2e-7, 2e-7, 1.0, 1.0];
+    sys_thin.row_err_norm = vec![1e-3, 1e-3, 0.0, 0.0];
+    sys_thin.row_raw_grad_norm = vec![1.0, 1.0, 1.0, 1.0];
+    sys_thin.row_kinds = vec![
+        RowKind::Inactive(0),
+        RowKind::Inactive(1),
+        RowKind::DomainBox(0, 1),
+        RowKind::DomainBox(0, -1),
+    ];
+    sys_thin.f_z_red = vec![1.0];
+    sys_thin.g_z_red = vec![0.0];
+    sys_thin.used_qr_protection = true;
+    sys_thin.used_eft_ir = true;
+
+    let mut center = CenterVec::from_slice(&[0.0]);
+    let mut radius = 1e-7_f64; // `< r_cut = 1e-6`, forcing Step 6 -> post-DD recal!
+    let mut r_lo = -1e-3_f64;
+    let mut is_lb = true;
+    let out = polish_region_for_export(
+        &prob_thin,
+        &mut sys_thin,
+        &mut center,
+        &mut radius,
+        &mut r_lo,
+        &mut is_lb,
+        1e-6,
+        &mut ws,
+    )
+    .expect("post-DD thin slab must not error in non-strict mode");
+    assert!(
+        matches!(
+            out,
+            PolishExportOutcome::Prune | PolishExportOutcome::DemoteThin
+        ),
+        "Step 6 post-DD recal MUST demote/prune nominal r_upper=2e-7 < r_cut=1e-6, got {out:?}"
+    );
+}
+
+#[test]
+fn test_v101_strict_radius_cut_fail_closed_near_parallel_and_ulp() {
+    use crate::solve_with_settings;
+    use empqp_core::types::{MpqpRaw, SolveSettings, SolveStatus};
+
+    // Part A: Exact near-parallel constraints from `r8_strict_radius_cut` — default
+    // (`strict_radius_cut=false`) keeps/demotes ambiguous radii near `r0`, whereas
+    // `strict_radius_cut=true` MUST fail closed on every radius where `strict=false`
+    // flags `n_ambiguous_radius_kept + n_ambiguous_radius_thin > 0` and MUST NEVER
+    // return `Solved` with `min_radius_norm < r_cut`.
+    let (n, p, m) = (3usize, 2usize, 11usize);
+    let a = vec![
+        0.1257302210933933,
+        -0.1321048632913019,
+        0.6404226504432821,
+        0.1258606210979063,
+        -0.13201015519498896,
+        0.6403522769197013,
+        0.1254771367991841,
+        -0.13222951818380935,
+        0.6404309156391516,
+        0.12340519031875447,
+        -0.13232365495523443,
+        0.639176739496029,
+        0.11840754754635878,
+        -0.13754745311987499,
+        0.6372596488795905,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        -1.0,
+        0.0,
+        0.0,
+        0.0,
+        -1.0,
+        0.0,
+        0.0,
+        0.0,
+        -1.0,
+    ];
+    let f_th = vec![
+        0.4116305363741328,
+        1.0425133694426776,
+        -0.12853466294403426,
+        1.3664634705496859,
+        -0.6651946734866135,
+        0.3515100700930197,
+    ];
+    let b_th = vec![
+        0.27104105449554255,
+        0.02820368932826237,
+        -0.22304977480614252,
+        -0.2765176128775258,
+        -0.13731774770020175,
+        0.06605853704101482,
+        -0.30288545506162073,
+        -0.06275267246151392,
+        -0.04776750297434331,
+        0.1622536754057423,
+        0.06439773675190226,
+        0.10661181271197642,
+        -0.19614858282550182,
+        -0.03888409010783084,
+        0.23519264101839885,
+        0.4480293435662282,
+        -0.37771965963123605,
+        0.45417713242171875,
+        0.40376262713469135,
+        0.23439342021012824,
+        0.07933668909879106,
+        -0.09417684436092834,
+    ];
+    let mut h = vec![0.0; n * n];
+    for i in 0..n {
+        h[i * n + i] = 1.0;
+    }
+    let raw_np = MpqpRaw {
+        n,
+        m,
+        p,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h,
+        f: vec![0.0; n],
+        f_th,
+        a,
+        b: vec![1.0; m],
+        b_th,
+        thmin: vec![-2.0; p],
+        thmax: vec![2.0; p],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+    let sol0 = solve_with_settings(&raw_np, &SolveSettings::default());
+    assert_eq!(sol0.status, SolveStatus::Solved);
+    let r0 = sol0
+        .cheb_radii_norm
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    assert!(r0.is_finite() && r0 > 1e-7);
+
+    let mut saw_ambig_default = false;
+    let mut saw_strict_num_err = false;
+    for step in 0..=16usize {
+        let f = 1.00000005 + (step as f64) * (1.00000013 - 1.00000005) / 16.0;
+        let rc = r0 * f;
+        let sf = SolveSettings {
+            min_norm_radius: rc,
+            strict_radius_cut: false,
+            ..SolveSettings::default()
+        };
+        let res_f = solve_with_settings(&raw_np, &sf);
+
+        let st = SolveSettings {
+            strict_radius_cut: true,
+            ..sf
+        };
+        let res_t = solve_with_settings(&raw_np, &st);
+
+        let amb_f =
+            res_f.diagnostics.n_ambiguous_radius_kept + res_f.diagnostics.n_ambiguous_radius_thin;
+        let min_r_t = res_t
+            .cheb_radii_norm
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        if amb_f > 0 {
+            saw_ambig_default = true;
+            assert!(
+                matches!(res_t.status, SolveStatus::NumericalError { .. }),
+                "strict_radius_cut=true MUST fail closed when strict=false flagged amb={amb_f} at r_cut={rc:.15e}, got {:?}",
+                res_t.status
+            );
+        }
+        if matches!(res_t.status, SolveStatus::NumericalError { .. }) {
+            saw_strict_num_err = true;
+        }
+        if res_t.status == SolveStatus::Solved {
+            assert!(
+                min_r_t >= rc,
+                "strict_radius_cut=true returned SOLVED with min_r={min_r_t:.15e} < r_cut={rc:.15e}"
+            );
+        }
+    }
+    assert!(
+        saw_ambig_default && saw_strict_num_err,
+        "Part A r8 scan around r0={r0:.15e} must observe both default ambiguous flags ({saw_ambig_default}) and strict fail-closed NumericalError ({saw_strict_num_err})"
+    );
+
+    // Part B: Fine ULP scan around a true region boundary `r*` on a coupled 2D box-constrained QP.
+    let raw_ulp = MpqpRaw {
+        n: 2,
+        m: 6,
+        p: 2,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![2.0, 0.7, 0.7, 1.5],
+        f: vec![0.1, -0.2],
+        f_th: vec![1.0, 0.3, -0.4, 1.1],
+        a: vec![
+            1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0, 1.0, 1.0, -1.0, 0.6,
+        ],
+        b: vec![1.0, 1.0, 1.0, 1.0, 1.2, 0.9],
+        b_th: vec![0.0; 12],
+        thmin: vec![-3.0, -3.0],
+        thmax: vec![3.0, 3.0],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+    let sol_u0 = solve_with_settings(&raw_ulp, &SolveSettings::default());
+    assert_eq!(sol_u0.status, SolveStatus::Solved);
+    let r_star = sol_u0
+        .cheb_radii_norm
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    assert!(r_star > 1e-4 && r_star.is_finite());
+
+    // Binary search the exact `strict=true` boundary around `r_star` to hit the ULP straddle band.
+    let mut lo = r_star * 0.5;
+    let mut hi = r_star * 2.0;
+    let mut hit_strict_err_b = false;
+    let n_full = sol_u0.n_regions;
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        let s = SolveSettings {
+            min_norm_radius: mid,
+            strict_radius_cut: true,
+            ..SolveSettings::default()
+        };
+        let sol = solve_with_settings(&raw_ulp, &s);
+        match sol.status {
+            SolveStatus::NumericalError { .. } => {
+                hit_strict_err_b = true;
+                break;
+            }
+            SolveStatus::Solved => {
+                let min_r = sol
+                    .cheb_radii_norm
+                    .iter()
+                    .copied()
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    min_r >= mid,
+                    "strict=true returned SOLVED with min_r={min_r:.15e} < r_cut={mid:.15e}"
+                );
+                if sol.n_regions == n_full {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            other => panic!("unexpected status in ULP scan: {other:?}"),
+        }
+    }
+    assert!(
+        hit_strict_err_b,
+        "Part B fine ULP binary search around r_star={r_star:.15e} MUST hit strict_radius_cut NumericalError"
+    );
+}
+
+#[test]
+fn test_v101_max_mem_adaptive_threads_and_tight_decomp() {
+    use crate::domain_decomp::{compute_effective_decomp_threads, compute_leaf_mem_cap};
+    use crate::sinks::{CountOnlySink, LipschitzSink};
+    use crate::solve_with_sink;
+    use empqp_core::types::{MpqpRaw, ResourceLimits, SolveSettings, SolveStatus};
+
+    // 1) Unit check of adaptive thread selection:
+    //    - Tight budgets (`512 KiB`, `1 MiB`) scale 8 threads down cleanly so fixed workspace
+    //      stays `<= 50%` of `leaf_mem_cap`.
+    //    - Large budgets (`64 MiB`, `145 GiB`) keep requested threads & 75%/80% cap intact.
+    let per_worker = 250 * 1024;
+    let precomp = 16 * 1024;
+    assert_eq!(
+        compute_effective_decomp_threads(8, Some(512 * 1024), true, 40, precomp, per_worker),
+        1
+    );
+    assert_eq!(
+        compute_effective_decomp_threads(8, Some(1024 * 1024), true, 40, precomp, per_worker),
+        1
+    );
+    assert_eq!(
+        compute_effective_decomp_threads(8, Some(64 * 1024 * 1024), true, 40, precomp, per_worker),
+        8
+    );
+    assert_eq!(
+        compute_effective_decomp_threads(
+            32,
+            Some(145usize * 1024 * 1024 * 1024),
+            true,
+            400,
+            precomp,
+            1024 * 1024
+        ),
+        32
+    );
+    assert_eq!(
+        compute_leaf_mem_cap(1000 * 1024 * 1024, true, 8, 256),
+        800 * 1024 * 1024
+    );
+    assert_eq!(
+        compute_leaf_mem_cap(1000 * 1024 * 1024, true, 8, 300),
+        750 * 1024 * 1024
+    );
+
+    // 2) End-to-end tight `max_memory_bytes` consistency across `threads = 1, 2, 4, 8`
+    //    in both `LipschitzSink` and `CountOnlySink`.
+    let (n, p) = (6usize, 3usize);
+    let mut h = vec![0.0; n * n];
+    for i in 0..n {
+        h[i * n + i] = 2.0 + 0.3 * (i as f64);
+        if i + 1 < n {
+            h[i * n + (i + 1)] = 0.4;
+            h[(i + 1) * n + i] = 0.4;
+        }
+    }
+    let mut f_th = vec![0.0; n * p];
+    for i in 0..n {
+        for j in 0..p {
+            f_th[i * p + j] = ((i + 1) as f64 * 0.7 - (j + 1) as f64 * 0.45).sin() * 1.8;
+        }
+    }
+    let m = 2 * n + 4;
+    let mut a = vec![0.0; m * n];
+    for i in 0..n {
+        a[i * n + i] = 1.0;
+        a[(n + i) * n + i] = -1.0;
+    }
+    // 4 coupled oblique inequalities to produce rich multi-region geometry
+    let extra_rows: [[f64; 6]; 4] = [
+        [1.0, 0.5, -0.3, 0.4, 0.2, -0.1],
+        [-0.4, 1.0, 0.6, -0.2, 0.5, 0.3],
+        [0.3, -0.5, 1.0, 0.7, -0.4, 0.2],
+        [0.2, 0.3, -0.4, 1.0, 0.6, -0.5],
+    ];
+    for (r, row) in extra_rows.iter().enumerate() {
+        a[(2 * n + r) * n..(2 * n + r + 1) * n].copy_from_slice(row);
+    }
+    let raw = MpqpRaw {
+        n,
+        m,
+        p,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h,
+        f: vec![0.05; n],
+        f_th,
+        a,
+        b: vec![1.0; m],
+        b_th: vec![0.0; m * p],
+        thmin: vec![-2.5; p],
+        thmax: vec![2.5; p],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+
+    let mut ref_lip = LipschitzSink::new(n, p);
+    let (st_ref, _, _) = solve_with_sink(&raw, &SolveSettings::default(), &mut ref_lip);
+    assert_eq!(st_ref, SolveStatus::Solved);
+    assert!(
+        ref_lip.n_regions >= 50,
+        "expected rich partition, got {}",
+        ref_lip.n_regions
+    );
+
+    for &mem_cap in &[512 * 1024usize, 1024 * 1024] {
+        for &threads in &[1usize, 2, 4, 8] {
+            let s = SolveSettings {
+                threads,
+                limits: ResourceLimits {
+                    max_memory_bytes: Some(mem_cap),
+                    ..ResourceLimits::default()
+                },
+                ..SolveSettings::default()
+            };
+
+            let mut lip = LipschitzSink::new(n, p);
+            let (st_l, _, _) = solve_with_sink(&raw, &s, &mut lip);
+            assert_eq!(
+                st_l,
+                SolveStatus::Solved,
+                "LipschitzSink max_mem={mem_cap} threads={threads} failed: {st_l:?}"
+            );
+            assert_eq!(lip.n_regions, ref_lip.n_regions);
+            assert!(
+                (lip.max_spectral_norm - ref_lip.max_spectral_norm).abs()
+                    <= 1e-10 * (1.0 + ref_lip.max_spectral_norm),
+                "max_L2 mismatch at max_mem={mem_cap} threads={threads}: {} vs {}",
+                lip.max_spectral_norm,
+                ref_lip.max_spectral_norm
+            );
+
+            let mut cnt = CountOnlySink::default();
+            let (st_c, _, _) = solve_with_sink(&raw, &s, &mut cnt);
+            assert_eq!(
+                st_c,
+                SolveStatus::Solved,
+                "CountOnlySink max_mem={mem_cap} threads={threads} failed: {st_c:?}"
+            );
+            assert_eq!(cnt.n_regions, ref_lip.n_regions);
+        }
+    }
+}
+
+#[test]
+fn test_v101_illcond_rotated_hessian_1e12_1e14_no_overlap() {
+    use crate::solve_with_settings;
+    use empqp_core::types::{MpqpRaw, SolveSettings, SolveStatus};
+    use empqp_verify::{verify_solution_with_config, VerifyConfig, VerifyStatus};
+
+    for &kappa in &[1e12_f64, 1e14_f64] {
+        let ang = 0.7_f64;
+        let (c, s) = (ang.cos(), ang.sin());
+        let h00 = c * c + kappa * s * s;
+        let h01 = (1.0 - kappa) * c * s;
+        let h11 = s * s + kappa * c * c;
+        let sk = kappa.sqrt();
+        let raw = MpqpRaw {
+            n: 2,
+            m: 4,
+            p: 2,
+            k_th: 0,
+            n_eq: 0,
+            flags: 0,
+            h: vec![h00, h01, h01, h11],
+            f: vec![0.0, 0.0],
+            f_th: vec![c, -s * sk, s, c * sk],
+            a: vec![1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0],
+            b: vec![1.0; 4],
+            b_th: vec![0.0; 8],
+            thmin: vec![-2.0, -2.0],
+            thmax: vec![2.0, 2.0],
+            ath: Vec::new(),
+            bth: Vec::new(),
+            eq: Vec::new(),
+            meta_json: String::new(),
+        };
+        for &threads in &[1usize, 4] {
+            let settings = SolveSettings {
+                threads,
+                ..SolveSettings::default()
+            };
+            let sol = solve_with_settings(&raw, &settings);
+            assert_eq!(
+                sol.status,
+                SolveStatus::Solved,
+                "H_cond={kappa:.0e} threads={threads} failed: {:?}",
+                sol.status
+            );
+            assert_eq!(sol.n_regions, 3);
+            assert!(
+                sol.diagnostics.max_kkt_residual <= 1e-9,
+                "H_cond={kappa:.0e} kkt={:.3e}",
+                sol.diagnostics.max_kkt_residual
+            );
+            let rep = verify_solution_with_config(&raw, &sol, &VerifyConfig::default());
+            assert_eq!(
+                rep.status,
+                VerifyStatus::Pass,
+                "H_cond={kappa:.0e} threads={threads} failed verify: {:?}",
+                rep.fail_reasons
+            );
+        }
+    }
+}
+
+#[test]
+fn test_v101_shifted_narrow_param_box_quantization_guard() {
+    use crate::solve_with_settings;
+    use empqp_core::types::{MpqpRaw, SolveSettings, SolveStatus};
+    use empqp_verify::{verify_solution_with_config, VerifyConfig, VerifyStatus};
+
+    // 1) Extreme shifted narrow box `[1e6, 1e6 + 1e-6]` (`shift_ratio = 2e12`) with interior
+    //    cuts that cannot survive IEEE-754 `f64` original-coordinate export: MUST fail closed
+    //    across 1T, MT, and domain_decomp (NEVER return `Solved` with `HrepMismatch`).
+    let raw_bad = MpqpRaw {
+        n: 2,
+        m: 4,
+        p: 2,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![1.0, 0.0, 0.0, 1.0],
+        f: vec![-1e6, -1e6],
+        f_th: vec![1.0, 0.0, 0.0, 1.0],
+        a: vec![1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0],
+        b: vec![1e-6; 4],
+        b_th: vec![0.0; 8],
+        thmin: vec![1e6, 1e6],
+        thmax: vec![1e6 + 1e-6, 1e6 + 1e-6],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+    for &(threads, decomp_budget) in &[(1usize, 0usize), (4, 0), (1, 2)] {
+        let s = SolveSettings {
+            threads,
+            decomp_budget,
+            ..SolveSettings::default()
+        };
+        let sol = solve_with_settings(&raw_bad, &s);
+        assert!(
+            matches!(
+                sol.status,
+                SolveStatus::NumericalError { ref reason } if reason.contains("shift quantization")
+            ),
+            "shifted narrow box (threads={threads}, budget={decomp_budget}) must fail closed, got {:?}",
+            sol.status
+        );
+    }
+
+    // 2) Control A: Unconstrained `[1e6, 1e6 + 1e-6]` (only exact box facets, zero quantization
+    //    error) MUST still solve & pass `empqp-verify`.
+    let raw_uncon = MpqpRaw {
+        b: vec![1.0; 4],
+        ..raw_bad.clone()
+    };
+    let sol_u = solve_with_settings(&raw_uncon, &SolveSettings::default());
+    assert_eq!(sol_u.status, SolveStatus::Solved);
+    assert_eq!(sol_u.n_regions, 1);
+    let rep_u = verify_solution_with_config(&raw_uncon, &sol_u, &VerifyConfig::default());
+    assert_eq!(rep_u.status, VerifyStatus::Pass, "{:?}", rep_u.fail_reasons);
+
+    // 3) Control B: Moderately shifted `[100, 101]` with active cuts MUST solve & pass `verify`.
+    let raw_mod = MpqpRaw {
+        f: vec![-100.5, -100.5],
+        b: vec![0.3; 4],
+        thmin: vec![100.0, 100.0],
+        thmax: vec![101.0, 101.0],
+        ..raw_bad.clone()
+    };
+    let sol_m = solve_with_settings(&raw_mod, &SolveSettings::default());
+    assert_eq!(sol_m.status, SolveStatus::Solved);
+    assert!(sol_m.n_regions > 1);
+    let rep_m = verify_solution_with_config(&raw_mod, &sol_m, &VerifyConfig::default());
+    assert_eq!(rep_m.status, VerifyStatus::Pass, "{:?}", rep_m.fail_reasons);
+
+    // 4) Control C: High shift ratio (`[1e6, 1e6 + 1e-1]`, `shift_ratio = 2e7 > 1e7`) where
+    //    `f64` round-trip shift (`~2e-9`) is well within tolerance MUST solve & pass `verify`.
+    let raw_hi_ok = MpqpRaw {
+        f: vec![-1e6 - 0.05, -1e6 - 0.05],
+        b: vec![0.03; 4],
+        thmin: vec![1e6, 1e6],
+        thmax: vec![1e6 + 0.1, 1e6 + 0.1],
+        ..raw_bad
+    };
+    let sol_h = solve_with_settings(&raw_hi_ok, &SolveSettings::default());
+    assert_eq!(sol_h.status, SolveStatus::Solved);
+    assert!(sol_h.n_regions > 1);
+    let rep_h = verify_solution_with_config(&raw_hi_ok, &sol_h, &VerifyConfig::default());
+    assert_eq!(rep_h.status, VerifyStatus::Pass, "{:?}", rep_h.fail_reasons);
+}
+
+#[test]
+fn test_v101_r2_scaled_contradictory_equalities_infeasible() {
+    use crate::sinks::{BoundaryOnlySink, CountOnlySink, FullExplicitSink, LipschitzSink};
+    use crate::{solve_with_settings, solve_with_sink};
+    use empqp_core::types::{MpqpRaw, OutputOptions, SolveSettings, SolveStatus};
+    use empqp_verify::{verify_solution_with_config, VerifyConfig, VerifyStatus};
+
+    // 1) Exact repro (`repro_scaled_infeasible.py`) across extreme scales and all 4 sinks:
+    //    `scale * z = 0` AND `scale * z = scale` (`z = 0` AND `z = 1` -> strictly Infeasible!).
+    for &scale in &[1.0_f64, 1e-12, 1e-24, 1e12, 1e24] {
+        let raw = MpqpRaw {
+            n: 1,
+            m: 2,
+            p: 1,
+            k_th: 0,
+            n_eq: 2,
+            flags: 0,
+            h: vec![1.0],
+            f: vec![0.0],
+            f_th: vec![-1.0],
+            a: vec![scale, scale],
+            b: vec![0.0, scale],
+            b_th: vec![0.0, 0.0],
+            thmin: vec![-1.0],
+            thmax: vec![1.0],
+            ath: Vec::new(),
+            bth: Vec::new(),
+            eq: vec![0, 1],
+            meta_json: String::new(),
+        };
+        let s = SolveSettings::default();
+        let mut full = FullExplicitSink::new(1, 2, 1, true, None);
+        let (st_f, _, _) = solve_with_sink(&raw, &s, &mut full);
+        assert_eq!(st_f, SolveStatus::Infeasible, "Full scale={scale:.1e}");
+
+        let mut bnd = BoundaryOnlySink::new(1, None);
+        let (st_b, _, _) = solve_with_sink(&raw, &s, &mut bnd);
+        assert_eq!(st_b, SolveStatus::Infeasible, "Boundary scale={scale:.1e}");
+
+        let mut cnt = CountOnlySink::default();
+        let (st_c, _, _) = solve_with_sink(&raw, &s, &mut cnt);
+        assert_eq!(st_c, SolveStatus::Infeasible, "Count scale={scale:.1e}");
+
+        let mut lip = LipschitzSink::new(1, 1);
+        let (st_l, _, _) = solve_with_sink(&raw, &s, &mut lip);
+        assert_eq!(st_l, SolveStatus::Infeasible, "Lipschitz scale={scale:.1e}");
+    }
+
+    // 2) Zero-`A` tiny RHS equality `0 * z = 1e-12` MUST also return Infeasible.
+    let raw_zero_a = MpqpRaw {
+        n: 1,
+        m: 1,
+        p: 1,
+        k_th: 0,
+        n_eq: 1,
+        flags: 0,
+        h: vec![1.0],
+        f: vec![0.0],
+        f_th: vec![-1.0],
+        a: vec![0.0],
+        b: vec![1e-12],
+        b_th: vec![0.0],
+        thmin: vec![-1.0],
+        thmax: vec![1.0],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: vec![0],
+        meta_json: String::new(),
+    };
+    assert_eq!(
+        solve_with_settings(&raw_zero_a, &SolveSettings::default()).status,
+        SolveStatus::Infeasible
+    );
+
+    // 3) Consistent `1e-12`-scaled & `1e+12`-scaled equalities (`scale * z = scale` -> `z = 1.0`)
+    //    MUST still solve & pass `empqp-verify` (including `compute_duals = true`).
+    for &scale in &[1e-12_f64, 1e12_f64] {
+        let raw_ok = MpqpRaw {
+            n: 2,
+            m: 3,
+            p: 1,
+            k_th: 0,
+            n_eq: 1,
+            flags: 0,
+            h: vec![1.0, 0.0, 0.0, 1.0],
+            f: vec![0.0, 0.0],
+            f_th: vec![0.0, -1.0],
+            a: vec![scale, 0.0, 0.0, 1.0, 0.0, -1.0],
+            b: vec![scale, 0.5, 0.5],
+            b_th: vec![0.0, 0.0, 0.0],
+            thmin: vec![-1.0],
+            thmax: vec![1.0],
+            ath: Vec::new(),
+            bth: Vec::new(),
+            eq: vec![0],
+            meta_json: String::new(),
+        };
+        let s = SolveSettings {
+            output: OutputOptions {
+                compute_duals: true,
+                ..OutputOptions::default()
+            },
+            ..SolveSettings::default()
+        };
+        let sol = solve_with_settings(&raw_ok, &s);
+        assert_eq!(
+            sol.status,
+            SolveStatus::Solved,
+            "consistent scale={scale:.1e}"
+        );
+        let rep = verify_solution_with_config(&raw_ok, &sol, &VerifyConfig::default());
+        assert_eq!(
+            rep.status,
+            VerifyStatus::Pass,
+            "consistent scale={scale:.1e} verify failed: {:?}",
+            rep.fail_reasons
+        );
+    }
+}
+
+#[test]
+fn test_v101_r2_lipschitz_witness_preserved_on_mem_limit_separable_and_coupled() {
+    use crate::sinks::LipschitzSink;
+    use crate::solve_with_sink;
+    use empqp_core::types::{MpqpRaw, ResourceLimits, SolveSettings, SolveStatus};
+
+    // 1) Exact `repro_missing_witness.py`: 3-block separable `H=I_3, F=-I_3, A=[I;-I], b=1`
+    //    under `threads=1, max_mem_bytes=2048, decomp_budget=1, LIPSCHITZ`.
+    let raw = MpqpRaw {
+        n: 3,
+        m: 6,
+        p: 3,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        f: vec![0.0; 3],
+        f_th: vec![-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0],
+        a: vec![
+            1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0,
+            -1.0,
+        ],
+        b: vec![1.0; 6],
+        b_th: vec![0.0; 18],
+        thmin: vec![-2.0; 3],
+        thmax: vec![2.0; 3],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+    let s = SolveSettings {
+        threads: 1,
+        decomp_budget: 1,
+        limits: ResourceLimits {
+            max_memory_bytes: Some(2048),
+            ..ResourceLimits::default()
+        },
+        ..SolveSettings::default()
+    };
+    let mut lip = LipschitzSink::new(3, 3);
+    let (st, _, _) = solve_with_sink(&raw, &s, &mut lip);
+    assert_eq!(st, SolveStatus::MemoryLimitReached);
+    assert!(
+        (lip.max_spectral_norm - 1.0).abs() <= 1e-12,
+        "expected observed L2=1.0, got {}",
+        lip.max_spectral_norm
+    );
+    assert_eq!(
+        lip.worst_cheb_center_orig.len(),
+        3,
+        "observed nonzero Lipschitz norm must preserve full-dim witness center!"
+    );
+    for (j, &v) in lip.worst_cheb_center_orig.iter().enumerate() {
+        assert!(
+            v.is_finite() && (-2.0..=2.0).contains(&v),
+            "witness coord {j}={v} out of domain [-2, 2]"
+        );
+    }
+
+    // 2) Non-trivially shifted 2-block separable QP where block 1's origin `theta_1 = 0` is
+    //    infeasible (requires online seed discovery `theta_1 >= 1.5`)!
+    let raw_shift = MpqpRaw {
+        n: 2,
+        m: 4,
+        p: 2,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h: vec![1.0, 0.0, 0.0, 1.0],
+        f: vec![0.0, 0.0],
+        f_th: vec![-1.0, 0.0, 0.0, -1.0],
+        // Block 0: |z_0| <= 1; Block 1: z_1 <= -1 + theta_1 and -z_1 <= -0.5 => feasible iff theta_1 >= 1.5
+        a: vec![1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0],
+        b: vec![1.0, 1.0, -1.0, -0.5],
+        b_th: vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        thmin: vec![-2.0, -2.0],
+        thmax: vec![2.0, 2.0],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+    let mut lip2 = LipschitzSink::new(2, 2);
+    let (st2, _, _) = solve_with_sink(&raw_shift, &s, &mut lip2);
+    assert_eq!(st2, SolveStatus::MemoryLimitReached);
+    assert!(lip2.max_spectral_norm > 0.0);
+    assert_eq!(lip2.worst_cheb_center_orig.len(), 2);
+    assert!(
+        lip2.worst_cheb_center_orig[1] >= 1.5 - 1e-6,
+        "block 1 witness coord must lie in feasible half-space theta_1 >= 1.5, got {:?}",
+        lip2.worst_cheb_center_orig
+    );
+
+    // 3) Verify `LipschitzSink::min_radius_norm` is tracked on non-separable monolithic `on_region`.
+    let raw_coupled = MpqpRaw {
+        h: vec![2.0, 0.5, 0.5, 2.0],
+        ..raw_shift
+    };
+    let mut lip_full = LipschitzSink::new(2, 2);
+    let (st3, _, _) = solve_with_sink(&raw_coupled, &SolveSettings::default(), &mut lip_full);
+    assert_eq!(st3, SolveStatus::Solved);
+    assert!(lip_full.min_radius_norm.is_finite() && lip_full.min_radius_norm > 0.0);
+}
+
+#[test]
+fn test_v101_r2_canonical_tier2_bit_exact_determinism_across_coarse_history() {
+    use crate::kkt::{evaluate_canonical_full_domain, KktEvalResult, KktWorkspace};
+    use crate::prof::PhaseProfiler;
+    use crate::sinks::CountOnlySink;
+    use crate::solve_with_sink;
+    use empqp_core::problem::NormalizedProblem;
+    use empqp_core::types::{ActiveSetKey, MpqpRaw, SolveSettings, SolveStatus};
+
+    // Build a coupled QP with `m_ineq = 88 >= 64` (exercising both Tier-2 coarse screen & lazy
+    // Stage-B paths!) and moderately ill-conditioned `H` (`cond_h = 2e9 > 1e8`, forcing Tier-2).
+    let (n, p) = (4usize, 3usize);
+    let mut h = vec![0.0; n * n];
+    h[0] = 1.0;
+    h[5] = 1e3;
+    h[10] = 1e6;
+    h[15] = 2e9;
+    // Rotate slightly in (0, 3) plane so `H` is dense ill-conditioned SPD (`cond_h ~ 2e9`).
+    let ang = 0.25_f64;
+    let (c, s) = (ang.cos(), ang.sin());
+    let (d0, d3) = (1.0_f64, 2e9_f64);
+    h[0] = c * c * d0 + s * s * d3;
+    h[3] = c * s * (d3 - d0);
+    h[12] = h[3];
+    h[15] = s * s * d0 + c * c * d3;
+
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    let mut b_th = Vec::new();
+    // 8 box bounds on z
+    for i in 0..n {
+        for sgn in [1.0_f64, -1.0] {
+            for j in 0..n {
+                a.push(if i == j { sgn } else { 0.0 });
+            }
+            b.push(1.0);
+            b_th.extend_from_slice(&[0.0; 3]);
+        }
+    }
+    // 80 extra tilted inequalities (total m = 88 >= 64)
+    for k in 0..80usize {
+        let t = (k as f64 + 1.0) * 0.17;
+        let row = [t.sin(), (1.3 * t).cos(), (0.7 * t).sin(), (0.5 * t).cos()];
+        let nrm = row.iter().map(|v| v * v).sum::<f64>().sqrt();
+        for &v in &row {
+            a.push(v / nrm);
+        }
+        b.push(0.25 + 0.02 * ((k % 7) as f64));
+        b_th.extend_from_slice(&[0.25 * (t * 0.3).cos(), 0.25 * (t * 0.5).sin(), 0.15]);
+    }
+    let m = b.len();
+    let raw = MpqpRaw {
+        n,
+        m,
+        p,
+        k_th: 0,
+        n_eq: 0,
+        flags: 0,
+        h,
+        f: vec![0.0; n],
+        f_th: vec![
+            5.0, 1.5, -2.0, -2.0, 120.0, 30.0, 30.0, -20.0, 2500.0, 5e5, -8e5, 9e5,
+        ],
+        a,
+        b,
+        b_th,
+        thmin: vec![-1.0; p],
+        thmax: vec![1.0; p],
+        ath: Vec::new(),
+        bth: Vec::new(),
+        eq: Vec::new(),
+        meta_json: String::new(),
+    };
+    let prob = NormalizedProblem::from_raw(&raw).expect("valid ill-cond m=88 problem");
+    let key = ActiveSetKey::from_indices(prob.m_ineq, &[0, 2]);
+    let mut prof = PhaseProfiler::new();
+
+    // Call 1: fresh workspace (`coarse_attempts = 0`).
+    let mut ws1 = KktWorkspace::new(&prob);
+    let r1 = evaluate_canonical_full_domain(&prob, &key, 1e-7, &mut ws1, &mut prof);
+
+    // Call 2: polluted workspace with tripped coarse-screen circuit breaker (`coarse_attempts = 100`).
+    let mut ws2 = KktWorkspace::new(&prob);
+    ws2.tier2.coarse_attempts = 100;
+    ws2.tier2.coarse_hits = 0;
+    ws2.tier2.coarse_skips = 7;
+    let r2 = evaluate_canonical_full_domain(&prob, &key, 1e-7, &mut ws2, &mut prof);
+
+    match (r1, r2) {
+        (
+            KktEvalResult::Evaluated {
+                sys: s1, cheb: c1, ..
+            },
+            KktEvalResult::Evaluated {
+                sys: s2, cheb: c2, ..
+            },
+        ) => {
+            assert!(
+                s1.used_qr_protection && s2.used_qr_protection,
+                "test must exercise Tier-2 canonical path"
+            );
+            assert_eq!(c1.status, c2.status);
+            assert_eq!(c1.radius.to_bits(), c2.radius.to_bits());
+            assert_eq!(c1.center.len(), c2.center.len());
+            for (a_v, b_v) in c1.center.iter().zip(c2.center.iter()) {
+                assert_eq!(
+                    a_v.to_bits(),
+                    b_v.to_bits(),
+                    "canonical full-domain center MUST be bit-exact regardless of coarse_attempts history"
+                );
+            }
+        }
+        (a, b) => panic!("expected matching Evaluated results, got {a:?} vs {b:?}"),
+    }
+
+    // Also verify `domain_decomp` COUNT_ONLY parity across 1T & 4T with small budget splits.
+    let mut ref_cnt = CountOnlySink::default();
+    let (st_ref, _, _) = solve_with_sink(&raw, &SolveSettings::default(), &mut ref_cnt);
+    assert_eq!(st_ref, SolveStatus::Solved);
+    assert!(ref_cnt.n_regions >= 10);
+    for &(threads, budget) in &[(1usize, 8usize), (4, 8), (4, 16)] {
+        let mut cnt = CountOnlySink::default();
+        let s = SolveSettings {
+            threads,
+            decomp_budget: budget,
+            ..SolveSettings::default()
+        };
+        let (st, _, _) = solve_with_sink(&raw, &s, &mut cnt);
+        assert_eq!(st, SolveStatus::Solved);
+        assert_eq!(
+            cnt.n_regions, ref_cnt.n_regions,
+            "domain_decomp COUNT_ONLY parity mismatch at threads={threads} budget={budget}"
+        );
+    }
+}

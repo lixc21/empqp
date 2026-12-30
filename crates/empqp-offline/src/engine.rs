@@ -38,7 +38,7 @@ use crate::graph::{ExplorationCtx, OnlineRef};
 use crate::kkt::overflow_safe_l2;
 use crate::presolve::{
     detect_independent_blocks_view, detect_primal_equilibration_view, detect_unused_params_view,
-    presolve_bigm_box_fast, presolve_certified_bigm_with_deadline,
+    equilibrate_equality_rows_view, presolve_bigm_box_fast, presolve_certified_bigm_with_deadline,
     presolve_dedup_identical_ineq_with_aliases, solve_block_decomposed, solve_primal_equilibrated,
     solve_unused_param_reduced,
 };
@@ -240,6 +240,14 @@ pub(crate) fn solve_with_sink_inner(
             .ok()
             .and_then(|d| t0.checked_add(d))
     });
+
+    // Exact power-of-2 row equilibration for extreme-scaled equality constraints (`raw.eq`)
+    // so downstream dependent-equality consistency checks are scale-invariant (e.g. `1e-12` or `1e+12`).
+    let eq_scaled_raw = equilibrate_equality_rows_view(raw);
+    let raw = match eq_scaled_raw.as_ref() {
+        Some(r) => r.as_view(),
+        None => raw,
+    };
 
     if let Some(used_cols) = detect_unused_params_view(raw) {
         return solve_unused_param_reduced(raw, &used_cols, settings, sink, t0);
@@ -465,15 +473,16 @@ pub(crate) fn solve_with_sink_inner(
     // Density-adaptive cooperative coarse-leaf domain decomposition:
     // - Explicit `--decomp-budget > 0`: run domain decomposition on any `RegionSink` (except
     //   non-`Z_2` higher-order symmetry groups, which safely fall back to monolithic).
-    // - Auto (`--decomp-budget == 0`): active ONLY when `--max-mem > 0 && sink.is_count_only()`;
-    //   unbounded `--sink count` and materializing sinks run zero-overhead monolithic `1T -> MT`.
+    // - Auto (`--decomp-budget == 0`): active when `--max-mem > 0 && (sink.is_count_only() || sink.is_lipschitz_only())`;
+    //   unbounded streaming sinks and materializing sinks run zero-overhead monolithic `1T -> MT`.
     let z2_flip_dim = sym_group
         .as_ref()
         .and_then(crate::domain_decomp::find_z2_axis_flip_dim);
     let decomp_sym_ok = sym_group.is_none() || z2_flip_dim.is_some();
     let use_decomp = decomp_sym_ok
         && (settings.decomp_budget > 0
-            || (settings.limits.max_memory_bytes.is_some_and(|m| m > 0) && sink.is_count_only()));
+            || (settings.limits.max_memory_bytes.is_some_and(|m| m > 0)
+                && (sink.is_count_only() || sink.is_lipschitz_only())));
     if use_decomp {
         let prep_s = t0.elapsed().as_secs_f64();
         let fast_globally_feas = prob.class == ProblemClass::StrictConvexQp
@@ -531,6 +540,7 @@ pub(crate) fn solve_with_sink_inner(
                 z2_pair,
                 &dedup_aliases,
                 r_cut,
+                settings.strict_radius_cut,
                 settings.output.compute_primal_laws,
                 &settings.limits,
                 deadline,
@@ -570,6 +580,7 @@ pub(crate) fn solve_with_sink_inner(
         sym_group.as_ref(),
         &dedup_aliases,
     );
+    ctx.kkt_ws.set_strict_radius_cut(settings.strict_radius_cut);
     ctx.kkt_ws.cheb_scratch.set_deadline(ctx.deadline);
     let prep_s = t0.elapsed().as_secs_f64();
 
@@ -587,6 +598,7 @@ pub(crate) fn solve_with_sink_inner(
             Ok(st) if st.is_expandable() => fast_seeded = true,
             Ok(_) => {}
             Err(err_st) => {
+                ctx.diag.n_ambiguous_radius_thin += ctx.kkt_ws.n_ambiguous_radius_thin;
                 let pstats = ctx.prof.stats();
                 return finish_early(err_st, Some(ctx.diag), pstats, prep_s);
             }
@@ -614,6 +626,7 @@ pub(crate) fn solve_with_sink_inner(
         };
         if let Err(st) = seed_initial_frontier(&mut ctx, online_ref, &seed_theta_norm) {
             ctx.diag.n_lp_calls += ctx.kkt_ws.cheb_scratch.n_lp_calls;
+            ctx.diag.n_ambiguous_radius_thin += ctx.kkt_ws.n_ambiguous_radius_thin;
             let pstats = ctx.prof.stats();
             return finish_early(st, Some(ctx.diag), pstats, prep_s);
         }
@@ -649,11 +662,13 @@ pub(crate) fn solve_with_sink_inner(
         }
         Ok(false) => {
             ctx.diag.n_lp_calls += ctx.kkt_ws.cheb_scratch.n_lp_calls;
+            ctx.diag.n_ambiguous_radius_thin += ctx.kkt_ws.n_ambiguous_radius_thin;
             let scratch = ctx.scratch_memory_bytes();
             (Ok(()), ctx.diag, ctx.prof.stats(), scratch)
         }
         Err(st) => {
             ctx.diag.n_lp_calls += ctx.kkt_ws.cheb_scratch.n_lp_calls;
+            ctx.diag.n_ambiguous_radius_thin += ctx.kkt_ws.n_ambiguous_radius_thin;
             let scratch = ctx.scratch_memory_bytes();
             (Err(st), ctx.diag, ctx.prof.stats(), scratch)
         }

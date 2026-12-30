@@ -2900,7 +2900,8 @@ pub(crate) fn audit_region_hrep_and_interior_with_scratch(
 
     let (r_lo, r_hi) = (reg.cheb_lp.r_lower_64, reg.cheb_lp.r_upper_64);
     let r_tol = config.hrep_radius_tol * (1.0 + r_lo.abs());
-    if !dom.free_dims.is_empty() && r_hi < sol.min_norm_radius - 1e-8 {
+    let r_cut_margin = 1e-8_f64.min(0.1 * sol.min_norm_radius);
+    if !dom.free_dims.is_empty() && r_hi < sol.min_norm_radius - r_cut_margin {
         report.hrep_mismatches += 1;
         report.push_reason(
             format!(

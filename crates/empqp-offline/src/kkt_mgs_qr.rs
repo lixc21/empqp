@@ -716,6 +716,7 @@ pub(crate) fn find_matching_licq_circuit(
 
 /// Fast `< 15 ns` check whether `key` contains any previously certified minimal rank-deficient circuit.
 #[inline]
+#[allow(clippy::manual_contains)] // Rust 1.99 false positive on bitmask subset `(cand_bits & c) == c`
 pub(crate) fn is_licq_circuit_superset(
     circuits64: &[u64],
     circuits_compact: &[CompactCircuit],
@@ -754,6 +755,7 @@ pub(crate) fn is_licq_circuit_superset(
 }
 
 #[inline]
+#[allow(clippy::manual_contains)] // Rust 1.99 false positive on bitmask subset `(mask & c) == c`
 pub(crate) fn insert_circuit_mask64(circuits64: &mut Vec<u64>, mask: u64) -> bool {
     let bits = mask.count_ones() as usize;
     if bits == 0 || bits > MAX_LICQ_CIRCUIT_BITS {

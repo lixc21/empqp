@@ -443,9 +443,15 @@ pub fn select_kdop_directions(
     }
 
     let n_pool = pool.len() / p;
+    if n_pool == 0 {
+        // Every facet in the partition is already axis-aligned: extra random unit directions
+        // cannot tighten box bounds, so return the coordinate axes with zero extra LP solves.
+        dirs.truncate(n_axes * p);
+        return (n_axes, dirs);
+    }
     let mut filled = n_axes;
 
-    if n_pool > 0 {
+    {
         // Deduplicate down to at most 4096 well-spread representatives for fast greedy seeding.
         let mut seed_pool: Vec<f64> = Vec::with_capacity(n_pool.min(4096) * p);
         let pool_step = (n_pool / 4096).max(1);

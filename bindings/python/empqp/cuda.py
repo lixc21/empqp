@@ -490,6 +490,13 @@ def _validate_on_miss(on_miss: str) -> str:
     return on_miss
 
 
+def _encode_path(path: str | os.PathLike[str]) -> bytes:
+    raw = os.fsencode(os.fspath(path))
+    if b"\x00" in raw:
+        raise ValueError("path must not contain embedded NUL bytes")
+    return raw
+
+
 def _apply_autograd_miss_policy(
     torch_mod: Any,
     th_det: Any,
@@ -497,7 +504,7 @@ def _apply_autograd_miss_policy(
     fz: Any,
     reg: Any,
     on_miss: str,
-) -> Tuple[Any, Any]:
+) -> Tuple[Any, Any, Any]:
     """Handle OOD / infeasible / non-finite queries explicitly in autograd forward."""
     if th_det.ndim == 1:
         nonfinite = ~torch_mod.isfinite(th_det).all()
@@ -513,27 +520,48 @@ def _apply_autograd_miss_policy(
                 f"eval_torch_differentiable encountered {n_miss} missed / out-of-domain / "
                 f"non-finite query(s) with on_miss='raise'"
             )
-        return z, fz
+        return z, fz, miss_mask
 
+    zero_val = torch_mod.tensor(0.0, dtype=z.dtype, device=z.device)
     if on_miss == "nan":
         nan_val = torch_mod.tensor(float("nan"), dtype=z.dtype, device=z.device)
+        # Keep saved Jacobian finite (0.0) on missed rows so masked-out losses
+        # (grad_z[miss] == 0) never produce 0.0 * NaN = NaN gradient poisoning;
+        # unmasked non-zero grad_z[miss] still propagates NaN in backward().
         if th_det.ndim == 1:
             z = torch_mod.where(miss_mask, nan_val, z)
-            fz = torch_mod.where(miss_mask, nan_val, fz)
+            fz = torch_mod.where(miss_mask, zero_val, fz)
         else:
             z = torch_mod.where(miss_mask.unsqueeze(-1), nan_val, z)
-            fz = torch_mod.where(miss_mask.unsqueeze(-1).unsqueeze(-1), nan_val, fz)
-        return z, fz
+            fz = torch_mod.where(miss_mask.unsqueeze(-1).unsqueeze(-1), zero_val, fz)
+        return z, fz, miss_mask
 
     # on_miss == "zero": explicit opt-in zeroing on miss / non-finite inputs.
-    zero_val = torch_mod.tensor(0.0, dtype=z.dtype, device=z.device)
     if th_det.ndim == 1:
         z = torch_mod.where(miss_mask, zero_val, z)
         fz = torch_mod.where(miss_mask, zero_val, fz)
     else:
         z = torch_mod.where(miss_mask.unsqueeze(-1), zero_val, z)
         fz = torch_mod.where(miss_mask.unsqueeze(-1).unsqueeze(-1), zero_val, fz)
-    return z, fz
+    return z, fz, miss_mask
+
+
+def _apply_autograd_miss_backward(
+    torch_mod: Any,
+    grad_z: Any,
+    grad_th: Any,
+    miss_mask: Any,
+    on_miss: str,
+) -> Any:
+    """Propagate NaN only to missed rows with non-zero upstream gradient."""
+    if on_miss != "nan":
+        return grad_th
+    nan_val = torch_mod.tensor(float("nan"), dtype=grad_th.dtype, device=grad_th.device)
+    if grad_z.ndim == 1:
+        poison = miss_mask & (grad_z != 0).any()
+        return torch_mod.where(poison, nan_val, grad_th)
+    poison = miss_mask & (grad_z != 0).any(dim=-1)
+    return torch_mod.where(poison.unsqueeze(-1), nan_val, grad_th)
 
 
 def _get_autograd_fn(torch_mod: Any) -> Any:
@@ -564,19 +592,23 @@ def _get_autograd_fn(torch_mod: Any) -> Any:
                         return_status=False,
                         record_timing=False,
                     )
-                    z, fz = _apply_autograd_miss_policy(
+                    z, fz, miss_mask = _apply_autograd_miss_policy(
                         torch_mod, th_det, z, fz, reg, on_miss
                     )
-                    ctx.save_for_backward(fz)
+                    ctx.on_miss = on_miss
+                    ctx.save_for_backward(fz, miss_mask)
                     return z
 
                 @staticmethod
                 def backward(ctx: Any, grad_z: Any) -> Tuple[Any, None, None]:
-                    (fz,) = ctx.saved_tensors
+                    fz, miss_mask = ctx.saved_tensors
                     if grad_z.ndim == 1:
                         grad_th = torch_mod.mv(fz.transpose(0, 1), grad_z)
                     else:
                         grad_th = torch_mod.bmm(grad_z.unsqueeze(1), fz).squeeze(1)
+                    grad_th = _apply_autograd_miss_backward(
+                        torch_mod, grad_z, grad_th, miss_mask, ctx.on_miss
+                    )
                     return grad_th, None, None
 
             _AUTOGRAD_FN = _EmpqpCudaFn
@@ -607,19 +639,23 @@ def _get_pareto_autograd_fn(torch_mod: Any) -> Any:
                         return_regions=True,
                         record_timing=False,
                     )
-                    z, fz = _apply_autograd_miss_policy(
+                    z, fz, miss_mask = _apply_autograd_miss_policy(
                         torch_mod, th_det, z, fz, reg, on_miss
                     )
-                    ctx.save_for_backward(fz)
+                    ctx.on_miss = on_miss
+                    ctx.save_for_backward(fz, miss_mask)
                     return z
 
                 @staticmethod
                 def backward(ctx: Any, grad_z: Any) -> Tuple[Any, None, None, None]:
-                    (fz,) = ctx.saved_tensors
+                    fz, miss_mask = ctx.saved_tensors
                     if grad_z.ndim == 1:
                         grad_th = torch_mod.mv(fz.transpose(0, 1), grad_z)
                     else:
                         grad_th = torch_mod.bmm(grad_z.unsqueeze(1), fz).squeeze(1)
+                    grad_th = _apply_autograd_miss_backward(
+                        torch_mod, grad_z, grad_th, miss_mask, ctx.on_miss
+                    )
                     return grad_th, None, None, None
 
             _PARETO_AUTOGRAD_FN = _EmpqpParetoCudaFn
@@ -764,10 +800,11 @@ class CudaExplicitTable:
                     f"tol must be finite and >= 0.0 (or None for default), got {tol!r}"
                 )
 
+        path_b = _encode_path(path)
         lib = _load_cdll(lib_path)
         handle = ctypes.c_void_p(0)
         rc = lib.empqp_cuda_rs_table_from_empqpsol(
-            os.fsencode(os.fspath(path)),
+            path_b,
             int(prec_enum),
             eff_tol,
             dev_id,
@@ -784,25 +821,29 @@ class CudaExplicitTable:
         return cls(handle=handle, lib=lib, meta=meta, device_id=dev_id)
 
     def close(self) -> None:
-        lock = getattr(self, "_lock", None)
+        d = self.__dict__
+        lock = d.get("_lock")
         if lock is not None:
             with lock:
-                handle = getattr(self, "_handle", None)
+                handle = d.get("_handle")
                 self._handle = None
                 if handle is not None and handle.value:
-                    free_fn = getattr(self, "_free_fn", None)
+                    free_fn = d.get("_free_fn")
                     if free_fn is not None:
                         free_fn(handle)
         else:
-            handle = getattr(self, "_handle", None)
+            handle = d.get("_handle")
             self._handle = None
             if handle is not None and handle.value:
-                free_fn = getattr(self, "_free_fn", None)
+                free_fn = d.get("_free_fn")
                 if free_fn is not None:
                     free_fn(handle)
 
     def __del__(self) -> None:
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def __enter__(self) -> "CudaExplicitTable":
         return self
@@ -1071,14 +1112,14 @@ class CudaParetoTable:
         """Build a GPU lookup index from `.empqpsol` (+ optional `.mpqpbin`) and upload to GPU."""
         dev_id = _validate_device_id(device_id)
         n_threads = _validate_threads(threads)
+        sol_b = _encode_path(sol_path)
+        prob_b = _encode_path(prob_path) if prob_path is not None else None
         lib = _load_cdll(lib_path)
         if not hasattr(lib, "empqp_cuda_rs_pareto_from_files"):
             raise RuntimeError(
                 "loaded empqp_cuda shared library does not export CudaParetoTable C ABI"
             )
         handle = ctypes.c_void_p(0)
-        sol_b = os.fsencode(os.fspath(sol_path))
-        prob_b = os.fsencode(os.fspath(prob_path)) if prob_path is not None else None
         rc = lib.empqp_cuda_rs_pareto_from_files(
             sol_b,
             prob_b,
@@ -1138,25 +1179,29 @@ class CudaParetoTable:
             )
 
     def close(self) -> None:
-        lock = getattr(self, "_lock", None)
+        d = self.__dict__
+        lock = d.get("_lock")
         if lock is not None:
             with lock:
-                handle = getattr(self, "_handle", None)
+                handle = d.get("_handle")
                 self._handle = None
                 if handle is not None and handle.value:
-                    free_fn = getattr(self, "_free_fn", None)
+                    free_fn = d.get("_free_fn")
                     if free_fn is not None:
                         free_fn(handle)
         else:
-            handle = getattr(self, "_handle", None)
+            handle = d.get("_handle")
             self._handle = None
             if handle is not None and handle.value:
-                free_fn = getattr(self, "_free_fn", None)
+                free_fn = d.get("_free_fn")
                 if free_fn is not None:
                     free_fn(handle)
 
     def __del__(self) -> None:
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def __enter__(self) -> "CudaParetoTable":
         return self

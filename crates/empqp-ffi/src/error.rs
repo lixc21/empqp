@@ -12,8 +12,12 @@ use std::mem::{align_of, size_of};
 use std::panic::AssertUnwindSafe;
 use std::slice;
 
-/// Packed ABI version (`major << 16 | minor`): `v1.0` (`0x0001_0000`).
-pub const EMPQP_ABI_VERSION: u32 = 0x0001_0000;
+/// Packed ABI version for v1.0 (`major << 16 | minor`): `0x0001_0000`.
+pub const EMPQP_ABI_VERSION_1_0: u32 = 0x0001_0000;
+/// Packed ABI version for v1.1 (`major << 16 | minor`): `0x0001_0001`.
+pub const EMPQP_ABI_VERSION_1_1: u32 = 0x0001_0001;
+/// Current packed ABI version (`v1.1`, `0x0001_0001`).
+pub const EMPQP_ABI_VERSION: u32 = EMPQP_ABI_VERSION_1_1;
 
 /// Operation succeeded.
 pub const EMPQP_OK: i32 = 0;
@@ -72,7 +76,10 @@ where
 {
     clear_last_error();
     match std::panic::catch_unwind(AssertUnwindSafe(f)) {
-        Ok(Ok(())) => EMPQP_OK,
+        Ok(Ok(())) => {
+            clear_last_error();
+            EMPQP_OK
+        }
         Ok(Err((code, msg))) => {
             set_last_error(msg);
             code
@@ -108,7 +115,7 @@ where
     }
 }
 
-/// Return packed ABI version (`0x0001_0000` for v1.0).
+/// Return packed ABI version (`0x0001_0001` for v1.1).
 #[no_mangle]
 pub extern "C" fn empqp_abi_version() -> u32 {
     EMPQP_ABI_VERSION
@@ -323,6 +330,27 @@ pub(crate) fn check_ptrs_disjoint(ptrs: &[(*const u8, usize, &str)]) -> FfiResul
     Ok(())
 }
 
+/// Reject overlap between any `const` input buffer and any mutable output buffer, as well as
+/// pairwise overlap among mutable output buffers (allowing `const` inputs to alias one another).
+pub(crate) fn check_rw_disjoint(
+    inputs: &[(*const u8, usize, &str)],
+    outputs: &[(*const u8, usize, &str)],
+) -> FfiResult<()> {
+    check_ptrs_disjoint(outputs)?;
+    for &(pi, si, ni) in inputs {
+        if pi.is_null() || si == 0 {
+            continue;
+        }
+        for &(po, so, no) in outputs {
+            if po.is_null() || so == 0 {
+                continue;
+            }
+            check_no_overlap(pi, si, po, so, ni, no)?;
+        }
+    }
+    Ok(())
+}
+
 /// Fallibly allocate an empty `Vec<T>` with exact capacity, returning `EMPQP_ERR_OUT_OF_MEMORY`
 /// instead of aborting the host process on allocation failure.
 #[inline]
@@ -375,4 +403,44 @@ pub(crate) unsafe fn cstr_to_str<'a>(ptr: *const c_char, name: &str) -> FfiResul
         return Err(err_arg(format!("`{name}` must not be empty")));
     }
     Ok(s)
+}
+
+/// Write `msg` into a NUL-terminated UTF-8 byte buffer `dst`, replacing interior NUL bytes with
+/// spaces and truncating strictly on a valid UTF-8 character boundary when `msg.len() >= dst.len()`.
+///
+/// Returns the total sanitized byte length (excluding the trailing NUL) before truncation.
+pub(crate) fn write_utf8_cstr_truncated(dst: &mut [u8], msg: &str) -> usize {
+    let sanitized_owned;
+    let clean: &str = if msg.as_bytes().contains(&0) {
+        sanitized_owned = msg.replace('\0', " ");
+        &sanitized_owned
+    } else {
+        msg
+    };
+    let full_len = clean.len();
+    if dst.is_empty() {
+        return full_len;
+    }
+    let max_content = dst.len() - 1;
+    let mut cut = full_len.min(max_content);
+    while cut > 0 && !clean.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    dst[..cut].copy_from_slice(&clean.as_bytes()[..cut]);
+    dst[cut] = 0;
+    full_len
+}
+
+/// Write `msg` into a fixed-size `[c_char; N]` field (zero-filled and NUL-terminated on a valid
+/// UTF-8 character boundary).
+pub(crate) fn write_fixed_c_char_buf<const N: usize>(dst: &mut [c_char; N], msg: &str) {
+    dst.fill(0);
+    if N == 0 || msg.is_empty() {
+        return;
+    }
+    let mut tmp = [0u8; N];
+    let _ = write_utf8_cstr_truncated(&mut tmp, msg);
+    for (d, &b) in dst.iter_mut().zip(tmp.iter()) {
+        *d = b as c_char;
+    }
 }

@@ -785,8 +785,7 @@ fn high_cond_primal_drift_risk(prob: &NormalizedProblem<'_>, res_ub: f64, r_cut:
     prob.cond_h > 1e9
         && prob.cond_h.is_finite()
         && res_ub.is_finite()
-        && res_ub > 1e-11
-        && prob.cond_h * res_ub > 0.1 * r_cut
+        && prob.cond_h * res_ub.max(f64::EPSILON) > 0.1 * r_cut
 }
 
 /// Evaluate original-space KKT residual on the exact exported `(F_z_orig, g_z_orig)` primal law
@@ -3846,7 +3845,7 @@ pub(crate) fn try_certified_tier1_export_bound(
         return None;
     }
 
-    if r_lower_64.is_nan() {
+    if r_lower_64.is_nan() || (ws.strict_radius_cut && r_lower_64 < r_cut) {
         return None;
     }
     let r_b = radius.max(r_lower_64).max(0.0);
@@ -4717,7 +4716,7 @@ pub fn polish_region_for_export(
 #[allow(clippy::too_many_arguments)]
 fn recalibrate_export_ball(
     prob: &NormalizedProblem<'_>,
-    sys: &KktSystem,
+    sys: &mut KktSystem,
     center: &mut CenterVec,
     radius: &mut f64,
     r_lower_64: &mut f64,
@@ -4770,7 +4769,9 @@ fn recalibrate_export_ball(
         *center = cheb_res.center;
         *radius = r_val;
         *r_lower_64 = cheb_res.r_lower_64.min(r_val);
-        *is_lb = !cheb_res.r_upper_64.is_finite()
+        *is_lb = cheb_res.r_lower_64 < r_cut
+            || r_val < r_cut
+            || !cheb_res.r_upper_64.is_finite()
             || (cheb_res.r_upper_64 - r_val) > 5e-7 * (1.0 + r_val.abs())
             || !max_row_err_sys.is_finite()
             || max_row_err_sys > 5e-7 * (1.0 + r_val.abs());
@@ -4797,14 +4798,14 @@ fn recalibrate_export_ball(
         }
         return Ok(Some(PolishExportOutcome::DemoteThin));
     }
-    if r_clamped < r_cut && !force_f64 {
+    if (r_clamped < r_cut || (ws.strict_radius_cut && cheb.r_lower_64 < r_cut)) && !force_f64 {
         cheb = match solve_once(true, ws)? {
             Ok(c) => c,
             Err(out) => return Ok(Some(out)),
         };
         (cur_s_nom, r_clamped) = clamp_to_slack(&cheb);
     }
-    if r_clamped < r_cut {
+    if r_clamped < r_cut || (ws.strict_radius_cut && cheb.r_lower_64 < r_cut) {
         tighten_cheb_r_upper_slices(
             &sys.a_rows,
             &sys.b_rhs,
@@ -4822,6 +4823,16 @@ fn recalibrate_export_ball(
             }
             return Ok(Some(PolishExportOutcome::DemoteThin));
         }
+        if ran_dd && ws.strict_radius_cut {
+            return Err(format!(
+                "Post-DD certified radius interval [r_lo={:.3e}, r_hi={:.3e}] (r_clamped={r_clamped:.3e}) renders r_cut={r_cut:.1e} ambiguous",
+                cheb.r_lower_64, cheb.r_upper_64
+            ));
+        }
+        if r_clamped >= r_cut {
+            commit_ball(cheb, r_clamped, center, radius, r_lower_64, is_lb, r_b);
+            return Ok(None);
+        }
         let mut c_nom =
             solve_chebyshev_ball_lp(&sys.a_rows, &sys.b_rhs, None, sys.q_rows, p_eff, false);
         if c_nom.status == ChebStatus::Optimal {
@@ -4834,8 +4845,13 @@ fn recalibrate_export_ball(
                 &mut c_nom,
             );
         }
-        let nom_bad = c_nom.status != ChebStatus::Optimal || c_nom.r_upper_64 < r_cut;
-        if !nom_bad || (c_nom.status == ChebStatus::Optimal && c_nom.r_upper_64 > 0.0) {
+        let nom_bad = c_nom.status != ChebStatus::Optimal
+            || !c_nom.r_upper_64.is_finite()
+            || c_nom.r_upper_64 < r_cut;
+        if c_nom.status == ChebStatus::Optimal
+            && c_nom.r_upper_64.is_finite()
+            && (!nom_bad || c_nom.r_upper_64 > 0.0)
+        {
             let s_c_nom = min_nominal_slack_on_sys(sys, &c_nom.center);
             if s_c_nom.is_finite() && (!cur_s_nom.is_finite() || s_c_nom > cur_s_nom) {
                 cheb.center = c_nom.center;
@@ -4846,11 +4862,66 @@ fn recalibrate_export_ball(
             if cheb.status == ChebStatus::Optimal && cheb.r_upper_64 > 0.0 {
                 commit_ball(cheb, r_clamped, center, radius, r_lower_64, is_lb, r_b);
             }
-            // Only demote to thin if 106-bit DD has already run and nominal radius is non-positive;
-            // before DD let the caller escalate to 106-bit DD first, and after DD with `r_clamped > 0`
-            // keep-bias and let the full `<= 1e-9` ball KKT certification decide.
-            if ran_dd && !(r_clamped > 0.0) {
-                return Ok(Some(PolishExportOutcome::DemoteThin));
+            // Only demote/prune after 106-bit DD has run; before DD let the caller escalate to
+            // 106-bit DD first. After DD:
+            // - Only certified `ChebStatus::Infeasible` or `Optimal && r_upper_64 < r_cut - 5e-9`
+            //   may demote/prune; `NumericalError` / `AmbiguousConstantRow` (`Failed`) NEVER
+            //   silently prunes (keep-bias if `r_clamped > 0`, else fail closed).
+            // - If `!strict_radius_cut` and `r_clamped > 0` with `nom` not certified `< r_cut - 5e-9`:
+            //   mark `sys.ambiguous_radius_kept = true` and let full `<= 1e-9` ball KKT decide.
+            if ran_dd {
+                let r_cut_keep_lb = r_cut - 5e-9;
+                match c_nom.status {
+                    ChebStatus::Infeasible => {
+                        if !(r_clamped > 0.0) {
+                            if !ws.strict_radius_cut {
+                                ws.n_ambiguous_radius_thin += 1;
+                                return Ok(Some(PolishExportOutcome::Prune));
+                            }
+                            return Ok(Some(PolishExportOutcome::DemoteThin));
+                        }
+                        if !ws.strict_radius_cut {
+                            // Contradiction between LP infeasibility and positive `r_clamped`:
+                            // keep-bias rather than silently pruning a positive-slack point.
+                            sys.ambiguous_radius_kept = true;
+                        }
+                    }
+                    ChebStatus::Optimal if c_nom.r_upper_64.is_finite() => {
+                        if !ws.strict_radius_cut && c_nom.r_upper_64 < r_cut_keep_lb {
+                            ws.n_ambiguous_radius_thin += 1;
+                            return Ok(Some(PolishExportOutcome::Prune));
+                        }
+                        if !(r_clamped > 0.0) {
+                            if !ws.strict_radius_cut {
+                                if c_nom.r_upper_64 <= 0.0 {
+                                    ws.n_ambiguous_radius_thin += 1;
+                                    return Ok(Some(PolishExportOutcome::Prune));
+                                }
+                                return Err(format!(
+                                    "post-DD nominal Chebyshev LP returned non-positive clamped radius with r_hi={:.3e} >= r_cut={r_cut:.1e}",
+                                    c_nom.r_upper_64
+                                ));
+                            }
+                            return Ok(Some(PolishExportOutcome::DemoteThin));
+                        }
+                        if !ws.strict_radius_cut {
+                            sys.ambiguous_radius_kept = true;
+                        }
+                    }
+                    _ => {
+                        // Nominal LP failed (`NumericalError` / `AmbiguousConstantRow` / non-finite):
+                        // keep-bias only if `r_clamped > 0`, otherwise fail closed!
+                        if !(r_clamped > 0.0) {
+                            return Err(format!(
+                                "post-DD nominal Chebyshev LP failed ({:?}) with non-positive clamped radius",
+                                c_nom.status
+                            ));
+                        }
+                        if !ws.strict_radius_cut {
+                            sys.ambiguous_radius_kept = true;
+                        }
+                    }
+                }
             }
             return Ok(None);
         }
@@ -5062,14 +5133,32 @@ impl<'a, 'b, 'raw> PolishBallState<'a, 'b, 'raw> {
     #[inline]
     fn is_rad_ambig(&self) -> bool {
         self.export_ctx.as_ref().is_some_and(|ctx| {
-            is_radius_ambiguous_at_center(
-                self.all_unit,
-                self.sys,
-                ctx.center,
-                *ctx.radius,
-                self.r_b,
-                ctx.r_cut,
-            )
+            (self.ws.strict_radius_cut && *ctx.r_lower_64 < ctx.r_cut)
+                || is_radius_ambiguous_at_center(
+                    self.all_unit,
+                    self.sys,
+                    ctx.center,
+                    *ctx.radius,
+                    self.r_b,
+                    ctx.r_cut,
+                )
+        })
+    }
+
+    #[inline]
+    fn export_radius_needs_dd_recal(&self) -> bool {
+        self.export_ctx.as_ref().is_some_and(|ctx| {
+            *ctx.radius < ctx.r_cut
+                || (self.ws.strict_radius_cut
+                    && (*ctx.r_lower_64 < ctx.r_cut
+                        || is_radius_ambiguous_at_center(
+                            self.all_unit,
+                            self.sys,
+                            ctx.center,
+                            *ctx.radius,
+                            self.r_b,
+                            ctx.r_cut,
+                        )))
         })
     }
 
@@ -5144,7 +5233,9 @@ impl<'a, 'b, 'raw> PolishBallState<'a, 'b, 'raw> {
                 let (s_nom, max_err) =
                     min_slack_and_max_err_on_sys(self.all_unit, self.sys, ctx.center);
                 let tol = 5e-7 * (1.0 + ctx.radius.abs());
-                if !max_err.is_finite()
+                if *ctx.radius < ctx.r_cut
+                    || *ctx.r_lower_64 < ctx.r_cut
+                    || !max_err.is_finite()
                     || max_err > tol
                     || (s_nom.is_finite() && s_nom - *ctx.radius > tol)
                 {
@@ -5205,8 +5296,9 @@ impl<'a, 'b, 'raw> PolishBallState<'a, 'b, 'raw> {
         law_ball_viol: bool,
     ) -> Result<Option<PolishExportOutcome>, String> {
         let s_nom_dd = self.min_slack();
-        if (!(s_nom_dd >= self.r_b) || law_ball_viol)
-            && (law_ball_viol || !self.try_small_rt_clamp(s_nom_dd))
+        let below_rcut = self.export_radius_needs_dd_recal();
+        if (!(s_nom_dd >= self.r_b) || law_ball_viol || below_rcut)
+            && (law_ball_viol || below_rcut || !self.try_small_rt_clamp(s_nom_dd))
         {
             if let Some(early) = self.recal(true, true)? {
                 return Ok(Some(early));
@@ -5530,7 +5622,7 @@ fn polish_tier2_and_dd_core(
             let new_slack = st.min_slack();
             let ctx = st.export_ctx.as_mut().unwrap();
             if new_slack.is_finite()
-                && new_slack >= ctx.r_cut.max(1e-7)
+                && new_slack >= ctx.r_cut
                 && (*ctx.is_radius_lower_bound
                     || (new_slack - old_slack).abs() <= 1e-6 * (1.0 + new_slack.abs()))
             {
@@ -5552,10 +5644,7 @@ fn polish_tier2_and_dd_core(
             }
         }
     } else if st.export_ctx.is_some() {
-        let rad_below = st
-            .export_ctx
-            .as_ref()
-            .is_some_and(|ctx| *ctx.radius < ctx.r_cut);
+        let rad_below = st.export_radius_needs_dd_recal();
         let slack_bad = skip_redundant_tier2_polish && {
             let s_nom_cur = known_s_nom.unwrap_or_else(|| st.min_slack());
             !s_nom_cur.is_finite() || s_nom_cur < st.r_b
@@ -5656,16 +5745,14 @@ fn polish_tier2_and_dd_core(
 
     // 6. Cold 106-bit `Dd` upgrade (up to 2 passes with halfspace-preserving recalibration).
     let mut ran_dd = false;
+    let high_cond_drift = high_cond_primal_drift_risk(prob, max_orig, st.r_cut_eff);
     if k <= n_red
         && max_orig.is_finite()
         && ((max_orig > 1e-9
             && (max_orig < 1e-3 || (non_dual_cert_max.is_finite() && non_dual_cert_max < 1e-3)))
             || final_comp_obj_sc > 1e-9
-            || high_cond_primal_drift_risk(prob, max_orig, st.r_cut_eff)
-            || st
-                .export_ctx
-                .as_ref()
-                .is_some_and(|ctx| *ctx.radius < ctx.r_cut))
+            || high_cond_drift
+            || st.export_radius_needs_dd_recal())
     {
         let max_passes = if st.export_ctx.is_some() { 2 } else { 1 };
         for pass in 0..max_passes {
@@ -5698,7 +5785,8 @@ fn polish_tier2_and_dd_core(
                         && m.non_dual_cert_max <= 1e-9
                 });
                 let law_ball_viol = dd_m.is_some_and(ball_law_viol);
-                if !(st.min_slack() >= st.r_b) || law_ball_viol {
+                let below_rcut = st.export_radius_needs_dd_recal();
+                if !(st.min_slack() >= st.r_b) || law_ball_viol || below_rcut || high_cond_drift {
                     did_recal = true;
                     if let Some(early) =
                         st.recal_dd_preserving_halfspaces(dd_m, &center_snap, dual_only_viol)?
@@ -5745,6 +5833,16 @@ fn polish_tier2_and_dd_core(
         return Err(format!(
             "Critical-region ball KKT residual {max_orig:.3e} exceeds 1e-9 after EFT-IR polish"
         ));
+    }
+    if st.ws.strict_radius_cut {
+        if let Some(ref ctx) = st.export_ctx {
+            if *ctx.radius < ctx.r_cut || *ctx.r_lower_64 < ctx.r_cut {
+                return Err(format!(
+                    "Post-polish certified radius (r={:.3e}, r_lo={:.3e}) renders r_cut={:.1e} ambiguous",
+                    *ctx.radius, *ctx.r_lower_64, ctx.r_cut
+                ));
+            }
+        }
     }
     st.sync_radius_lb_flag();
     Ok(PolishExportOutcome::KeepRegion(max_orig))
@@ -5799,7 +5897,9 @@ pub fn polish_region_for_export_with_slack(
         }
     }
     let all_unit = sys_rows_are_unit(prob);
-    let rad_ambig = if prob.n_red == 0
+    let rad_ambig = if ws.strict_radius_cut && *r_lower_64 < r_cut {
+        true
+    } else if prob.n_red == 0
         || (all_unit
             && *radius >= r_cut
             && known_slack_err.is_some_and(|(s_min, max_err)| {
@@ -5807,7 +5907,8 @@ pub fn polish_region_for_export_with_slack(
                     && max_err.is_finite()
                     && s_min - max_err >= r_cut
                     && max_err <= 1e-4
-            })) {
+            }))
+    {
         false
     } else {
         is_radius_ambiguous_at_center(all_unit, sys, center, *radius, r_b, r_cut)

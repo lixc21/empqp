@@ -482,7 +482,8 @@ fn test_active_set_key_four_tiers() {
 
     assert!(SolveSettings::default().validate().is_ok());
     assert!(SolveSettings::benchmark().validate().is_ok());
-    for &bad in &[-1.0, 0.0, 1e-12, 9.99999e-8, f64::NAN, f64::INFINITY] {
+    assert!(SolveSettings::with_min_radius(1e-10).validate().is_ok());
+    for &bad in &[-1.0, 0.0, 1e-12, 9.99999e-11, f64::NAN, f64::INFINITY] {
         assert_eq!(
             SolveSettings::with_min_radius(bad).validate(),
             Err(SolveStatus::InvalidInput)
@@ -574,9 +575,13 @@ fn test_empqpsol10_roundtrip_and_corruption_rejection() {
     bad_sol.region_flags[0] = 1 << 10;
     assert!(bad_sol.to_empqpsol_bytes().is_err());
 
-    // 6. min_norm_radius < R_MIN rejected
+    // 6. min_norm_radius < R_MIN_FLOOR (1e-10) rejected; 1e-10 accepted
+    let mut ok_small_sol = sol.clone();
+    ok_small_sol.min_norm_radius = 1e-10;
+    assert!(ok_small_sol.to_empqpsol_bytes().is_ok());
+
     let mut bad_sol = sol.clone();
-    bad_sol.min_norm_radius = 1e-8;
+    bad_sol.min_norm_radius = 1e-11;
     assert!(bad_sol.to_empqpsol_bytes().is_err());
 }
 
@@ -1570,9 +1575,9 @@ fn test_empqpsol10_recomputed_crc_corruptions_and_non_solved_roundtrip() {
     reseal_crc(&mut bad);
     assert!(ExplicitSolution::from_empqpsol_bytes(&bad).is_err());
 
-    // 3. min_norm_radius < R_MIN (bytes 52..60) with valid CRC32 -> must fail!
+    // 3. min_norm_radius < R_MIN_FLOOR (bytes 52..60) with valid CRC32 -> must fail!
     let mut bad = valid_bytes.clone();
-    bad[52..60].copy_from_slice(&1e-9_f64.to_le_bytes());
+    bad[52..60].copy_from_slice(&1e-11_f64.to_le_bytes());
     reseal_crc(&mut bad);
     assert!(ExplicitSolution::from_empqpsol_bytes(&bad).is_err());
 

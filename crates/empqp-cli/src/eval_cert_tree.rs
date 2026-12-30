@@ -18,8 +18,8 @@ use empqp_online::index::preprocess::SchurQpCore;
 use crate::eval_exact::{compute_point_scales_and_residuals, solve_nonneg_dual_lp};
 use crate::{
     checked_f64_len, file_id, fmt_f64, has_help_flag, json_escape, load_queries_file_f64, next_arg,
-    parse_usize, resolve_cli_threads, try_vec_filled, try_vec_with_capacity, write_jsonl_line,
-    LatencyStatsNs, SplitMix64, USAGE,
+    normalize_cli_args, parse_usize, resolve_cli_threads, try_vec_filled, try_vec_with_capacity,
+    write_jsonl_line, LatencyStatsNs, SplitMix64, USAGE,
 };
 
 /// Default number of synthetic in-domain queries for `eval-cert-tree` when `--queries-file` is
@@ -77,6 +77,8 @@ fn parse_mem_mb_to_bytes(val: &str, flag: &str) -> Result<usize, String> {
 }
 
 pub(crate) fn parse_eval_cert_tree_args(args: &[String]) -> Result<EvalCertTreeCliArgs, String> {
+    let norm = normalize_cli_args(args);
+    let args = norm.as_slice();
     let defaults = HybridTreeConfig::default();
     let mut prob_path: Option<PathBuf> = None;
     let mut max_iters = defaults.target_max_iters;
@@ -345,6 +347,7 @@ fn verify_cert_tree_batch_kkt(
     let mut h_row = vec![0.0f64; n];
     let mut tight_rows = Vec::with_capacity(m.min(n + 8));
 
+    let mut infeas_oracle: Option<empqp_online::OnlineSolver> = None;
     for q in 0..n_q {
         let th_q = &queries[q * p..(q + 1) * p];
         let z_q = &z_all[q * n..(q + 1) * n];
@@ -355,6 +358,18 @@ fn verify_cert_tree_batch_kkt(
             // Deterministic 106-bit EFT Farkas-certified primal-infeasible query.
             rep.n_infeasible += 1;
             continue;
+        }
+        if !ok && used_fb {
+            // Independently verify uncertified-leaf fallback infeasibility (zero-trust).
+            if infeas_oracle.is_none() {
+                infeas_oracle = empqp_online::OnlineSolver::from_raw(raw).ok();
+            }
+            if let Some(ref oracle) = infeas_oracle {
+                if oracle.solve_at(th_q).status == empqp_online::OnlineStatus::Infeasible {
+                    rep.n_infeasible += 1;
+                    continue;
+                }
+            }
         }
         if !ok || !z_finite {
             rep.kkt_errors += 1;
@@ -630,6 +645,9 @@ pub(crate) fn cmd_eval_cert_tree(args: &[String]) -> Result<ExitCode, String> {
         }
         if stats.used_fallback {
             fallback_count += 1;
+            if !ok && stats.kkt_res == 0.0 {
+                infeasible_count += 1;
+            }
         } else if !ok {
             infeasible_count += 1;
         }

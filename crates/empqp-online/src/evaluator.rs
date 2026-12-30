@@ -468,7 +468,8 @@ impl ExplicitEvaluator {
         );
         let old_tol = self.index_cfg.tol;
         self.tol = tol;
-        self.index_cfg.tol = tol;
+        let hit_tol = self.explicit_hit_tol();
+        self.index_cfg.tol = hit_tol;
         let raw_ref = self.online.as_ref().map(OnlineSolver::raw);
         let nr = self.solution.n_regions;
         let dom = self.index.domain();
@@ -496,7 +497,7 @@ impl ExplicitEvaluator {
                     let iso = certify_region_isolation_farkas(
                         &prep.centered,
                         &prep.aabb,
-                        tol,
+                        hit_tol,
                         false,
                         None,
                     );
@@ -517,6 +518,18 @@ impl ExplicitEvaluator {
     #[inline]
     pub fn fallback_policy(&self) -> FallbackPolicy {
         self.fallback
+    }
+
+    /// Return the active normalized `[-1, 1]^p` boundary membership tolerance.
+    #[inline]
+    pub fn tolerance(&self) -> f64 {
+        self.tol
+    }
+
+    /// Return the underlying [`IndexMode`] (`ParetoSlim`, `MaxSpeed`, `TondelOhdd`, or `UltraSlim`).
+    #[inline]
+    pub fn index_mode(&self) -> IndexMode {
+        self.index.mode()
     }
 
     #[cfg(test)]
@@ -582,7 +595,12 @@ impl ExplicitEvaluator {
                     .to_string(),
             );
         }
-        config.tol = tol;
+        let hit_tol = if fallback == FallbackPolicy::AllowOnlineFallback && online.is_some() {
+            tol.min(1e-12)
+        } else {
+            tol
+        };
+        config.tol = hit_tol;
         let raw_ref = online.as_ref().map(OnlineSolver::raw);
         let prep = PreprocessedPartition::build(
             &solution,
@@ -662,8 +680,13 @@ impl ExplicitEvaluator {
             }
 
             if nr > 0 {
-                let iso =
-                    certify_region_isolation_farkas(&prep.centered, &prep.aabb, tol, false, None);
+                let iso = certify_region_isolation_farkas(
+                    &prep.centered,
+                    &prep.aabb,
+                    hit_tol,
+                    false,
+                    None,
+                );
                 norm_aabb_lo = prep.aabb.lo;
                 norm_aabb_hi = prep.aabb.hi;
                 region_isolated = iso.region_isolated;
@@ -693,6 +716,20 @@ impl ExplicitEvaluator {
             reg_soa_b,
             reg_soa_inv_norm,
         })
+    }
+
+    /// Effective explicit-hit halfspace tolerance.
+    ///
+    /// Under `FallbackPolicy::AllowOnlineFallback` with an attached `OnlineSolver`, cap explicit-hit
+    /// boundary slack at `1e-12` so points landing inside sub-`min_norm_radius` skipped thin regions
+    /// cleanly escalate to `OnlineSolver` rather than silently returning a neighboring suboptimal law.
+    #[inline]
+    fn explicit_hit_tol(&self) -> f64 {
+        if self.fallback == FallbackPolicy::AllowOnlineFallback && self.online.is_some() {
+            self.tol.min(1e-12)
+        } else {
+            self.tol
+        }
     }
 
     #[inline]
@@ -951,10 +988,11 @@ impl ExplicitEvaluator {
         let mut best_obj = f64::INFINITY;
         let mut best_pv: Option<f64> = None;
 
+        let hit_tol = self.explicit_hit_tol();
         for idx in 0..ws.eval_candidates.len() {
             let r = ws.eval_candidates[idx];
-            let viol = self.region_max_violation_pruned_with_tier(r, theta, self.tol, tier);
-            if viol > self.tol || viol.is_nan() {
+            let viol = self.region_max_violation_pruned_with_tier(r, theta, hit_tol, tier);
+            if viol > hit_tol || viol.is_nan() {
                 continue;
             }
 

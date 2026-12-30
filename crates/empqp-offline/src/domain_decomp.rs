@@ -36,7 +36,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use empqp_core::cheb_lp::PackedChebBasis;
 use empqp_core::cpu::fmadd;
@@ -46,8 +46,8 @@ use empqp_core::lp::{
 };
 use empqp_core::problem::NormalizedProblem;
 use empqp_core::types::{
-    ActiveSetKey, ProblemClass, RegionFlags, RegionSink, ResourceLimits, SolveDiagnostics,
-    SolveStatus,
+    ActiveSetKey, LipschitzSummary, OutputMap, ProblemClass, RegionFlags, RegionSink,
+    ResourceLimits, SolveDiagnostics, SolveStatus,
 };
 use empqp_online::{OnlineStatus, OnlineWorkspace};
 
@@ -96,6 +96,7 @@ const CANON_FLAG_IS_REGION: u8 = 1 << 0;
 const CANON_FLAG_DEGEN: u8 = 1 << 1;
 const CANON_FLAG_USED_QR: u8 = 1 << 2;
 const CANON_FLAG_POLISHED: u8 = 1 << 3;
+const CANON_FLAG_AMBIGUOUS_RAD_KEPT: u8 = 1 << 4;
 
 struct CanonCacheEntry {
     rep_key: ActiveSetKey,
@@ -242,17 +243,18 @@ pub fn est_visited_entry_bytes(m_ineq: usize) -> usize {
 }
 
 /// Coarse-leaf memory ceiling tuned to sharded vs unsharded rehash headroom:
-/// - Cooperative MT (`n_threads >= 2`) + `count_only` uses a 4096-shard `SharedVisited`
-///   (`< 0.025%` per-shard rehash spike): `80%` for `m_ineq <= 256` and `75%` for `m_ineq > 256`.
-/// - 1T unsharded `LocalVisited` (up to 3x rehash spike) or non-count full/boundary sinks keep `55%`.
+/// - Cooperative MT (`n_threads >= 2`) + O(1) streaming sink (`count_only || lipschitz_only`)
+///   uses a 4096-shard `SharedVisited` (`< 0.025%` per-shard rehash spike): `80%` for
+///   `m_ineq <= 256` and `75%` for `m_ineq > 256`.
+/// - 1T unsharded `LocalVisited` (up to 3x rehash spike) or non-streaming full/boundary sinks keep `55%`.
 #[inline]
 pub fn compute_leaf_mem_cap(
     max_memory_bytes: usize,
-    count_only: bool,
+    streaming_o1: bool,
     n_threads: usize,
     m_ineq: usize,
 ) -> usize {
-    let pct: u128 = if count_only && n_threads >= 2 {
+    let pct: u128 = if streaming_o1 && n_threads >= 2 {
         if m_ineq <= 256 {
             80
         } else {
@@ -262,6 +264,58 @@ pub fn compute_leaf_mem_cap(
         55
     };
     (((max_memory_bytes as u128).saturating_mul(pct)) / 100).max(1) as usize
+}
+
+/// Conservative warmed per-worker workspace footprint in cooperative MT coarse-leaf mode
+/// (`leaf_kkt_ws + canon_kkt_ws + leaf_minrep_ws + canon_minrep_ws + scratch`).
+#[inline]
+fn est_warm_worker_ws_bytes(
+    base_prob: &NormalizedProblem<'_>,
+    template_kkt: &KktWorkspace,
+) -> usize {
+    let q = base_prob
+        .m_ineq
+        .saturating_add(base_prob.k_th_norm)
+        .saturating_add(2usize.saturating_mul(base_prob.p_eff));
+    let n = base_prob.n_red.max(1);
+    let p = base_prob.p_eff.max(1);
+    let cold_pair = template_kkt.memory_bytes().saturating_mul(2);
+    let warm_bufs = q
+        .saturating_mul(p.saturating_add(2))
+        .saturating_mul(96)
+        .saturating_add(n.saturating_mul(n.saturating_add(p)).saturating_mul(64))
+        .saturating_add(192 * 1024);
+    cold_pair.saturating_add(warm_bufs)
+}
+
+/// Adaptively cap cooperative MT worker count when `max_memory_bytes` is tight so fixed
+/// per-worker workspace overhead stays at most half of `leaf_mem_cap`, leaving ample dynamic
+/// headroom for `SharedVisited` + frontier splits without prematurely hitting `MemoryLimitReached`.
+/// For large budgets (e.g. `>= 16 MiB` / multi-GB), returns `requested_threads` unchanged,
+/// preserving full 75%/80% cooperative MT throughput.
+#[inline]
+pub(crate) fn compute_effective_decomp_threads(
+    requested_threads: usize,
+    max_memory_bytes: Option<usize>,
+    streaming_o1: bool,
+    m_ineq: usize,
+    shared_precomp_bytes: usize,
+    est_per_worker_bytes: usize,
+) -> usize {
+    let mut eff = requested_threads.max(1);
+    let Some(max_mem) = max_memory_bytes.filter(|&m| m > 0) else {
+        return eff;
+    };
+    while eff > 1 {
+        let cap = compute_leaf_mem_cap(max_mem, streaming_o1, eff, m_ineq);
+        let fixed_ws =
+            shared_precomp_bytes.saturating_add(eff.saturating_mul(est_per_worker_bytes));
+        if fixed_ws.saturating_mul(2) <= cap {
+            break;
+        }
+        eff -= 1;
+    }
+    eff
 }
 
 /// Default single coarse-leaf visited budget (shared cooperatively across all `n_threads`).
@@ -512,7 +566,7 @@ struct CenterSample {
     key: ActiveSetKey,
 }
 
-/// 48-byte constant-memory transactional leaf accumulator for `CountOnlySink`.
+/// Constant-memory transactional leaf accumulator for `CountOnlySink`.
 #[derive(Clone, Debug)]
 struct LeafCountAcc {
     n_regions: usize,
@@ -521,6 +575,7 @@ struct LeafCountAcc {
     min_radius_norm: f64,
     max_radius_norm: f64,
     n_qr_protected: usize,
+    n_ambiguous_radius_kept: usize,
 }
 
 impl Default for LeafCountAcc {
@@ -532,6 +587,7 @@ impl Default for LeafCountAcc {
             min_radius_norm: f64::INFINITY,
             max_radius_norm: 0.0,
             n_qr_protected: 0,
+            n_ambiguous_radius_kept: 0,
         }
     }
 }
@@ -545,6 +601,7 @@ impl LeafCountAcc {
         k_active: usize,
         radius_norm: f64,
         used_qr: bool,
+        ambiguous_radius_kept: bool,
     ) {
         self.n_regions += mult;
         self.total_halfspaces += mult.saturating_mul(n_facets);
@@ -557,6 +614,9 @@ impl LeafCountAcc {
         }
         if used_qr {
             self.n_qr_protected += mult;
+        }
+        if ambiguous_radius_kept {
+            self.n_ambiguous_radius_kept += mult;
         }
     }
 
@@ -575,6 +635,236 @@ impl LeafCountAcc {
             self.max_radius_norm = other.max_radius_norm;
         }
         self.n_qr_protected += other.n_qr_protected;
+        self.n_ambiguous_radius_kept += other.n_ambiguous_radius_kept;
+    }
+}
+
+/// Constant-memory transactional leaf accumulator for `LipschitzSink` (`O(p + m)` heap total).
+#[derive(Clone, Debug, Default)]
+struct LeafLipschitzAcc {
+    n_regions: usize,
+    n_ambiguous_radius_kept: usize,
+    max_spectral_norm: f64,
+    max_frobenius_norm: f64,
+    max_l1_norm: f64,
+    max_linf_norm: f64,
+    worst_region_idx: Option<usize>,
+    worst_cheb_center_orig: Vec<f64>,
+    worst_active_set: Vec<u32>,
+}
+
+impl LeafLipschitzAcc {
+    #[inline]
+    fn record_norms_needs_witness(
+        &mut self,
+        mult: usize,
+        spec: f64,
+        fro: f64,
+        l1: f64,
+        linf: f64,
+        ambiguous_radius_kept: bool,
+    ) -> bool {
+        if mult == 0 {
+            return false;
+        }
+        let base_idx = self.n_regions;
+        self.n_regions = self.n_regions.saturating_add(mult);
+        if ambiguous_radius_kept {
+            self.n_ambiguous_radius_kept = self.n_ambiguous_radius_kept.saturating_add(mult);
+        }
+        self.max_frobenius_norm = crate::sinks::max_propagate_nan(self.max_frobenius_norm, fro);
+        self.max_l1_norm = crate::sinks::max_propagate_nan(self.max_l1_norm, l1);
+        self.max_linf_norm = crate::sinks::max_propagate_nan(self.max_linf_norm, linf);
+        let strictly_better = spec.is_nan() || spec > self.max_spectral_norm;
+        let tie_fills =
+            !strictly_better && self.worst_region_idx.is_none() && spec >= self.max_spectral_norm;
+        if strictly_better || tie_fills {
+            self.max_spectral_norm = crate::sinks::max_propagate_nan(self.max_spectral_norm, spec);
+            self.worst_region_idx = Some(base_idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn set_worst_witness(&mut self, center_orig: &[f64], active_set: &[u32]) {
+        self.worst_cheb_center_orig.clear();
+        self.worst_cheb_center_orig.extend_from_slice(center_orig);
+        self.worst_active_set.clear();
+        self.worst_active_set.extend_from_slice(active_set);
+    }
+
+    #[inline]
+    fn merge_from(&mut self, other: &LeafLipschitzAcc) {
+        if other.n_regions == 0 {
+            return;
+        }
+        let prev_n = self.n_regions;
+        self.n_regions = self.n_regions.saturating_add(other.n_regions);
+        self.n_ambiguous_radius_kept = self
+            .n_ambiguous_radius_kept
+            .saturating_add(other.n_ambiguous_radius_kept);
+        self.max_frobenius_norm =
+            crate::sinks::max_propagate_nan(self.max_frobenius_norm, other.max_frobenius_norm);
+        self.max_l1_norm = crate::sinks::max_propagate_nan(self.max_l1_norm, other.max_l1_norm);
+        self.max_linf_norm =
+            crate::sinks::max_propagate_nan(self.max_linf_norm, other.max_linf_norm);
+        let strictly_better =
+            other.max_spectral_norm.is_nan() || other.max_spectral_norm > self.max_spectral_norm;
+        let exact_tie = !strictly_better
+            && !self.max_spectral_norm.is_nan()
+            && other.max_spectral_norm == self.max_spectral_norm;
+        let tie_wins = exact_tie
+            && (self.worst_region_idx.is_none()
+                || (self.worst_cheb_center_orig.is_empty()
+                    && !other.worst_cheb_center_orig.is_empty())
+                || (!other.worst_cheb_center_orig.is_empty()
+                    && other.worst_active_set < self.worst_active_set));
+        if strictly_better || tie_wins {
+            self.max_spectral_norm =
+                crate::sinks::max_propagate_nan(self.max_spectral_norm, other.max_spectral_norm);
+            self.worst_region_idx = other.worst_region_idx.map(|i| prev_n.saturating_add(i));
+            self.worst_cheb_center_orig.clear();
+            self.worst_cheb_center_orig
+                .extend_from_slice(&other.worst_cheb_center_orig);
+            self.worst_active_set.clear();
+            self.worst_active_set
+                .extend_from_slice(&other.worst_active_set);
+        }
+    }
+
+    #[inline]
+    fn to_summary(&self) -> LipschitzSummary {
+        LipschitzSummary {
+            n_regions: self.n_regions,
+            max_spectral_norm: self.max_spectral_norm,
+            max_frobenius_norm: self.max_frobenius_norm,
+            max_l1_norm: self.max_l1_norm,
+            max_linf_norm: self.max_linf_norm,
+            worst_region_idx: self.worst_region_idx,
+            worst_cheb_center_orig: self.worst_cheb_center_orig.clone(),
+            worst_active_set: self.worst_active_set.clone(),
+        }
+    }
+}
+
+/// Reusable scratch buffers for zero-allocation O(1)-memory streaming Lipschitz evaluation.
+#[derive(Default)]
+struct LipschitzScratch {
+    f_z_orig: Vec<f64>,
+    g_z_orig: Vec<f64>,
+    proj_buf: Vec<f64>,
+    center_orig: Vec<f64>,
+    active_u32: Vec<u32>,
+}
+
+impl LipschitzScratch {
+    #[inline]
+    fn memory_bytes(&self) -> usize {
+        (self.f_z_orig.capacity()
+            + self.g_z_orig.capacity()
+            + self.proj_buf.capacity()
+            + self.center_orig.capacity())
+            * std::mem::size_of::<f64>()
+            + self.active_u32.capacity() * std::mem::size_of::<u32>()
+    }
+
+    #[inline]
+    fn clear_and_shrink(&mut self) {
+        self.f_z_orig = Vec::new();
+        self.g_z_orig = Vec::new();
+        self.proj_buf = Vec::new();
+        self.center_orig = Vec::new();
+        self.active_u32 = Vec::new();
+    }
+}
+
+#[inline]
+fn merge_degen_lipschitz(dst: &mut LeafLipschitzAcc, degen_commits: &[LeafDegenCommit]) {
+    for dc in degen_commits {
+        if let LeafDegenPayload::Lipschitz(ref da) = dc.payload {
+            dst.merge_from(da);
+        }
+    }
+}
+
+#[inline]
+fn observe_leaf_lipschitz(
+    sink: &mut dyn RegionSink,
+    acc: &LeafLipschitzAcc,
+    degen_commits: &[LeafDegenCommit],
+) {
+    let mut merged = acc.clone();
+    merge_degen_lipschitz(&mut merged, degen_commits);
+    if merged.n_regions > 0 {
+        let summary = merged.to_summary();
+        sink.observe_lipschitz_bound_ex(&summary);
+    }
+}
+
+#[inline]
+fn box_rounded_widths(leaf_box: &LeafBox) -> Vec<f64> {
+    (0..leaf_box.p())
+        .map(|d| ((leaf_box.ub[d] - leaf_box.lb[d]) * 1000.0).round() / 1000.0)
+        .collect()
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn log_split_progress(
+    trace_enabled: bool,
+    sink: &dyn RegionSink,
+    split_num: usize,
+    depth: u16,
+    visited: usize,
+    owned: usize,
+    n_cr: usize,
+    elapsed_s: f64,
+    levels: usize,
+    leaf_box: &LeafBox,
+) {
+    let live_l2 = sink.live_max_l2();
+    if !trace_enabled && live_l2.is_none() {
+        return;
+    }
+    let widths = box_rounded_widths(leaf_box);
+    if let Some(l2) = live_l2 {
+        eprintln!(
+            "  [split #{split_num}] depth={depth} visited={visited} owned={owned} n_cr={n_cr} max_L2={l2:.6e} elapsed={elapsed_s:.1}s levels={levels} widths={widths:?}"
+        );
+    } else {
+        eprintln!(
+            "  [split #{split_num}] depth={depth} visited={visited} owned={owned} n_cr={n_cr} elapsed={elapsed_s:.1}s levels={levels} widths={widths:?}"
+        );
+    }
+}
+
+#[inline]
+fn maybe_log_commit_progress(
+    progress_enabled: bool,
+    sink: &dyn RegionSink,
+    leaves_committed: usize,
+    n_cr: usize,
+    decomp_start: Instant,
+    last_progress: &mut Instant,
+) {
+    if !progress_enabled {
+        return;
+    }
+    if last_progress.elapsed() >= Duration::from_secs(15) {
+        if let Some(l2) = sink.live_max_l2() {
+            eprintln!(
+                "  [progress] leaves={leaves_committed} n_cr={n_cr} max_L2={l2:.6e} elapsed={:.1}s",
+                decomp_start.elapsed().as_secs_f64()
+            );
+        } else {
+            eprintln!(
+                "  [progress] leaves={leaves_committed} n_cr={n_cr} elapsed={:.1}s",
+                decomp_start.elapsed().as_secs_f64()
+            );
+        }
+        *last_progress = Instant::now();
     }
 }
 
@@ -585,7 +875,9 @@ enum LeafDegenPayload {
         k_active: usize,
         radius: f64,
         used_qr: bool,
+        ambiguous_radius_kept: bool,
     },
+    Lipschitz(LeafLipschitzAcc),
     Regions(Vec<PreparedRegion>),
 }
 
@@ -596,16 +888,20 @@ struct LeafDegenCommit {
 
 struct LeafCommit {
     count: LeafCountAcc,
+    lipschitz: LeafLipschitzAcc,
     regions: Vec<PreparedRegion>,
     degen_commits: Vec<LeafDegenCommit>,
     count_only: bool,
+    lipschitz_only: bool,
 }
 
 impl std::fmt::Debug for LeafCommit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LeafCommit")
             .field("count_only", &self.count_only)
+            .field("lipschitz_only", &self.lipschitz_only)
             .field("n_count", &self.count.n_regions)
+            .field("n_lipschitz", &self.lipschitz.n_regions)
             .field("n_regions", &self.regions.len())
             .field("n_degen", &self.degen_commits.len())
             .finish()
@@ -1062,6 +1358,7 @@ struct LeafWorkerState<'a, 'raw> {
     idx_buf: Vec<usize>,
     canon_idx_buf: Vec<usize>,
     orbit_scratch: OrbitScratch,
+    lip_scratch: LipschitzScratch,
     diag: SolveDiagnostics,
     prof: PhaseProfiler,
     _marker: std::marker::PhantomData<&'a ()>,
@@ -1099,6 +1396,7 @@ impl<'a, 'raw> LeafWorkerState<'a, 'raw> {
             idx_buf: Vec::new(),
             canon_idx_buf: Vec::new(),
             orbit_scratch: OrbitScratch::default(),
+            lip_scratch: LipschitzScratch::default(),
             diag: SolveDiagnostics::default(),
             prof: PhaseProfiler::new(),
             _marker: std::marker::PhantomData,
@@ -1139,6 +1437,7 @@ impl<'a, 'raw> LeafWorkerState<'a, 'raw> {
             .saturating_add(self.canon_minrep_ws.memory_bytes())
             .saturating_add(self.visited_l1.memory_bytes())
             .saturating_add(self.orbit_scratch.memory_bytes())
+            .saturating_add(self.lip_scratch.memory_bytes())
     }
 }
 
@@ -1154,6 +1453,9 @@ struct LeafEmitEnv<'a, 'raw> {
     compute_primal_laws: bool,
     is_psd_or_lp: bool,
     count_only: bool,
+    lipschitz_only: bool,
+    lip_output_map: Option<&'a OutputMap>,
+    lip_row_indices: Option<&'a [usize]>,
     deadline: Option<Instant>,
 }
 
@@ -1237,6 +1539,212 @@ impl<'a, 'raw> LeafEmitEnv<'a, 'raw> {
     }
 }
 
+/// Constant-memory O(1) Lipschitz norm evaluation across a region and its symmetry orbit,
+/// avoiding `PreparedRegion` / `a_orig` / `b_orig` / `f_z` retention completely.
+#[allow(clippy::too_many_arguments)]
+fn accumulate_lipschitz_orbit_common(
+    env: LeafEmitEnv<'_, '_>,
+    emit_sym: Option<&SymmetryGroup>,
+    sys: &KktSystem,
+    center: &[f64],
+    radius: f64,
+    r_lower_64: f64,
+    is_radius_lower_bound: bool,
+    canon_kkt_ws: &mut KktWorkspace,
+    canon_idx_buf: &mut Vec<usize>,
+    orbit_scratch: &mut OrbitScratch,
+    lip_scratch: &mut LipschitzScratch,
+    acc: &mut LeafLipschitzAcc,
+) -> Result<(), SolveStatus> {
+    let prob = env.base_prob;
+    if !env.compute_primal_laws {
+        let mult = emit_sym.map_or(1, |s| s.orbit_size(&sys.key));
+        acc.n_regions = acc.n_regions.saturating_add(mult);
+        if sys.ambiguous_radius_kept {
+            acc.n_ambiguous_radius_kept = acc.n_ambiguous_radius_kept.saturating_add(mult);
+        }
+        return Ok(());
+    }
+
+    let identity_primal_law = prob.rank_eq == 0
+        && prob.is_uniform_theta_scale
+        && prob.p_eff == prob.p_orig
+        && prob.is_zero_theta_center
+        && prob.uniform_theta_scale == 1.0;
+
+    let record_member = |f_z_red: &[f64],
+                         g_z_red: &[f64],
+                         center_norm: &[f64],
+                         perm_m: Option<&[usize]>,
+                         mult: usize,
+                         ambig_kept: bool,
+                         lip_sc: &mut LipschitzScratch,
+                         out_acc: &mut LeafLipschitzAcc| {
+        let fz_orig: &[f64] = if identity_primal_law {
+            f_z_red
+        } else {
+            lip_sc.f_z_orig.resize(prob.n_orig * prob.p_orig, 0.0);
+            lip_sc.g_z_orig.resize(prob.n_orig, 0.0);
+            prob.law_red_to_orig(f_z_red, g_z_red, &mut lip_sc.f_z_orig, &mut lip_sc.g_z_orig);
+            &lip_sc.f_z_orig
+        };
+        let (spec, fro, l1, linf) = crate::sinks::LipschitzSink::matrix_norms_with_filter_ws(
+            fz_orig,
+            prob.n_orig,
+            prob.p_orig,
+            env.lip_output_map,
+            env.lip_row_indices,
+            &mut lip_sc.proj_buf,
+        );
+        if out_acc.record_norms_needs_witness(mult, spec, fro, l1, linf, ambig_kept) {
+            lip_sc.center_orig.resize(prob.p_orig, 0.0);
+            prob.theta_norm_to_orig(center_norm, &mut lip_sc.center_orig);
+            crate::graph::fill_sorted_active_orig_u32(
+                &mut lip_sc.active_u32,
+                &sys.active_ineq,
+                &prob.ineq_orig_indices,
+                perm_m,
+            );
+            out_acc.set_worst_witness(&lip_sc.center_orig, &lip_sc.active_u32);
+        }
+    };
+
+    if let Some(sym) = emit_sym {
+        let orbit_norms_invariant = env.lip_output_map.is_none()
+            && env.lip_row_indices.is_none()
+            && prob.rank_eq == 0
+            && prob.is_uniform_theta_scale
+            && !sys.used_qr_protection
+            && !sys.used_eft_ir
+            && sym
+                .elements
+                .iter()
+                .all(|g| g.max_rel_err == 0.0 && g.is_signed_perm());
+        if orbit_norms_invariant {
+            let mult = sym.orbit_size(&sys.key);
+            record_member(
+                &sys.f_z_red,
+                &sys.g_z_red,
+                center,
+                None,
+                mult,
+                sys.ambiguous_radius_kept,
+                lip_scratch,
+                acc,
+            );
+            return Ok(());
+        }
+
+        let p_eff = prob.p_eff;
+        let n_red = prob.n_red;
+        orbit_scratch.f_z_rot.resize(n_red * p_eff, 0.0);
+        orbit_scratch.g_z_rot.resize(n_red, 0.0);
+        let cond_h_eff = if prob.cond_h.is_finite() {
+            prob.cond_h.max(1.0)
+        } else {
+            f64::INFINITY
+        };
+        let mut orbit_err: Option<SolveStatus> = None;
+
+        sym.for_each_orbit_member(&sys.key, |g, img_key| {
+            if orbit_err.is_some() {
+                return;
+            }
+            let mut center_rot = CenterVec::zeros(p_eff);
+            g.apply_theta(center, &mut center_rot);
+            let mut img_rad = radius;
+            let mut img_rl = r_lower_64;
+            let mut img_lb = is_radius_lower_bound;
+            let mut img_ambig_kept = sys.ambiguous_radius_kept;
+
+            let mut rebuilt_exact = false;
+            let need_orbit_repolish = !g.max_rel_err.is_finite()
+                || (g.max_rel_err > 0.0
+                    && (!(g.max_rel_err * cond_h_eff <= 2e-11)
+                        || sys.used_qr_protection
+                        || sys.used_eft_ir
+                        || prob.raw.n_eq > 0));
+            if need_orbit_repolish {
+                img_key.write_usize_indices(canon_idx_buf);
+                canon_kkt_ws.tier1.active_idx.clear();
+                canon_kkt_ws
+                    .tier1
+                    .active_idx
+                    .extend_from_slice(canon_idx_buf);
+                if let Some(mut img_sys) = crate::kkt_tier2::build_tier2_system_only_ws(
+                    prob,
+                    &img_key,
+                    sys.used_nullspace,
+                    canon_kkt_ws,
+                ) {
+                    let pol_res = polish_region_for_export(
+                        prob,
+                        &mut img_sys,
+                        &mut center_rot,
+                        &mut img_rad,
+                        &mut img_rl,
+                        &mut img_lb,
+                        env.r_cut,
+                        canon_kkt_ws,
+                    );
+                    match pol_res {
+                        Ok(PolishExportOutcome::KeepRegion(_)) => {
+                            img_ambig_kept |= img_sys.ambiguous_radius_kept;
+                            orbit_scratch.f_z_rot.copy_from_slice(&img_sys.f_z_red);
+                            orbit_scratch.g_z_rot.copy_from_slice(&img_sys.g_z_red);
+                            canon_kkt_ws.recycle_sys(img_sys);
+                            rebuilt_exact = true;
+                        }
+                        Ok(PolishExportOutcome::DemoteThin | PolishExportOutcome::Prune) => {
+                            canon_kkt_ws.recycle_sys(img_sys);
+                            return;
+                        }
+                        Err(reason) => {
+                            canon_kkt_ws.recycle_sys(img_sys);
+                            orbit_err = Some(env.numeric_err(reason));
+                            return;
+                        }
+                    }
+                }
+            }
+            if !rebuilt_exact {
+                g.apply_red_law(
+                    &sys.f_z_red,
+                    &sys.g_z_red,
+                    &mut orbit_scratch.f_z_rot,
+                    &mut orbit_scratch.g_z_rot,
+                );
+            }
+            record_member(
+                &orbit_scratch.f_z_rot,
+                &orbit_scratch.g_z_rot,
+                &center_rot,
+                Some(&g.perm_m),
+                1,
+                img_ambig_kept,
+                lip_scratch,
+                acc,
+            );
+        });
+        if let Some(err) = orbit_err {
+            return Err(err);
+        }
+        return Ok(());
+    }
+
+    record_member(
+        &sys.f_z_red,
+        &sys.g_z_red,
+        center,
+        None,
+        1,
+        sys.ambiguous_radius_kept,
+        lip_scratch,
+        acc,
+    );
+    Ok(())
+}
+
 /// Shared cross-cut slow-path canonical emission logic (`LeafBackend` and `CoarseLeafWorker`).
 #[allow(clippy::too_many_arguments)]
 fn emit_slow_cross_cut_common(
@@ -1248,12 +1756,14 @@ fn emit_slow_cross_cut_common(
     canon_minrep_ws: &mut MinrepWorkspace,
     canon_idx_buf: &mut Vec<usize>,
     orbit_scratch: &mut OrbitScratch,
+    lip_scratch: &mut LipschitzScratch,
     diag: &mut SolveDiagnostics,
     prof: &mut PhaseProfiler,
     mut on_owned_sample: impl FnMut(&[f64], &ActiveSetKey) -> bool,
     is_degen_already_emitted: impl Fn(&ActiveSetKey) -> bool,
     local_degen_seen: &mut HashSet<ActiveSetKey>,
     leaf_count: &mut LeafCountAcc,
+    leaf_lipschitz: &mut LeafLipschitzAcc,
     leaf_regions: &mut Vec<PreparedRegion>,
     degen_commits: &mut Vec<LeafDegenCommit>,
 ) -> Result<usize, SolveStatus> {
@@ -1302,8 +1812,12 @@ fn emit_slow_cross_cut_common(
                 return Ok(0);
             }
             let theta_arb = map_theta_arb(&theta_rep);
-            let is_degen_primal = (sub_is_degen_primal || (flags_c & CANON_FLAG_DEGEN) != 0)
-                && env.leaf_box.has_any_artificial_cut();
+            // Ownership class (`is_degen_primal`) MUST depend only on the canonical full-domain
+            // representative (`flags_c & CANON_FLAG_DEGEN`), never leaf-dependent `sub_is_degen_primal`,
+            // so sibling leaves cannot disagree between `degen_commits` and half-open ownership.
+            let _ = sub_is_degen_primal;
+            let is_degen_primal =
+                (flags_c & CANON_FLAG_DEGEN) != 0 && env.leaf_box.has_any_artificial_cut();
             let owned_here = env.leaf_box.contains_half_open(&theta_arb);
             if !is_degen_primal && !owned_here {
                 return Ok(0);
@@ -1330,6 +1844,7 @@ fn emit_slow_cross_cut_common(
                     k_act_c as usize,
                     rad_c,
                     (flags_c & CANON_FLAG_USED_QR) != 0,
+                    (flags_c & CANON_FLAG_AMBIGUOUS_RAD_KEPT) != 0,
                 );
                 return Ok(0);
             }
@@ -1383,8 +1898,7 @@ fn emit_slow_cross_cut_common(
     let rep_is_degen = sys_rep.is_degen_primal;
     let theta_arb = map_theta_arb(&theta_rep_cached);
 
-    let is_degen_primal =
-        (sub_is_degen_primal || rep_is_degen) && env.leaf_box.has_any_artificial_cut();
+    let is_degen_primal = rep_is_degen && env.leaf_box.has_any_artificial_cut();
     let owned_here = env.leaf_box.contains_half_open(&theta_arb);
 
     if !is_degen_primal {
@@ -1400,6 +1914,11 @@ fn emit_slow_cross_cut_common(
                         | if rep_is_degen { CANON_FLAG_DEGEN } else { 0 }
                         | if sys_rep.used_qr_protection {
                             CANON_FLAG_USED_QR
+                        } else {
+                            0
+                        }
+                        | if sys_rep.ambiguous_radius_kept {
+                            CANON_FLAG_AMBIGUOUS_RAD_KEPT
                         } else {
                             0
                         },
@@ -1426,7 +1945,9 @@ fn emit_slow_cross_cut_common(
         env.z2_sym
             .is_some_and(|(_, d0)| !is_self_sym && theta_arb[d0] > 0.0)
     };
-    let is_lb_fn = |r: f64, ru: f64| !ru.is_finite() || (ru - r) > 5e-7 * (1.0 + r.abs());
+    let is_lb_fn = |r: f64, rl: f64, ru: f64| {
+        rl < env.r_cut || !ru.is_finite() || (ru - r) > 5e-7 * (1.0 + r.abs())
+    };
     let used_rep_sys = is_degen_primal || emit_both || !need_apply_g;
     let (
         mut sys_full,
@@ -1442,7 +1963,7 @@ fn emit_slow_cross_cut_common(
             cheb_rep.center,
             cheb_rep.radius,
             cheb_rep.r_lower_64,
-            is_lb_fn(cheb_rep.radius, cheb_rep.r_upper_64),
+            is_lb_fn(cheb_rep.radius, cheb_rep.r_lower_64, cheb_rep.r_upper_64),
             kkt_rep,
             if emit_both {
                 env.z2_sym.map(|(s, _)| s)
@@ -1468,7 +1989,7 @@ fn emit_slow_cross_cut_common(
                     cheb.center,
                     cheb.radius,
                     cheb.r_lower_64,
-                    is_lb_fn(cheb.radius, cheb.r_upper_64),
+                    is_lb_fn(cheb.radius, cheb.r_lower_64, cheb.r_upper_64),
                     max_kkt_residual,
                     None,
                 )
@@ -1514,6 +2035,11 @@ fn emit_slow_cross_cut_common(
                                 CANON_FLAG_USED_QR
                             } else {
                                 0
+                            }
+                            | if sys_full.ambiguous_radius_kept {
+                                CANON_FLAG_AMBIGUOUS_RAD_KEPT
+                            } else {
+                                0
                             },
                     });
                 }
@@ -1552,6 +2078,7 @@ fn emit_slow_cross_cut_common(
                     k_active: sys_full.active_ineq.len(),
                     radius: rad_full,
                     used_qr: sys_full.used_qr_protection,
+                    ambiguous_radius_kept: sys_full.ambiguous_radius_kept,
                 },
             });
         } else {
@@ -1561,9 +2088,59 @@ fn emit_slow_cross_cut_common(
                 sys_full.active_ineq.len(),
                 rad_full,
                 sys_full.used_qr_protection,
+                sys_full.ambiguous_radius_kept,
             );
         }
         canon_kkt_ws.recycle_sys(sys_full);
+        return Ok(0);
+    }
+
+    if env.lipschitz_only {
+        let t_law = prof.start();
+        if is_degen_primal {
+            let mut degen_acc = LeafLipschitzAcc::default();
+            let res = accumulate_lipschitz_orbit_common(
+                env,
+                emit_sym,
+                &sys_full,
+                &center_full,
+                rad_full,
+                rl_full,
+                is_lb_full,
+                canon_kkt_ws,
+                canon_idx_buf,
+                orbit_scratch,
+                lip_scratch,
+                &mut degen_acc,
+            );
+            prof.stop(PhaseBucket::ExpLaw, t_law);
+            canon_kkt_ws.recycle_sys(sys_full);
+            res?;
+            if degen_acc.n_regions > 0 {
+                degen_commits.push(LeafDegenCommit {
+                    canon_key: rep_key,
+                    payload: LeafDegenPayload::Lipschitz(degen_acc),
+                });
+            }
+        } else {
+            let res = accumulate_lipschitz_orbit_common(
+                env,
+                emit_sym,
+                &sys_full,
+                &center_full,
+                rad_full,
+                rl_full,
+                is_lb_full,
+                canon_kkt_ws,
+                canon_idx_buf,
+                orbit_scratch,
+                lip_scratch,
+                leaf_lipschitz,
+            );
+            prof.stop(PhaseBucket::ExpLaw, t_law);
+            canon_kkt_ws.recycle_sys(sys_full);
+            res?;
+        }
         return Ok(0);
     }
 
@@ -1681,6 +2258,18 @@ fn emit_slow_cross_cut_common(
                 member.g_z_red,
                 member.flags,
             );
+            if !env.base_prob.is_zero_theta_center {
+                crate::graph::audit_exported_hrep_quantization(
+                    env.base_prob,
+                    &prep.a_norm,
+                    &prep.b_norm,
+                    &prep.a_orig,
+                    &prep.b_orig,
+                    member.radius,
+                    env.r_cut,
+                )?;
+            }
+            prep.ambiguous_radius_kept = member.ambiguous_radius_kept;
             added_bytes = added_bytes.saturating_add(prep.estimated_bytes());
             if is_degen_primal {
                 degen_regs.push(prep);
@@ -1756,10 +2345,18 @@ fn accumulate_axis_energy(
 
 /// Shared `emit_prepared_regions` buffer/counter update returning newly added region heap bytes.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn emit_prepared_regions_common(
     count_only: bool,
+    lipschitz_only: bool,
+    n_orig: usize,
+    p_orig: usize,
+    lip_output_map: Option<&OutputMap>,
+    lip_row_indices: Option<&[usize]>,
+    lip_scratch: &mut LipschitzScratch,
     batch: Vec<PreparedRegion>,
     leaf_count: &mut LeafCountAcc,
+    leaf_lipschitz: &mut LeafLipschitzAcc,
     leaf_regions: &mut Vec<PreparedRegion>,
 ) -> usize {
     if count_only {
@@ -1770,7 +2367,39 @@ fn emit_prepared_regions_common(
                 prep.active_orig_u32.len(),
                 prep.radius,
                 prep.flags.contains(RegionFlags::USED_QR_PROTECTION),
+                prep.ambiguous_radius_kept,
             );
+        }
+        0
+    } else if lipschitz_only {
+        for prep in &batch {
+            if let Some(ref fz) = prep.f_z {
+                let (spec, fro, l1, linf) =
+                    crate::sinks::LipschitzSink::matrix_norms_with_filter_ws(
+                        fz,
+                        n_orig,
+                        p_orig,
+                        lip_output_map,
+                        lip_row_indices,
+                        &mut lip_scratch.proj_buf,
+                    );
+                if leaf_lipschitz.record_norms_needs_witness(
+                    1,
+                    spec,
+                    fro,
+                    l1,
+                    linf,
+                    prep.ambiguous_radius_kept,
+                ) {
+                    leaf_lipschitz.set_worst_witness(&prep.center_orig, &prep.active_orig_u32);
+                }
+            } else {
+                leaf_lipschitz.n_regions = leaf_lipschitz.n_regions.saturating_add(1);
+                if prep.ambiguous_radius_kept {
+                    leaf_lipschitz.n_ambiguous_radius_kept =
+                        leaf_lipschitz.n_ambiguous_radius_kept.saturating_add(1);
+                }
+            }
         }
         0
     } else {
@@ -1796,8 +2425,10 @@ fn emit_fast_interior_common(
     canon_kkt_ws: &mut KktWorkspace,
     canon_idx_buf: &mut Vec<usize>,
     orbit_scratch: &mut OrbitScratch,
+    lip_scratch: &mut LipschitzScratch,
     prof: &mut PhaseProfiler,
     leaf_count: &mut LeafCountAcc,
+    leaf_lipschitz: &mut LeafLipschitzAcc,
     leaf_regions: &mut Vec<PreparedRegion>,
 ) -> Result<usize, SolveStatus> {
     let emit_sym = env.full_sym.or_else(|| env.z2_sym.map(|(s, _)| s));
@@ -1815,7 +2446,28 @@ fn emit_fast_interior_common(
             sys.active_ineq.len(),
             radius,
             sys.used_qr_protection,
+            sys.ambiguous_radius_kept,
         );
+        return Ok(0);
+    }
+    if env.lipschitz_only {
+        let t_law = prof.start();
+        let res = accumulate_lipschitz_orbit_common(
+            env,
+            emit_sym,
+            sys,
+            center,
+            radius,
+            r_lower_64,
+            is_radius_lower_bound,
+            canon_kkt_ws,
+            canon_idx_buf,
+            orbit_scratch,
+            lip_scratch,
+            leaf_lipschitz,
+        );
+        prof.stop(PhaseBucket::ExpLaw, t_law);
+        res?;
         return Ok(0);
     }
     let t_law = prof.start();
@@ -1852,6 +2504,18 @@ fn emit_fast_interior_common(
                 member.g_z_red,
                 member.flags,
             );
+            if !env.base_prob.is_zero_theta_center {
+                crate::graph::audit_exported_hrep_quantization(
+                    env.base_prob,
+                    &prep.a_norm,
+                    &prep.b_norm,
+                    &prep.a_orig,
+                    &prep.b_orig,
+                    member.radius,
+                    env.r_cut,
+                )?;
+            }
+            prep.ambiguous_radius_kept = member.ambiguous_radius_kept;
             added_bytes = added_bytes.saturating_add(prep.estimated_bytes());
             leaf_regions.push(prep);
             Ok(())
@@ -1876,6 +2540,9 @@ struct LeafBackend<'w, 'a, 'raw> {
     compute_primal_laws: bool,
     is_psd_or_lp: bool,
     count_only: bool,
+    lipschitz_only: bool,
+    lip_output_map: Option<&'a OutputMap>,
+    lip_row_indices: Option<&'a [usize]>,
     deadline: Option<Instant>,
     stop_flag: &'w AtomicBool,
     degen_committed: &'w HashSet<ActiveSetKey>,
@@ -1903,6 +2570,7 @@ struct LeafBackend<'w, 'a, 'raw> {
     sample_seen: usize,
 
     leaf_count: LeafCountAcc,
+    leaf_lipschitz: LeafLipschitzAcc,
     leaf_regions: Vec<PreparedRegion>,
     degen_commits: Vec<LeafDegenCommit>,
     local_degen_seen: HashSet<ActiveSetKey>,
@@ -1920,6 +2588,7 @@ struct LeafBackend<'w, 'a, 'raw> {
     idx_buf: &'w mut Vec<usize>,
     canon_idx_buf: &'w mut Vec<usize>,
     orbit_scratch: &'w mut OrbitScratch,
+    lip_scratch: &'w mut LipschitzScratch,
     diag: &'w mut SolveDiagnostics,
     prof: &'w mut PhaseProfiler,
 }
@@ -1979,6 +2648,7 @@ impl<'w, 'a: 'w, 'raw: 'a> LeafBackend<'w, 'a, 'raw> {
             .saturating_add(self.canon_kkt_ws.memory_bytes())
             .saturating_add(self.canon_minrep_ws.memory_bytes())
             .saturating_add(self.orbit_scratch.memory_bytes())
+            .saturating_add(self.lip_scratch.memory_bytes())
             .saturating_add(self.estimated_leaf_dynamic_bytes())
     }
 
@@ -1988,6 +2658,7 @@ impl<'w, 'a: 'w, 'raw: 'a> LeafBackend<'w, 'a, 'raw> {
         self.kkt_ws.evict_optional_caches();
         self.canon_kkt_ws.evict_optional_caches();
         self.orbit_scratch.clear_and_shrink();
+        self.lip_scratch.clear_and_shrink();
         let mut freed = 0usize;
         for entry in self.fast_q.iter_mut().chain(self.cold_q.iter_mut()) {
             freed = freed.saturating_add(evict_entry_optional_caches(entry, self.r_cut));
@@ -2044,7 +2715,7 @@ impl<'w, 'a: 'w, 'raw: 'a> LeafBackend<'w, 'a, 'raw> {
         let Some(max_mem) = self.max_memory_bytes else {
             return Ok(());
         };
-        if !self.count_only {
+        if !self.count_only && !self.lipschitz_only {
             let committed_plus_leaf = self
                 .sink_bytes_committed
                 .saturating_add(self.leaf_regions_bytes)
@@ -2163,6 +2834,9 @@ impl<'w, 'a: 'w, 'raw: 'a> LeafBackend<'w, 'a, 'raw> {
             compute_primal_laws: self.compute_primal_laws,
             is_psd_or_lp: self.is_psd_or_lp,
             count_only: self.count_only,
+            lipschitz_only: self.lipschitz_only,
+            lip_output_map: self.lip_output_map,
+            lip_row_indices: self.lip_row_indices,
             deadline: self.deadline,
         }
     }
@@ -2192,8 +2866,10 @@ impl<'w, 'a: 'w, 'raw: 'a> LeafBackend<'w, 'a, 'raw> {
             self.canon_kkt_ws,
             self.canon_idx_buf,
             self.orbit_scratch,
+            self.lip_scratch,
             self.prof,
             &mut self.leaf_count,
+            &mut self.leaf_lipschitz,
             &mut self.leaf_regions,
         )?;
         if added > 0 {
@@ -2236,6 +2912,7 @@ impl<'w, 'a: 'w, 'raw: 'a> LeafBackend<'w, 'a, 'raw> {
             self.canon_minrep_ws,
             self.canon_idx_buf,
             self.orbit_scratch,
+            self.lip_scratch,
             self.diag,
             self.prof,
             |pt, key| {
@@ -2264,6 +2941,7 @@ impl<'w, 'a: 'w, 'raw: 'a> LeafBackend<'w, 'a, 'raw> {
             |rep_k| !degen_committed.is_empty() && degen_committed.contains(rep_k),
             &mut self.local_degen_seen,
             &mut self.leaf_count,
+            &mut self.leaf_lipschitz,
             &mut self.leaf_regions,
             &mut self.degen_commits,
         )?;
@@ -2450,8 +3128,15 @@ where
     fn emit_prepared_regions(&mut self, batch: Vec<PreparedRegion>) -> Result<(), SolveStatus> {
         let added = emit_prepared_regions_common(
             self.count_only,
+            self.lipschitz_only,
+            self.base_prob.n_orig,
+            self.base_prob.p_orig,
+            self.lip_output_map,
+            self.lip_row_indices,
+            self.lip_scratch,
             batch,
             &mut self.leaf_count,
+            &mut self.leaf_lipschitz,
             &mut self.leaf_regions,
         );
         if added > 0 {
@@ -2459,6 +3144,36 @@ where
             self.check_non_count_mem_hard()?;
         }
         Ok(())
+    }
+
+    #[inline]
+    fn is_clipped_leaf(&self) -> bool {
+        self.leaf_box.has_any_artificial_cut()
+    }
+
+    fn emit_clipped_deferred_region(
+        &mut self,
+        sys: &KktSystem,
+        facets: &FacetBatch,
+        reason: String,
+    ) -> Result<(), SolveStatus> {
+        if !self.leaf_box.has_any_artificial_cut() {
+            return Err(SolveStatus::NumericalError { reason });
+        }
+        if self.budget_hit {
+            return Ok(());
+        }
+        self.n_region_cells += 1;
+        let p_eff = self.base_prob.p_eff;
+        if self.allow_split {
+            accumulate_axis_energy(
+                facets,
+                self.base_prob.k_th_norm,
+                p_eff,
+                &mut self.axis_energy,
+            );
+        }
+        self.emit_slow_cross_cut(&sys.key, facets.len(), sys.is_degen_primal)
     }
 
     fn prepare_and_emit_regions(
@@ -3221,6 +3936,9 @@ enum LeafOutcome {
         visited_count: usize,
         owned_count: usize,
         mem_split: bool,
+        split_levels: usize,
+        leaf_box: LeafBox,
+        split_lipschitz: LeafLipschitzAcc,
     },
 }
 
@@ -3232,6 +3950,7 @@ struct Leaf1tPhaseOut {
     axis_energy: Vec<f64>,
     samples: Vec<CenterSample>,
     leaf_count: LeafCountAcc,
+    leaf_lipschitz: LeafLipschitzAcc,
     leaf_regions: Vec<PreparedRegion>,
     leaf_regions_bytes: usize,
     degen_commits: Vec<LeafDegenCommit>,
@@ -3259,6 +3978,9 @@ fn run_leaf_1t_phase<'a, 'raw: 'a>(
     compute_primal_laws: bool,
     is_psd_or_lp: bool,
     count_only: bool,
+    lipschitz_only: bool,
+    lip_output_map: Option<&'a OutputMap>,
+    lip_row_indices: Option<&'a [usize]>,
     max_memory_bytes: Option<usize>,
     leaf_mem_cap: Option<usize>,
     sink_bytes_committed: usize,
@@ -3293,6 +4015,9 @@ fn run_leaf_1t_phase<'a, 'raw: 'a>(
         compute_primal_laws,
         is_psd_or_lp,
         count_only,
+        lipschitz_only,
+        lip_output_map,
+        lip_row_indices,
         deadline,
         stop_flag,
         degen_committed,
@@ -3316,6 +4041,7 @@ fn run_leaf_1t_phase<'a, 'raw: 'a>(
         samples: Vec::new(),
         sample_seen: 0,
         leaf_count: LeafCountAcc::default(),
+        leaf_lipschitz: LeafLipschitzAcc::default(),
         leaf_regions: Vec::new(),
         degen_commits: Vec::new(),
         local_degen_seen: HashSet::new(),
@@ -3332,6 +4058,7 @@ fn run_leaf_1t_phase<'a, 'raw: 'a>(
         idx_buf: &mut ws.idx_buf,
         canon_idx_buf: &mut ws.canon_idx_buf,
         orbit_scratch: &mut ws.orbit_scratch,
+        lip_scratch: &mut ws.lip_scratch,
         diag: &mut ws.diag,
         prof: &mut ws.prof,
     };
@@ -3382,6 +4109,7 @@ fn run_leaf_1t_phase<'a, 'raw: 'a>(
         axis_energy: backend.axis_energy,
         samples: backend.samples,
         leaf_count: backend.leaf_count,
+        leaf_lipschitz: backend.leaf_lipschitz,
         leaf_regions: backend.leaf_regions,
         leaf_regions_bytes: backend.leaf_regions_bytes,
         degen_commits: backend.degen_commits,
@@ -3432,6 +4160,9 @@ fn execute_leaf<'a, 'raw: 'a>(
     compute_primal_laws: bool,
     is_psd_or_lp: bool,
     count_only: bool,
+    lipschitz_only: bool,
+    lip_output_map: Option<&'a OutputMap>,
+    lip_row_indices: Option<&'a [usize]>,
     max_memory_bytes: Option<usize>,
     leaf_mem_cap: Option<usize>,
     sink_bytes_committed: usize,
@@ -3442,12 +4173,12 @@ fn execute_leaf<'a, 'raw: 'a>(
     leaf_budget_for_children: usize,
     mut task: LeafTask,
     ws: &mut LeafWorkerState<'a, 'raw>,
-) -> Result<LeafOutcome, (SolveStatus, Option<LeafCommit>)> {
+) -> Result<LeafOutcome, (SolveStatus, Option<LeafCommit>, Option<LeafLipschitzAcc>)> {
     if stop_flag.load(Ordering::Acquire) {
-        return Err((SolveStatus::TimeLimitReached, None));
+        return Err((SolveStatus::TimeLimitReached, None, None));
     }
     if deadline.is_some_and(|dl| Instant::now() >= dl) {
-        return Err((SolveStatus::TimeLimitReached, None));
+        return Err((SolveStatus::TimeLimitReached, None, None));
     }
     let is_depth0 = task.leaf_box.depth == 0;
     let seed_key = task.seed_key.take();
@@ -3463,6 +4194,9 @@ fn execute_leaf<'a, 'raw: 'a>(
         compute_primal_laws,
         is_psd_or_lp,
         count_only,
+        lipschitz_only,
+        lip_output_map,
+        lip_row_indices,
         max_memory_bytes,
         leaf_mem_cap,
         sink_bytes_committed,
@@ -3482,23 +4216,44 @@ fn execute_leaf<'a, 'raw: 'a>(
     drop(out.cold_q);
 
     if let Some(st) = out.err {
+        let mut partial_lip = if lipschitz_only {
+            let mut acc = out.leaf_lipschitz.clone();
+            merge_degen_lipschitz(&mut acc, &out.degen_commits);
+            (acc.n_regions > 0).then_some(acc)
+        } else {
+            None
+        };
         let partial = if is_depth0 && st == SolveStatus::TimeLimitReached {
+            partial_lip = None;
             Some(LeafCommit {
                 count: out.leaf_count,
+                lipschitz: out.leaf_lipschitz,
                 regions: out.leaf_regions,
                 degen_commits: out.degen_commits,
                 count_only,
+                lipschitz_only,
             })
         } else {
             None
         };
-        return Err((st, partial));
+        return Err((st, partial, partial_lip));
     }
     if stop_flag.load(Ordering::Acquire) {
-        return Err((SolveStatus::TimeLimitReached, None));
+        let partial_lip = if lipschitz_only {
+            let mut acc = out.leaf_lipschitz;
+            merge_degen_lipschitz(&mut acc, &out.degen_commits);
+            (acc.n_regions > 0).then_some(acc)
+        } else {
+            None
+        };
+        return Err((SolveStatus::TimeLimitReached, None, partial_lip));
     }
 
     if out.budget_hit {
+        let mut split_lipschitz = out.leaf_lipschitz;
+        if lipschitz_only {
+            merge_degen_lipschitz(&mut split_lipschitz, &out.degen_commits);
+        }
         drop(out.leaf_regions);
         drop(out.degen_commits);
         let (split_box, split_samples) = if let Some(fs) = full_sym {
@@ -3526,15 +4281,20 @@ fn execute_leaf<'a, 'raw: 'a>(
             visited_count,
             owned_count: out.n_owned_cells,
             mem_split: out.mem_split,
+            split_levels: out.split_levels,
+            leaf_box: task.leaf_box,
+            split_lipschitz,
         });
     }
 
     Ok(LeafOutcome::Committed {
         commit: LeafCommit {
             count: out.leaf_count,
+            lipschitz: out.leaf_lipschitz,
             regions: out.leaf_regions,
             degen_commits: out.degen_commits,
             count_only,
+            lipschitz_only,
         },
         visited_count,
         owned_count: out.n_owned_cells,
@@ -3547,6 +4307,7 @@ fn execute_leaf<'a, 'raw: 'a>(
 
 struct WorkerRoundOutput {
     leaf_count: LeafCountAcc,
+    leaf_lipschitz: LeafLipschitzAcc,
     leaf_regions: Vec<PreparedRegion>,
     degen_commits: Vec<LeafDegenCommit>,
     samples: Vec<CenterSample>,
@@ -3658,6 +4419,9 @@ struct PoolShared<'a, 'raw> {
     compute_primal_laws: bool,
     is_psd_or_lp: bool,
     count_only: bool,
+    lipschitz_only: bool,
+    lip_output_map: Option<OutputMap>,
+    lip_row_indices: Option<Vec<usize>>,
     max_memory_bytes: Option<usize>,
     leaf_mem_cap: Option<usize>,
     warm_global_hard: usize,
@@ -3707,9 +4471,19 @@ impl<'a, 'raw> PoolShared<'a, 'raw> {
 
     #[inline]
     fn shared_overhead_bytes(&self) -> usize {
+        let lip_om_b = self.lip_output_map.as_ref().map_or(0, |om| {
+            om.c.capacity()
+                .saturating_add(om.d.capacity())
+                .saturating_mul(std::mem::size_of::<f64>())
+        });
+        let lip_rows_b = self.lip_row_indices.as_ref().map_or(0, |r| {
+            r.capacity().saturating_mul(std::mem::size_of::<usize>())
+        });
         self.base_overhead_bytes
             .saturating_add(self.canon_cache_bytes.load(Ordering::Relaxed))
             .saturating_add(self.degen_emitted_bytes.load(Ordering::Relaxed))
+            .saturating_add(lip_om_b)
+            .saturating_add(lip_rows_b)
     }
 }
 
@@ -3750,6 +4524,7 @@ struct CoarseLeafWorker<'s, 'a, 'raw> {
     samples: Vec<CenterSample>,
     axis_energy: Vec<f64>,
     leaf_count: LeafCountAcc,
+    leaf_lipschitz: LeafLipschitzAcc,
     leaf_regions: Vec<PreparedRegion>,
     degen_commits: Vec<LeafDegenCommit>,
     local_degen_seen: HashSet<ActiveSetKey>,
@@ -3787,6 +4562,7 @@ impl<'s, 'a, 'raw: 'a> CoarseLeafWorker<'s, 'a, 'raw> {
         self.ws.canon_kkt_ws.evict_optional_caches();
         self.ws.visited_l1.evict();
         self.ws.orbit_scratch.clear_and_shrink();
+        self.ws.lip_scratch.clear_and_shrink();
         let mut freed_local = 0usize;
         for entry in &mut self.pending_children {
             freed_local =
@@ -3946,7 +4722,7 @@ impl<'s, 'a, 'raw: 'a> CoarseLeafWorker<'s, 'a, 'raw> {
             return Ok(());
         };
         let overhead = self.pool.shared_overhead_bytes();
-        if !self.pool.count_only {
+        if !self.pool.count_only && !self.pool.lipschitz_only {
             let committed_plus_leaf = self
                 .leaf
                 .sink_bytes_committed
@@ -4143,6 +4919,9 @@ impl<'s, 'a, 'raw: 'a> CoarseLeafWorker<'s, 'a, 'raw> {
             compute_primal_laws: self.pool.compute_primal_laws,
             is_psd_or_lp: self.pool.is_psd_or_lp,
             count_only: self.pool.count_only,
+            lipschitz_only: self.pool.lipschitz_only,
+            lip_output_map: self.pool.lip_output_map.as_ref(),
+            lip_row_indices: self.pool.lip_row_indices.as_deref(),
             deadline: self.pool.deadline,
         }
     }
@@ -4170,8 +4949,10 @@ impl<'s, 'a, 'raw: 'a> CoarseLeafWorker<'s, 'a, 'raw> {
             &mut self.ws.canon_kkt_ws,
             &mut self.ws.canon_idx_buf,
             &mut self.ws.orbit_scratch,
+            &mut self.ws.lip_scratch,
             &mut self.ws.prof,
             &mut self.leaf_count,
+            &mut self.leaf_lipschitz,
             &mut self.leaf_regions,
         )?;
         if added > 0 {
@@ -4207,6 +4988,7 @@ impl<'s, 'a, 'raw: 'a> CoarseLeafWorker<'s, 'a, 'raw> {
             &mut self.ws.canon_minrep_ws,
             &mut self.ws.canon_idx_buf,
             &mut self.ws.orbit_scratch,
+            &mut self.ws.lip_scratch,
             &mut self.ws.diag,
             &mut self.ws.prof,
             |pt, key| {
@@ -4250,6 +5032,7 @@ impl<'s, 'a, 'raw: 'a> CoarseLeafWorker<'s, 'a, 'raw> {
             },
             &mut self.local_degen_seen,
             &mut self.leaf_count,
+            &mut self.leaf_lipschitz,
             &mut self.leaf_regions,
             &mut self.degen_commits,
         )?;
@@ -4301,6 +5084,7 @@ impl<'s, 'a, 'raw: 'a> CoarseLeafWorker<'s, 'a, 'raw> {
         self.flush_pending_clauses();
         WorkerRoundOutput {
             leaf_count: self.leaf_count,
+            leaf_lipschitz: self.leaf_lipschitz,
             leaf_regions: self.leaf_regions,
             degen_commits: self.degen_commits,
             samples: self.samples,
@@ -4472,8 +5256,15 @@ where
     fn emit_prepared_regions(&mut self, batch: Vec<PreparedRegion>) -> Result<(), SolveStatus> {
         let added = emit_prepared_regions_common(
             self.pool.count_only,
+            self.pool.lipschitz_only,
+            self.pool.base_prob.n_orig,
+            self.pool.base_prob.p_orig,
+            self.pool.lip_output_map.as_ref(),
+            self.pool.lip_row_indices.as_deref(),
+            &mut self.ws.lip_scratch,
             batch,
             &mut self.leaf_count,
+            &mut self.leaf_lipschitz,
             &mut self.leaf_regions,
         );
         if added > 0 {
@@ -4484,6 +5275,36 @@ where
             self.check_non_count_mem_hard()?;
         }
         Ok(())
+    }
+
+    #[inline]
+    fn is_clipped_leaf(&self) -> bool {
+        self.leaf.leaf_box.has_any_artificial_cut()
+    }
+
+    fn emit_clipped_deferred_region(
+        &mut self,
+        sys: &KktSystem,
+        facets: &FacetBatch,
+        reason: String,
+    ) -> Result<(), SolveStatus> {
+        if !self.leaf.leaf_box.has_any_artificial_cut() {
+            return Err(SolveStatus::NumericalError { reason });
+        }
+        if self.leaf.pool.is_stopped() {
+            return Ok(());
+        }
+        self.local_region_delta += 1;
+        let p_eff = self.pool.base_prob.p_eff;
+        if self.leaf.allow_split {
+            accumulate_axis_energy(
+                facets,
+                self.pool.base_prob.k_th_norm,
+                p_eff,
+                &mut self.axis_energy,
+            );
+        }
+        self.emit_slow_cross_cut(&sys.key, facets.len(), sys.is_degen_primal)
     }
 
     fn prepare_and_emit_regions(
@@ -4558,9 +5379,17 @@ fn commit_to_sink(
                     k_active,
                     radius,
                     used_qr,
+                    ambiguous_radius_kept,
                 } = dc.payload
                 {
-                    acc.add_regions(mult, n_facets, k_active, radius, used_qr);
+                    acc.add_regions(
+                        mult,
+                        n_facets,
+                        k_active,
+                        radius,
+                        used_qr,
+                        ambiguous_radius_kept,
+                    );
                 }
             }
         }
@@ -4586,6 +5415,7 @@ fn commit_to_sink(
                         });
                     }
                     total_diag.n_regions += allow;
+                    total_diag.n_ambiguous_radius_kept += acc.n_ambiguous_radius_kept.min(allow);
                 }
                 return Err(SolveStatus::RegionLimitReached);
             }
@@ -4607,6 +5437,61 @@ fn commit_to_sink(
             });
         }
         total_diag.n_regions += acc.n_regions;
+        total_diag.n_ambiguous_radius_kept += acc.n_ambiguous_radius_kept;
+        return Ok(());
+    }
+
+    if commit.lipschitz_only {
+        let mut acc = commit.lipschitz;
+        for dc in commit.degen_commits {
+            if !degen_emitted.contains(&dc.canon_key) {
+                if let Some(out) = newly_emitted.as_deref_mut() {
+                    out.push(dc.canon_key.clone());
+                }
+                degen_emitted.insert(dc.canon_key);
+                if let LeafDegenPayload::Lipschitz(da) = dc.payload {
+                    acc.merge_from(&da);
+                }
+            }
+        }
+        if acc.n_regions == 0 {
+            return Ok(());
+        }
+        if let Some(max_r) = limits.max_regions {
+            if total_diag.n_regions.saturating_add(acc.n_regions) > max_r {
+                let allow = max_r.saturating_sub(total_diag.n_regions);
+                let mut summary = acc.to_summary();
+                if allow > 0 {
+                    summary.n_regions = allow;
+                    summary.worst_region_idx = summary.worst_region_idx.filter(|&i| i < allow);
+                    if !sink.accept_lipschitz_summary_ex(&summary) {
+                        return Err(SolveStatus::NumericalError {
+                            reason:
+                                "lipschitz-only RegionSink declined accept_lipschitz_summary_ex during commit"
+                                    .to_string(),
+                        });
+                    }
+                    total_diag.n_regions += allow;
+                    total_diag.n_ambiguous_radius_kept += acc.n_ambiguous_radius_kept.min(allow);
+                } else {
+                    sink.observe_lipschitz_bound_ex(&summary);
+                }
+                return Err(SolveStatus::RegionLimitReached);
+            }
+        }
+        let summary = acc.to_summary();
+        let t_emit = prof.start();
+        let ok = sink.accept_lipschitz_summary_ex(&summary);
+        prof.stop(PhaseBucket::ExpEmit, t_emit);
+        if !ok {
+            return Err(SolveStatus::NumericalError {
+                reason:
+                    "lipschitz-only RegionSink declined accept_lipschitz_summary_ex during commit"
+                        .to_string(),
+            });
+        }
+        total_diag.n_regions += acc.n_regions;
+        total_diag.n_ambiguous_radius_kept += acc.n_ambiguous_radius_kept;
         return Ok(());
     }
 
@@ -4633,6 +5518,9 @@ fn commit_to_sink(
         sink.on_region(&view)?;
         prof.stop(PhaseBucket::ExpEmit, t_emit);
         total_diag.n_regions += 1;
+        if prep.ambiguous_radius_kept {
+            total_diag.n_ambiguous_radius_kept += 1;
+        }
         Ok(())
     };
 
@@ -4661,6 +5549,8 @@ fn merge_diag(dst: &mut SolveDiagnostics, src: &SolveDiagnostics) {
     dst.n_licq += src.n_licq;
     dst.n_zero_vol_skipped += src.n_zero_vol_skipped;
     dst.n_thin_traversed += src.n_thin_traversed;
+    dst.n_ambiguous_radius_kept += src.n_ambiguous_radius_kept;
+    dst.n_ambiguous_radius_thin += src.n_ambiguous_radius_thin;
     dst.n_ray_rescues += src.n_ray_rescues;
     dst.n_ray_probes += src.n_ray_probes;
     dst.inward_probes += src.inward_probes;
@@ -4682,6 +5572,7 @@ pub(crate) fn run_domain_decomp(
     z2_sym: Option<(&SymmetryGroup, usize)>,
     dedup_aliases: &[(usize, usize)],
     r_cut: f64,
+    strict_radius_cut: bool,
     compute_primal_laws: bool,
     limits: &ResourceLimits,
     deadline: Option<Instant>,
@@ -4693,14 +5584,29 @@ pub(crate) fn run_domain_decomp(
     let n_threads = n_threads.max(1);
     let root_budget = root_budget.max(1);
     let leaf_budget = leaf_budget.max(1);
-    // Only engage bulk count-only mode when the sink advertises both `is_count_only` and
-    // read-only `supports_count_summary`; custom sinks overriding only `is_count_only() -> true`
+    // Only engage bulk O(1) streaming mode when the sink advertises both `is_*_only` and
+    // read-only `supports_*_summary`; custom sinks overriding only `is_*_only() -> true`
     // safely materialize and receive every region via `on_region` without spurious probe calls.
     let count_only = sink.is_count_only() && sink.supports_count_summary();
+    let lipschitz_only =
+        !count_only && sink.is_lipschitz_only() && sink.supports_lipschitz_summary();
+    let streaming_o1 = count_only || lipschitz_only;
+    let lip_output_map = if lipschitz_only {
+        sink.lipschitz_output_map().cloned()
+    } else {
+        None
+    };
+    let lip_row_indices = if lipschitz_only {
+        sink.lipschitz_row_indices().map(|r| r.to_vec())
+    } else {
+        None
+    };
     let max_memory_bytes = limits.max_memory_bytes.filter(|&m| m > 0);
-    let leaf_mem_cap =
-        max_memory_bytes.map(|m| compute_leaf_mem_cap(m, count_only, n_threads, base_prob.m_ineq));
     let trace_enabled = std::env::var_os("EMPQP_DECOMP_TRACE").is_some();
+    let progress_enabled =
+        sink.live_max_l2().is_some() || std::env::var_os("EMPQP_PROGRESS").is_some();
+    let decomp_start = Instant::now();
+    let mut last_progress = decomp_start;
     let is_psd_or_lp = matches!(
         base_prob.class,
         ProblemClass::PositiveSemidefiniteQp | ProblemClass::LinearProgram
@@ -4715,8 +5621,20 @@ pub(crate) fn run_domain_decomp(
     };
 
     let mut template_kkt = KktWorkspace::new(base_prob);
+    template_kkt.set_strict_radius_cut(strict_radius_cut);
     template_kkt.set_warm_page_cap_for_mem_limit(max_memory_bytes);
     let shared_precomp_bytes = template_kkt.shared_precomp_bytes();
+    let per_worker_warm_est = est_warm_worker_ws_bytes(base_prob, &template_kkt);
+    let n_threads = compute_effective_decomp_threads(
+        n_threads,
+        max_memory_bytes,
+        streaming_o1,
+        base_prob.m_ineq,
+        shared_precomp_bytes,
+        per_worker_warm_est,
+    );
+    let leaf_mem_cap = max_memory_bytes
+        .map(|m| compute_leaf_mem_cap(m, streaming_o1, n_threads, base_prob.m_ineq));
     // Any symmetry group (`|G| >= 2`) with a verified `Z_2` axis-flip involution runs at full
     // `|G|` on the uncut `depth = 0` root (zero premature cut-plane clipping or marginal-sliver
     // jitter), and falls back smoothly to its `Z_2` half-box only if a split is triggered.
@@ -4883,6 +5801,9 @@ pub(crate) fn run_domain_decomp(
                 compute_primal_laws,
                 is_psd_or_lp,
                 count_only,
+                lipschitz_only,
+                lip_output_map.as_ref(),
+                lip_row_indices.as_deref(),
                 max_memory_bytes,
                 leaf_mem_cap,
                 sink_b,
@@ -4901,8 +5822,27 @@ pub(crate) fn run_domain_decomp(
                     visited_count,
                     owned_count,
                     mem_split,
+                    split_levels,
+                    leaf_box,
+                    split_lipschitz,
                 }) => {
+                    if lipschitz_only && split_lipschitz.n_regions > 0 {
+                        let summary = split_lipschitz.to_summary();
+                        sink.observe_lipschitz_bound_ex(&summary);
+                    }
                     trace.record_split(visited_count, mem_split);
+                    log_split_progress(
+                        trace_enabled,
+                        sink,
+                        trace.leaves_split,
+                        leaf_box.depth,
+                        visited_count,
+                        owned_count,
+                        total_diag.n_regions,
+                        decomp_start.elapsed().as_secs_f64(),
+                        split_levels,
+                        &leaf_box,
+                    );
                     if max_memory_bytes.is_some() && mem_split {
                         consec_mem_splits_no_commit += 1;
                         if owned_count == 0 {
@@ -4943,8 +5883,16 @@ pub(crate) fn run_domain_decomp(
                         run_res = Err(st);
                         break;
                     }
+                    maybe_log_commit_progress(
+                        progress_enabled,
+                        sink,
+                        trace.leaves_committed,
+                        total_diag.n_regions,
+                        decomp_start,
+                        &mut last_progress,
+                    );
                 }
-                Err((st, partial_opt)) => {
+                Err((st, partial_opt, partial_lip_opt)) => {
                     if let Some(partial) = partial_opt {
                         let _ = commit_to_sink(
                             partial,
@@ -4956,6 +5904,11 @@ pub(crate) fn run_domain_decomp(
                             &mut total_diag,
                             &mut ws.prof,
                         );
+                    } else if let Some(lip) = partial_lip_opt {
+                        if lipschitz_only && lip.n_regions > 0 {
+                            let summary = lip.to_summary();
+                            sink.observe_lipschitz_bound_ex(&summary);
+                        }
                     }
                     run_res = Err(st);
                     break;
@@ -4966,6 +5919,8 @@ pub(crate) fn run_domain_decomp(
         ws.prof.stop_solve(t_solve);
         ws.diag.n_lp_calls +=
             ws.leaf_kkt_ws.cheb_scratch.n_lp_calls + ws.canon_kkt_ws.cheb_scratch.n_lp_calls;
+        ws.diag.n_ambiguous_radius_thin +=
+            ws.leaf_kkt_ws.n_ambiguous_radius_thin + ws.canon_kkt_ws.n_ambiguous_radius_thin;
         merge_diag(&mut total_diag, &ws.diag);
         let scratch = shared_precomp_bytes
             .saturating_add(degen_set_bytes(&degen_emitted, base_prob.m_ineq))
@@ -5011,6 +5966,9 @@ pub(crate) fn run_domain_decomp(
         compute_primal_laws,
         is_psd_or_lp,
         count_only,
+        lipschitz_only,
+        lip_output_map,
+        lip_row_indices,
         max_memory_bytes,
         leaf_mem_cap,
         warm_global_hard,
@@ -5154,6 +6112,7 @@ pub(crate) fn run_domain_decomp(
                                 samples: Vec::new(),
                                 axis_energy: vec![0.0; pool_ref.base_prob.p_eff],
                                 leaf_count: LeafCountAcc::default(),
+                                leaf_lipschitz: LeafLipschitzAcc::default(),
                                 leaf_regions: Vec::new(),
                                 degen_commits: Vec::new(),
                                 local_degen_seen: HashSet::new(),
@@ -5186,6 +6145,8 @@ pub(crate) fn run_domain_decomp(
                         ws.prof.stop_solve(t_solve);
                         ws.diag.n_lp_calls += ws.leaf_kkt_ws.cheb_scratch.n_lp_calls
                             + ws.canon_kkt_ws.cheb_scratch.n_lp_calls;
+                        ws.diag.n_ambiguous_radius_thin += ws.leaf_kkt_ws.n_ambiguous_radius_thin
+                            + ws.canon_kkt_ws.n_ambiguous_radius_thin;
                         panic_guard.armed = false;
                         (ws.diag, ws.prof.stats())
                     })
@@ -5260,6 +6221,9 @@ pub(crate) fn run_domain_decomp(
                 compute_primal_laws,
                 is_psd_or_lp,
                 count_only,
+                lipschitz_only,
+                pool.lip_output_map.as_ref(),
+                pool.lip_row_indices.as_deref(),
                 max_memory_bytes,
                 leaf_mem_cap,
                 sink_b,
@@ -5307,18 +6271,25 @@ pub(crate) fn run_domain_decomp(
                     let _ = commit_and_publish(
                         LeafCommit {
                             count: w_out.leaf_count,
+                            lipschitz: w_out.leaf_lipschitz,
                             regions: w_out.leaf_regions,
                             degen_commits: w_out.degen_commits,
                             count_only,
+                            lipschitz_only,
                         },
                         false,
                     );
+                } else if lipschitz_only {
+                    observe_leaf_lipschitz(sink, &w_out.leaf_lipschitz, &w_out.degen_commits);
                 }
                 main_err = Some(st);
                 break;
             }
 
             if w_out.budget_hit {
+                if lipschitz_only {
+                    observe_leaf_lipschitz(sink, &w_out.leaf_lipschitz, &w_out.degen_commits);
+                }
                 let vlen = w_out.visited.len();
                 let owned_w = w_out.n_owned_cells;
                 drop((
@@ -5329,6 +6300,18 @@ pub(crate) fn run_domain_decomp(
                     w_out.degen_commits,
                 ));
                 trace.record_split(vlen, w_out.mem_split);
+                log_split_progress(
+                    trace_enabled,
+                    sink,
+                    trace.leaves_split,
+                    task.leaf_box.depth,
+                    vlen,
+                    owned_w,
+                    total_diag.n_regions,
+                    decomp_start.elapsed().as_secs_f64(),
+                    w_out.split_levels,
+                    &task.leaf_box,
+                );
                 if max_memory_bytes.is_some() && w_out.mem_split {
                     consec_mem_splits_no_commit += 1;
                     if owned_w == 0 {
@@ -5378,14 +6361,24 @@ pub(crate) fn run_domain_decomp(
                 trace.record_commit(vlen, w_out.n_owned_cells);
                 let commit = LeafCommit {
                     count: w_out.leaf_count,
+                    lipschitz: w_out.leaf_lipschitz,
                     regions: w_out.leaf_regions,
                     degen_commits: w_out.degen_commits,
                     count_only,
+                    lipschitz_only,
                 };
                 if let Err(st) = commit_and_publish(commit, true) {
                     main_err = Some(st);
                     break;
                 }
+                maybe_log_commit_progress(
+                    progress_enabled,
+                    sink,
+                    trace.leaves_committed,
+                    total_diag.n_regions,
+                    decomp_start,
+                    &mut last_progress,
+                );
                 continue;
             }
 
@@ -5489,32 +6482,58 @@ pub(crate) fn run_domain_decomp(
             if let Some(st) = pool_abort.or(leaf_abort) {
                 trace.visited_all = trace.visited_all.saturating_add(leaf_visited_count);
                 if is_depth0 && st == SolveStatus::TimeLimitReached {
-                    let (mut c, mut regs, mut deg) =
-                        (w_out.leaf_count, w_out.leaf_regions, w_out.degen_commits);
+                    let (mut c, mut lip, mut regs, mut deg) = (
+                        w_out.leaf_count,
+                        w_out.leaf_lipschitz,
+                        w_out.leaf_regions,
+                        w_out.degen_commits,
+                    );
                     for o in round_outs {
                         c.merge_from(&o.leaf_count);
+                        lip.merge_from(&o.leaf_lipschitz);
                         regs.extend(o.leaf_regions);
                         deg.extend(o.degen_commits);
                     }
                     let _ = commit_and_publish(
                         LeafCommit {
                             count: c,
+                            lipschitz: lip,
                             regions: regs,
                             degen_commits: deg,
                             count_only,
+                            lipschitz_only,
                         },
                         false,
                     );
+                } else if lipschitz_only {
+                    let mut merged_lip = w_out.leaf_lipschitz;
+                    merge_degen_lipschitz(&mut merged_lip, &w_out.degen_commits);
+                    for o in round_outs {
+                        merged_lip.merge_from(&o.leaf_lipschitz);
+                        merge_degen_lipschitz(&mut merged_lip, &o.degen_commits);
+                    }
+                    if merged_lip.n_regions > 0 {
+                        let summary = merged_lip.to_summary();
+                        sink.observe_lipschitz_bound_ex(&summary);
+                    }
                 }
                 main_err = Some(st);
                 break;
             }
 
             if leaf_budget_hit {
+                let mut merged_lip = w_out.leaf_lipschitz;
+                if lipschitz_only {
+                    merge_degen_lipschitz(&mut merged_lip, &w_out.degen_commits);
+                }
                 drop((w_out.leaf_regions, w_out.degen_commits));
                 let (mut merged_samples, mut merged_energy, mut owned_tot) =
                     (w_out.samples, w_out.axis_energy, w_out.n_owned_cells);
                 for o in round_outs {
+                    if lipschitz_only {
+                        merged_lip.merge_from(&o.leaf_lipschitz);
+                        merge_degen_lipschitz(&mut merged_lip, &o.degen_commits);
+                    }
                     owned_tot = owned_tot.saturating_add(o.owned_count);
                     if merged_samples.len() < MAX_SPLIT_SAMPLES {
                         let rem = MAX_SPLIT_SAMPLES - merged_samples.len();
@@ -5524,7 +6543,23 @@ pub(crate) fn run_domain_decomp(
                         merged_energy[d] += o.axis_energy[d];
                     }
                 }
+                if lipschitz_only && merged_lip.n_regions > 0 {
+                    let summary = merged_lip.to_summary();
+                    sink.observe_lipschitz_bound_ex(&summary);
+                }
                 trace.record_split(leaf_visited_count, leaf_mem_split);
+                log_split_progress(
+                    trace_enabled,
+                    sink,
+                    trace.leaves_split,
+                    task.leaf_box.depth,
+                    leaf_visited_count,
+                    owned_tot,
+                    total_diag.n_regions,
+                    decomp_start.elapsed().as_secs_f64(),
+                    leaf_split_levels,
+                    &task.leaf_box,
+                );
                 if max_memory_bytes.is_some() && leaf_mem_split {
                     consec_mem_splits_no_commit += 1;
                     if owned_tot == 0 {
@@ -5541,22 +6576,6 @@ pub(crate) fn run_domain_decomp(
                     }
                 } else {
                     consec_zero_owned_mem_splits = 0;
-                }
-                if trace_enabled {
-                    let widths: Vec<f64> = (0..task.leaf_box.p())
-                        .map(|d| {
-                            ((task.leaf_box.ub[d] - task.leaf_box.lb[d]) * 1000.0).round() / 1000.0
-                        })
-                        .collect();
-                    eprintln!(
-                        "  [split #{}] depth={} visited={} owned={} levels={} widths={:?}",
-                        trace.leaves_split,
-                        task.leaf_box.depth,
-                        leaf_visited_count,
-                        owned_tot,
-                        leaf_split_levels,
-                        widths
-                    );
                 }
                 let (split_box, split_samples) =
                     if let Some(fs) = use_full_sym.then_some(full_sym_root).flatten() {
@@ -5582,14 +6601,22 @@ pub(crate) fn run_domain_decomp(
                 continue;
             }
 
-            let (mut merged_count, mut merged_regions, mut merged_degen, mut leaf_owned) = (
+            let (
+                mut merged_count,
+                mut merged_lip,
+                mut merged_regions,
+                mut merged_degen,
+                mut leaf_owned,
+            ) = (
                 w_out.leaf_count,
+                w_out.leaf_lipschitz,
                 w_out.leaf_regions,
                 w_out.degen_commits,
                 w_out.n_owned_cells,
             );
             for o in round_outs {
                 merged_count.merge_from(&o.leaf_count);
+                merged_lip.merge_from(&o.leaf_lipschitz);
                 merged_regions.extend(o.leaf_regions);
                 merged_degen.extend(o.degen_commits);
                 leaf_owned = leaf_owned.saturating_add(o.owned_count);
@@ -5599,14 +6626,24 @@ pub(crate) fn run_domain_decomp(
             trace.record_commit(leaf_visited_count, leaf_owned);
             let commit = LeafCommit {
                 count: merged_count,
+                lipschitz: merged_lip,
                 regions: merged_regions,
                 degen_commits: merged_degen,
                 count_only,
+                lipschitz_only,
             };
             if let Err(st) = commit_and_publish(commit, true) {
                 main_err = Some(st);
                 break;
             }
+            maybe_log_commit_progress(
+                progress_enabled,
+                sink,
+                trace.leaves_committed,
+                total_diag.n_regions,
+                decomp_start,
+                &mut last_progress,
+            );
         }
 
         // Clean shutdown of persistent worker pool.
@@ -5619,6 +6656,8 @@ pub(crate) fn run_domain_decomp(
         main_ws.prof.stop_solve(t_main_solve);
         main_ws.diag.n_lp_calls += main_ws.leaf_kkt_ws.cheb_scratch.n_lp_calls
             + main_ws.canon_kkt_ws.cheb_scratch.n_lp_calls;
+        main_ws.diag.n_ambiguous_radius_thin += main_ws.leaf_kkt_ws.n_ambiguous_radius_thin
+            + main_ws.canon_kkt_ws.n_ambiguous_radius_thin;
         main_guard.armed = false;
 
         let mut out = Vec::with_capacity(handles.len());
@@ -5839,6 +6878,9 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
+                None,
+                None,
                 None,
                 None,
                 0,
@@ -5886,6 +6928,9 @@ mod tests {
                 false,
                 false,
                 true,
+                false,
+                None,
+                None,
                 None,
                 None,
                 0,
@@ -6631,6 +7676,9 @@ mod tests {
             true,
             false,
             false,
+            false,
+            None,
+            None,
             None,
             None,
             0,
@@ -6647,7 +7695,7 @@ mod tests {
                 assert!(commit.regions.is_empty());
             }
             Ok(LeafOutcome::Split { .. }) => panic!("oblique thin leaf must not split"),
-            Err((st, _)) => panic!("false-positive abort on oblique thin strip: {st:?}"),
+            Err((st, _, _)) => panic!("false-positive abort on oblique thin strip: {st:?}"),
         }
 
         // Full solve on `[-1, 1]^2` under monolithic and forced-decomp modes MUST return Solved(0).

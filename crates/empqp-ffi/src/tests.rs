@@ -1,7 +1,7 @@
 //! Rust-side FFI integration and ABI layout tests for `empqp-ffi`.
 
-use std::ffi::{CStr, CString};
-use std::mem::{align_of, size_of};
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::mem::{align_of, offset_of, size_of};
 use std::ptr;
 
 use crate::*;
@@ -84,7 +84,12 @@ unsafe fn build_test_problem(with_output_map: bool) -> *mut EmpqpProblem {
 
 #[test]
 fn test_abi_version_and_struct_layouts() {
-    assert_eq!(empqp_abi_version(), 0x0001_0000);
+    assert_eq!(EMPQP_ABI_VERSION_1_0, 0x0001_0000);
+    assert_eq!(EMPQP_ABI_VERSION_1_1, 0x0001_0001);
+    assert_eq!(EMPQP_ABI_VERSION, EMPQP_ABI_VERSION_1_1);
+    assert_eq!(empqp_abi_version(), 0x0001_0001);
+
+    // v1.0.0 structs: 100% binary backward compatibility frozen forever.
     assert_eq!(size_of::<EmpqpSolveConfig>(), 64);
     assert_eq!(align_of::<EmpqpSolveConfig>(), 8);
     assert_eq!(size_of::<EmpqpSolveStats>(), 112);
@@ -95,6 +100,178 @@ fn test_abi_version_and_struct_layouts() {
     assert_eq!(align_of::<EmpqpCodegenOptions>(), 8);
     assert_eq!(size_of::<EmpqpCodegenWcet>(), 136);
     assert_eq!(align_of::<EmpqpCodegenWcet>(), 8);
+
+    // v1.1.0 structs: strict descending alignment, zero implicit padding, exact offsets.
+    assert_eq!(size_of::<EmpqpSolveConfigEx>(), 72);
+    assert_eq!(align_of::<EmpqpSolveConfigEx>(), 8);
+    assert_eq!(offset_of!(EmpqpSolveConfigEx, radius), 0);
+    assert_eq!(offset_of!(EmpqpSolveConfigEx, timeout_s), 8);
+    assert_eq!(offset_of!(EmpqpSolveConfigEx, max_mem_bytes), 16);
+    assert_eq!(offset_of!(EmpqpSolveConfigEx, max_regions), 24);
+    assert_eq!(offset_of!(EmpqpSolveConfigEx, decomp_budget), 32);
+    assert_eq!(offset_of!(EmpqpSolveConfigEx, threads), 40);
+    assert_eq!(offset_of!(EmpqpSolveConfigEx, sink_mode), 44);
+    assert_eq!(offset_of!(EmpqpSolveConfigEx, verify_flag), 48);
+    assert_eq!(offset_of!(EmpqpSolveConfigEx, compute_primal_laws), 52);
+    assert_eq!(offset_of!(EmpqpSolveConfigEx, compute_duals), 56);
+    assert_eq!(offset_of!(EmpqpSolveConfigEx, compute_value_fn), 60);
+    assert_eq!(offset_of!(EmpqpSolveConfigEx, strict_radius_cut), 64);
+    assert_eq!(offset_of!(EmpqpSolveConfigEx, reserved_flags), 68);
+
+    assert_eq!(size_of::<EmpqpSolveStatsEx>(), 448);
+    assert_eq!(align_of::<EmpqpSolveStatsEx>(), 8);
+    assert_eq!(offset_of!(EmpqpSolveStatsEx, n_regions), 0);
+    assert_eq!(offset_of!(EmpqpSolveStatsEx, n_thin_traversed), 64);
+    assert_eq!(
+        offset_of!(EmpqpSolveStatsEx, lipschitz_worst_region_idx),
+        96
+    );
+    assert_eq!(offset_of!(EmpqpSolveStatsEx, sink_bytes), 104);
+    assert_eq!(offset_of!(EmpqpSolveStatsEx, max_kkt_residual), 112);
+    assert_eq!(
+        offset_of!(EmpqpSolveStatsEx, lipschitz_max_spectral_norm),
+        144
+    );
+    assert_eq!(offset_of!(EmpqpSolveStatsEx, lipschitz_max_linf_norm), 168);
+    assert_eq!(offset_of!(EmpqpSolveStatsEx, solve_status), 176);
+    assert_eq!(offset_of!(EmpqpSolveStatsEx, verify_passed), 188);
+    assert_eq!(offset_of!(EmpqpSolveStatsEx, status_reason), 192);
+
+    let ptr_sz = size_of::<usize>();
+    assert_eq!(size_of::<EmpqpRegionCallbackView>(), 16 + 8 * ptr_sz + 8);
+    assert_eq!(align_of::<EmpqpRegionCallbackView>(), 8);
+    assert_eq!(offset_of!(EmpqpRegionCallbackView, region_idx), 0);
+    assert_eq!(offset_of!(EmpqpRegionCallbackView, cheb_radius_norm), 8);
+    assert_eq!(offset_of!(EmpqpRegionCallbackView, n_facets), 16);
+    assert_eq!(offset_of!(EmpqpRegionCallbackView, n_active), 16 + ptr_sz);
+    assert_eq!(
+        offset_of!(EmpqpRegionCallbackView, active_set),
+        16 + 2 * ptr_sz
+    );
+    assert_eq!(offset_of!(EmpqpRegionCallbackView, a_orig), 16 + 3 * ptr_sz);
+    assert_eq!(offset_of!(EmpqpRegionCallbackView, b_orig), 16 + 4 * ptr_sz);
+    assert_eq!(
+        offset_of!(EmpqpRegionCallbackView, cheb_center_orig),
+        16 + 5 * ptr_sz
+    );
+    assert_eq!(offset_of!(EmpqpRegionCallbackView, f_z), 16 + 6 * ptr_sz);
+    assert_eq!(offset_of!(EmpqpRegionCallbackView, g_z), 16 + 7 * ptr_sz);
+    assert_eq!(offset_of!(EmpqpRegionCallbackView, flags), 16 + 8 * ptr_sz);
+    assert_eq!(
+        offset_of!(EmpqpRegionCallbackView, _pad),
+        16 + 8 * ptr_sz + 4
+    );
+
+    assert_eq!(size_of::<EmpqpFairAuditReport>(), 120);
+    assert_eq!(align_of::<EmpqpFairAuditReport>(), 8);
+    assert_eq!(offset_of!(EmpqpFairAuditReport, n_emp_ge_1e7), 0);
+    assert_eq!(offset_of!(EmpqpFairAuditReport, n_distinct_laws_gt_1e6), 88);
+    assert_eq!(offset_of!(EmpqpFairAuditReport, runtime_secs), 96);
+    assert_eq!(offset_of!(EmpqpFairAuditReport, strict_status), 104);
+    assert_eq!(offset_of!(EmpqpFairAuditReport, relaxed_status), 108);
+    assert_eq!(offset_of!(EmpqpFairAuditReport, has_tier_b), 112);
+    assert_eq!(offset_of!(EmpqpFairAuditReport, is_strictly_convex), 116);
+
+    assert_eq!(size_of::<EmpqpEvaluatorMemoryReport>(), 112);
+    assert_eq!(align_of::<EmpqpEvaluatorMemoryReport>(), 8);
+    assert_eq!(offset_of!(EmpqpEvaluatorMemoryReport, super_tree_bytes), 0);
+    assert_eq!(offset_of!(EmpqpEvaluatorMemoryReport, total_bytes), 96);
+    assert_eq!(
+        offset_of!(EmpqpEvaluatorMemoryReport, bytes_per_region),
+        104
+    );
+
+    assert_eq!(size_of::<EmpqpEvaluatorWcetBounds>(), 120);
+    assert_eq!(align_of::<EmpqpEvaluatorWcetBounds>(), 8);
+    assert_eq!(offset_of!(EmpqpEvaluatorWcetBounds, n_regions), 0);
+    assert_eq!(offset_of!(EmpqpEvaluatorWcetBounds, cold_regions), 104);
+    assert_eq!(offset_of!(EmpqpEvaluatorWcetBounds, index_mode), 112);
+    assert_eq!(offset_of!(EmpqpEvaluatorWcetBounds, _pad), 116);
+
+    assert_eq!(size_of::<EmpqpCertTreeConfig>(), 48);
+    assert_eq!(align_of::<EmpqpCertTreeConfig>(), 8);
+    assert_eq!(offset_of!(EmpqpCertTreeConfig, max_leaves), 0);
+    assert_eq!(offset_of!(EmpqpCertTreeConfig, max_memory_bytes), 8);
+    assert_eq!(
+        offset_of!(EmpqpCertTreeConfig, max_cert_states_per_leaf),
+        16
+    );
+    assert_eq!(offset_of!(EmpqpCertTreeConfig, target_max_iters), 24);
+    assert_eq!(offset_of!(EmpqpCertTreeConfig, max_depth), 28);
+    assert_eq!(offset_of!(EmpqpCertTreeConfig, allow_oblique_splits), 32);
+    assert_eq!(offset_of!(EmpqpCertTreeConfig, n_threads), 36);
+    assert_eq!(offset_of!(EmpqpCertTreeConfig, reserved_flags), 40);
+    assert_eq!(offset_of!(EmpqpCertTreeConfig, _pad), 44);
+
+    assert_eq!(size_of::<EmpqpCertTreeReport>(), 72);
+    assert_eq!(align_of::<EmpqpCertTreeReport>(), 8);
+    assert_eq!(offset_of!(EmpqpCertTreeReport, certified_leaves), 0);
+    assert_eq!(offset_of!(EmpqpCertTreeReport, build_secs), 48);
+    assert_eq!(offset_of!(EmpqpCertTreeReport, max_depth), 56);
+    assert_eq!(offset_of!(EmpqpCertTreeReport, certified_max_iters), 60);
+    assert_eq!(offset_of!(EmpqpCertTreeReport, certified_max_k), 64);
+    assert_eq!(offset_of!(EmpqpCertTreeReport, all_certified), 68);
+
+    assert_eq!(size_of::<EmpqpCertQueryStats>(), 48);
+    assert_eq!(align_of::<EmpqpCertQueryStats>(), 8);
+    assert_eq!(offset_of!(EmpqpCertQueryStats, actual_flops), 0);
+    assert_eq!(offset_of!(EmpqpCertQueryStats, kkt_res), 8);
+    assert_eq!(offset_of!(EmpqpCertQueryStats, iters), 16);
+    assert_eq!(offset_of!(EmpqpCertQueryStats, adds), 20);
+    assert_eq!(offset_of!(EmpqpCertQueryStats, drops), 24);
+    assert_eq!(offset_of!(EmpqpCertQueryStats, exchanges), 28);
+    assert_eq!(offset_of!(EmpqpCertQueryStats, leaf_id), 32);
+    assert_eq!(offset_of!(EmpqpCertQueryStats, used_fallback), 36);
+    assert_eq!(offset_of!(EmpqpCertQueryStats, certified_leaf), 40);
+    assert_eq!(offset_of!(EmpqpCertQueryStats, ok), 44);
+
+    assert_eq!(size_of::<EmpqpCertBatchSummary>(), 64);
+    assert_eq!(align_of::<EmpqpCertBatchSummary>(), 8);
+    assert_eq!(offset_of!(EmpqpCertBatchSummary, n_queries), 0);
+    assert_eq!(offset_of!(EmpqpCertBatchSummary, budget_violations), 40);
+    assert_eq!(offset_of!(EmpqpCertBatchSummary, max_kkt_res), 48);
+    assert_eq!(offset_of!(EmpqpCertBatchSummary, max_iters), 56);
+    assert_eq!(offset_of!(EmpqpCertBatchSummary, _pad), 60);
+
+    assert_eq!(size_of::<EmpqpHybridMemoryReport>(), 40);
+    assert_eq!(align_of::<EmpqpHybridMemoryReport>(), 8);
+    assert_eq!(offset_of!(EmpqpHybridMemoryReport, top_k_regions), 0);
+    assert_eq!(offset_of!(EmpqpHybridMemoryReport, total_table_bytes), 32);
+
+    assert_eq!(size_of::<EmpqpCodegenOptionsEx>(), 88);
+    assert_eq!(align_of::<EmpqpCodegenOptionsEx>(), 8);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, tol_override), 0);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, ohdd_eps_frag), 8);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, law_dedup_tol), 16);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, index_mode), 24);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, scalar_type), 28);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, storage_scalar), 32);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, boundary_policy), 36);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, emit_static_asserts), 40);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, single_header), 44);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, clip_prune_saturated), 48);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, inline_node_limit), 52);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, fast_bst_max_nodes), 56);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, max_bvh_leaf_size), 60);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, ohdd_max_leaf), 64);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, ohdd_max_depth), 68);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, ohdd_max_nodes), 72);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, ohdd_enable_dag), 76);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, ohdd_max_dual), 80);
+    assert_eq!(offset_of!(EmpqpCodegenOptionsEx, reserved_flags), 84);
+
+    assert_eq!(size_of::<EmpqpCodegenWcetEx>(), 160);
+    assert_eq!(align_of::<EmpqpCodegenWcetEx>(), 8);
+    assert_eq!(offset_of!(EmpqpCodegenWcetEx, flash_bytes_total), 0);
+    assert_eq!(offset_of!(EmpqpCodegenWcetEx, fast_bst_n_unique_laws), 96);
+    assert_eq!(
+        offset_of!(EmpqpCodegenWcetEx, fast_bst_pruned_saturated),
+        104
+    );
+    assert_eq!(offset_of!(EmpqpCodegenWcetEx, index_mode), 112);
+    assert_eq!(offset_of!(EmpqpCodegenWcetEx, ohdd_dag_merges), 148);
+    assert_eq!(offset_of!(EmpqpCodegenWcetEx, fast_bst_is_inlined), 152);
+    assert_eq!(offset_of!(EmpqpCodegenWcetEx, _pad), 156);
 }
 
 #[test]
@@ -418,10 +595,10 @@ fn test_null_nan_overlap_and_error_paths() {
         );
         assert!(last_err_string().contains("non-finite"));
 
-        // Invalid solve config (radius < R_MIN and huge timeout_s > 1e12).
+        // Invalid solve config (radius < R_MIN_FLOOR=1e-10 and huge timeout_s > 1e12).
         let valid_prob = build_test_problem(false);
         let mut bad_cfg = empqp_solve_config_default();
-        bad_cfg.radius = 1e-9;
+        bad_cfg.radius = 1e-11;
         let mut sol: *mut EmpqpSolution = ptr::null_mut();
         assert_eq!(
             empqp_solve_offline(valid_prob, &bad_cfg, ptr::null_mut(), &mut sol),
@@ -2459,6 +2636,1977 @@ fn test_ffi_evaluator_explicit_only_retains_problem_without_online_fallback() {
         empqp_evaluator_free(eval_onl);
         empqp_evaluator_free(eval_exp);
         empqp_solution_free(sol_raw);
+        empqp_problem_free(prob);
+    }
+}
+
+// ===========================================================================
+// ABI v1.1 Comprehensive Unit & Integration Tests
+// ===========================================================================
+
+#[test]
+fn test_v11_problem_save_load_roundtrip() {
+    unsafe {
+        let prob = build_test_problem(false);
+        assert_eq!(
+            empqp_problem_save_file(ptr::null(), CString::new("x.mpqpbin").unwrap().as_ptr()),
+            EMPQP_ERR_NULL
+        );
+        assert_eq!(empqp_problem_save_file(prob, ptr::null()), EMPQP_ERR_NULL);
+
+        let path =
+            std::env::temp_dir().join(format!("empqp_ffi_v11_prob_{}.mpqpbin", std::process::id()));
+        let path_c = CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            empqp_problem_save_file(prob, path_c.as_ptr()),
+            EMPQP_OK,
+            "save_file failed: {}",
+            last_err_string()
+        );
+
+        let mut prob2: *mut EmpqpProblem = ptr::null_mut();
+        assert_eq!(
+            empqp_problem_load_file(path_c.as_ptr(), &mut prob2),
+            EMPQP_OK,
+            "load_file failed: {}",
+            last_err_string()
+        );
+        let _ = std::fs::remove_file(&path);
+        assert!(!prob2.is_null());
+
+        let (mut n1, mut m1, mut p1, mut eq1, mut th1, mut ny1) = (0, 0, 0, 0, 0, 0);
+        let (mut n2, mut m2, mut p2, mut eq2, mut th2, mut ny2) = (0, 0, 0, 0, 0, 0);
+        assert_eq!(
+            empqp_problem_dims(prob, &mut n1, &mut m1, &mut p1, &mut eq1, &mut th1, &mut ny1),
+            EMPQP_OK
+        );
+        assert_eq!(
+            empqp_problem_dims(prob2, &mut n2, &mut m2, &mut p2, &mut eq2, &mut th2, &mut ny2),
+            EMPQP_OK
+        );
+        assert_eq!((n1, m1, p1, eq1, th1, ny1), (n2, m2, p2, eq2, th2, ny2));
+        assert_eq!((*prob).raw, (*prob2).raw);
+
+        empqp_problem_free(prob2);
+        empqp_problem_free(prob);
+    }
+}
+
+#[test]
+fn test_v11_solve_offline_ex_all_sinks_lipschitz_and_partial_retention() {
+    unsafe {
+        let prob_plain = build_test_problem(false);
+        let prob_mapped = build_test_problem(true);
+
+        // 1. FULL mode with primal laws + verify + strict_radius_cut=1.
+        let mut cfg = empqp_solve_config_ex_default();
+        assert_eq!(cfg.compute_primal_laws, 1);
+        assert_eq!(cfg.strict_radius_cut, 0);
+        cfg.verify_flag = 1;
+        cfg.strict_radius_cut = 1;
+        cfg.threads = 2;
+        let mut stats_full = EmpqpSolveStatsEx::default();
+        let mut sol_full: *mut EmpqpSolution = ptr::null_mut();
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob_plain,
+                &cfg,
+                ptr::null(),
+                0,
+                &mut stats_full,
+                &mut sol_full,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_OK,
+            "solve_offline_ex full failed: {}",
+            last_err_string()
+        );
+        assert!(stats_full.n_regions >= 5);
+        assert!(stats_full.sink_bytes > 0);
+        assert_eq!(stats_full.verify_passed, 1);
+        assert_eq!(stats_full.lipschitz_worst_region_idx, u64::MAX);
+
+        // 2. FULL mode with compute_primal_laws = 0.
+        let mut cfg_noprim = empqp_solve_config_ex_default();
+        cfg_noprim.compute_primal_laws = 0;
+        let mut stats_np = EmpqpSolveStatsEx::default();
+        let mut sol_np: *mut EmpqpSolution = ptr::null_mut();
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob_plain,
+                &cfg_noprim,
+                ptr::null(),
+                0,
+                &mut stats_np,
+                &mut sol_np,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(stats_np.n_regions, stats_full.n_regions);
+        let mut flags_np = 99u32;
+        assert_eq!(empqp_solution_aux_flags(sol_np, &mut flags_np), EMPQP_OK);
+        assert_eq!(flags_np & EMPQP_SOL_HAS_PRIMAL_LAWS, 0);
+        empqp_solution_free(sol_np);
+
+        // Reject compute_primal_laws=0 combined with verify_flag=1 or compute_duals=1.
+        cfg_noprim.verify_flag = 1;
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob_plain,
+                &cfg_noprim,
+                ptr::null(),
+                0,
+                &mut stats_np,
+                &mut sol_np,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(sol_np.is_null());
+
+        // 3. COUNT_ONLY and BOUNDARY (both sol_out==NULL and sol_out!=NULL).
+        let mut cfg_cnt = empqp_solve_config_ex_default();
+        cfg_cnt.sink_mode = EMPQP_SINK_COUNT_ONLY;
+        let mut stats_cnt = EmpqpSolveStatsEx::default();
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob_plain,
+                &cfg_cnt,
+                ptr::null(),
+                0,
+                &mut stats_cnt,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(stats_cnt.n_regions, stats_full.n_regions);
+
+        let mut cfg_bnd = empqp_solve_config_ex_default();
+        cfg_bnd.sink_mode = EMPQP_SINK_BOUNDARY;
+        let mut stats_bnd = EmpqpSolveStatsEx::default();
+        let mut sol_bnd: *mut EmpqpSolution = ptr::null_mut();
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob_plain,
+                &cfg_bnd,
+                ptr::null(),
+                0,
+                &mut stats_bnd,
+                &mut sol_bnd,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(stats_bnd.n_regions, stats_full.n_regions);
+        assert!(stats_bnd.sink_bytes > 0 && stats_bnd.sink_bytes < stats_full.sink_bytes);
+        assert!(!sol_bnd.is_null());
+        let mut flags_bnd = 99u32;
+        assert_eq!(empqp_solution_aux_flags(sol_bnd, &mut flags_bnd), EMPQP_OK);
+        assert_eq!(flags_bnd, 0);
+        empqp_solution_free(sol_bnd);
+
+        // 4. LIPSCHITZ mode: full F_z, output_map, row_indices, mutual exclusion, truncation guard.
+        let mut cfg_lip = empqp_solve_config_ex_default();
+        cfg_lip.sink_mode = EMPQP_SINK_LIPSCHITZ;
+        let mut stats_lip = EmpqpSolveStatsEx::default();
+        let mut worst_c = [0.0f64; 2];
+        let mut act_len = 0usize;
+        // First query active set length with active_out == NULL.
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob_plain,
+                &cfg_lip,
+                ptr::null(),
+                0,
+                &mut stats_lip,
+                ptr::null_mut(),
+                worst_c.as_mut_ptr(),
+                ptr::null_mut(),
+                &mut act_len,
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(stats_lip.n_regions, stats_full.n_regions);
+        assert!(stats_lip.lipschitz_max_spectral_norm > 0.0);
+        assert!(
+            stats_lip.lipschitz_max_frobenius_norm >= stats_lip.lipschitz_max_spectral_norm - 1e-12
+        );
+        assert!(stats_lip.lipschitz_max_l1_norm > 0.0 && stats_lip.lipschitz_max_linf_norm > 0.0);
+        assert!(stats_lip.lipschitz_worst_region_idx < stats_full.n_regions);
+        assert!(worst_c.iter().all(|v| v.is_finite()));
+
+        // Now copy with capacity buffer (plus test sentinel against overflow when cap=0).
+        let mut sentinel_buf = [0xDEAD_BEEFu32; 4];
+        let mut cap_zero = 0usize;
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob_plain,
+                &cfg_lip,
+                ptr::null(),
+                0,
+                &mut stats_lip,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                sentinel_buf.as_mut_ptr(),
+                &mut cap_zero,
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(cap_zero, act_len);
+        assert_eq!(sentinel_buf, [0xDEAD_BEEFu32; 4]);
+
+        // output_map automatic projection vs row_indices=[0] must match!
+        let mut stats_lip_om = EmpqpSolveStatsEx::default();
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob_mapped,
+                &cfg_lip,
+                ptr::null(),
+                0,
+                &mut stats_lip_om,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_OK
+        );
+        let row0 = [0usize];
+        let mut stats_lip_row0 = EmpqpSolveStatsEx::default();
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob_plain,
+                &cfg_lip,
+                row0.as_ptr(),
+                1,
+                &mut stats_lip_row0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_OK
+        );
+        assert!(
+            (stats_lip_om.lipschitz_max_spectral_norm - stats_lip_row0.lipschitz_max_spectral_norm)
+                .abs()
+                < 1e-12
+        );
+
+        // Both output_map AND lip_row_indices_opt set => EMPQP_ERR_INVALID_ARG!
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob_mapped,
+                &cfg_lip,
+                row0.as_ptr(),
+                1,
+                &mut stats_lip_om,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+
+        // n_lip_rows > n must fail cleanly before reading past row0, clearing *sol_out.
+        let mut sol_guard = 0x10usize as *mut EmpqpSolution;
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob_plain,
+                &cfg_lip,
+                row0.as_ptr(),
+                1_000_000,
+                &mut stats_lip,
+                &mut sol_guard,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(sol_guard.is_null());
+        assert!(last_err_string().contains("exceeds problem dimension"));
+
+        // sol_out overlapping lip_worst_center_out_opt[1] must fail BEFORE clobbering memory!
+        let mut overlap_center = [123.5f64, 456.25f64];
+        let aliased_sol_out = (&mut overlap_center[1] as *mut f64).cast::<*mut EmpqpSolution>();
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob_plain,
+                &cfg_lip,
+                ptr::null(),
+                0,
+                &mut stats_lip,
+                aliased_sol_out,
+                overlap_center.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert_eq!(overlap_center, [123.5f64, 456.25f64]);
+
+        // Outside LIPSCHITZ mode (FULL / COUNT_ONLY / BOUNDARY), non-NULL lip_worst_* buffers
+        // are deterministically zeroed and *lip_worst_active_len_inout_opt is set to 0.
+        for &sink_m in &[EMPQP_SINK_COUNT_ONLY, EMPQP_SINK_BOUNDARY, EMPQP_SINK_FULL] {
+            let mut cfg_m = empqp_solve_config_ex_default();
+            cfg_m.sink_mode = sink_m;
+            let mut c_buf = [99.0f64; 2];
+            let mut a_buf = [77u32; 4];
+            let mut a_len = 4usize;
+            let mut s_tmp: *mut EmpqpSolution = ptr::null_mut();
+            let sol_ptr = if sink_m == EMPQP_SINK_FULL {
+                &mut s_tmp as *mut *mut EmpqpSolution
+            } else {
+                ptr::null_mut()
+            };
+            assert_eq!(
+                empqp_solve_offline_ex(
+                    prob_plain,
+                    &cfg_m,
+                    ptr::null(),
+                    0,
+                    &mut stats_lip,
+                    sol_ptr,
+                    c_buf.as_mut_ptr(),
+                    a_buf.as_mut_ptr(),
+                    &mut a_len,
+                ),
+                EMPQP_OK
+            );
+            assert_eq!(c_buf, [0.0, 0.0]);
+            assert_eq!(a_buf, [0, 0, 0, 0]);
+            assert_eq!(a_len, 0);
+            empqp_solution_free(s_tmp);
+        }
+
+        // active_out != NULL without len_inout => EMPQP_ERR_NULL.
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob_plain,
+                &cfg_lip,
+                ptr::null(),
+                0,
+                &mut stats_lip,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                sentinel_buf.as_mut_ptr(),
+                ptr::null_mut(),
+            ),
+            EMPQP_ERR_NULL
+        );
+
+        // 5. Partial Lipschitz retention on early stop (max_regions = 2 < full).
+        let mut cfg_lip_cap = cfg_lip;
+        cfg_lip_cap.max_regions = 2;
+        let mut stats_partial = EmpqpSolveStatsEx::default();
+        let mut partial_center = [f64::NAN; 2];
+        let mut partial_act_len = 0usize;
+        let rc_partial = empqp_solve_offline_ex(
+            prob_plain,
+            &cfg_lip_cap,
+            ptr::null(),
+            0,
+            &mut stats_partial,
+            ptr::null_mut(),
+            partial_center.as_mut_ptr(),
+            ptr::null_mut(),
+            &mut partial_act_len,
+        );
+        assert_eq!(rc_partial, EMPQP_ERR_SOLVE_FAILED);
+        assert_eq!(stats_partial.solve_status, EMPQP_SOLVE_STATUS_REGION_LIMIT);
+        assert!(stats_partial.n_regions >= 1);
+        assert!(stats_partial.lipschitz_max_spectral_norm > 0.0);
+        assert!(stats_partial.lipschitz_max_frobenius_norm > 0.0);
+        assert!(stats_partial.lipschitz_max_l1_norm > 0.0);
+        assert!(stats_partial.lipschitz_max_linf_norm > 0.0);
+        assert!(partial_center.iter().all(|v| v.is_finite()));
+
+        // 6. LIPSCHITZ witness presence indicator:
+        //    - When 0 regions are observed (e.g. radius > 1.0 or immediate MEMORY_LIMIT),
+        //      lip_worst_center_out_opt is filled with NaN and *lip_worst_active_len_inout_opt = 0
+        //      so callers can distinguish "no witness" from a valid witness at theta=[0, 0] with
+        //      empty active set even when lipschitz_worst_region_idx == UINT64_MAX.
+        let mut cfg_lip_zero = cfg_lip;
+        cfg_lip_zero.radius = 2.0; // > normalized domain radius 1.0 => 0 regions visited
+        let mut stats_zero = EmpqpSolveStatsEx::default();
+        let mut zero_center = [42.0f64, -7.0];
+        let mut zero_act_len = 99usize;
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob_plain,
+                &cfg_lip_zero,
+                ptr::null(),
+                0,
+                &mut stats_zero,
+                ptr::null_mut(),
+                zero_center.as_mut_ptr(),
+                ptr::null_mut(),
+                &mut zero_act_len,
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(stats_zero.n_regions, 0);
+        assert_eq!(stats_zero.lipschitz_worst_region_idx, u64::MAX);
+        assert!(zero_center.iter().all(|v| v.is_nan()));
+        assert_eq!(zero_act_len, 0);
+
+        // domain_decomp MEMORY_LIMIT in LIPSCHITZ mode: even when lipschitz_worst_region_idx ==
+        // u64::MAX (and n_regions == 0 before leaf merge), retained worst-case witness is written
+        // with finite in-domain coordinates (overwriting out-of-domain sentinel [11.0, 22.0])!
+        let mut cfg_lip_mem = cfg_lip;
+        cfg_lip_mem.max_mem_bytes = 1;
+        cfg_lip_mem.decomp_budget = 1;
+        cfg_lip_mem.threads = 2;
+        let mut stats_mem = EmpqpSolveStatsEx::default();
+        let mut mem_center = [11.0f64, 22.0];
+        let mut mem_act_len = 55usize;
+        let rc_mem = empqp_solve_offline_ex(
+            prob_plain,
+            &cfg_lip_mem,
+            ptr::null(),
+            0,
+            &mut stats_mem,
+            ptr::null_mut(),
+            mem_center.as_mut_ptr(),
+            ptr::null_mut(),
+            &mut mem_act_len,
+        );
+        assert!(rc_mem == EMPQP_ERR_OUT_OF_MEMORY || rc_mem == EMPQP_ERR_SOLVE_FAILED);
+        assert_eq!(stats_mem.lipschitz_worst_region_idx, u64::MAX);
+        if stats_mem.lipschitz_max_spectral_norm > 0.0 {
+            assert!(
+                mem_center
+                    .iter()
+                    .all(|v| v.is_finite() && v.abs() <= 1.5 + 1e-9),
+                "expected finite in-domain retained witness, got {mem_center:?}"
+            );
+        } else {
+            assert!(mem_center.iter().all(|v| v.is_nan()));
+            assert_eq!(mem_act_len, 0);
+        }
+
+        // domain_decomp LIPSCHITZ with finite witness retained even if worst_region_idx == u64::MAX.
+        let mut cfg_lip_dd = cfg_lip;
+        cfg_lip_dd.decomp_budget = 1;
+        cfg_lip_dd.threads = 2;
+        let mut stats_dd = EmpqpSolveStatsEx::default();
+        let mut dd_center = [f64::NAN; 2];
+        let mut dd_act_len = 0usize;
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob_plain,
+                &cfg_lip_dd,
+                ptr::null(),
+                0,
+                &mut stats_dd,
+                ptr::null_mut(),
+                dd_center.as_mut_ptr(),
+                ptr::null_mut(),
+                &mut dd_act_len,
+            ),
+            EMPQP_OK
+        );
+        assert!(stats_dd.n_regions >= 1);
+        assert!(dd_center.iter().all(|v| v.is_finite()));
+
+        empqp_solution_free(sol_full);
+        empqp_problem_free(prob_mapped);
+        empqp_problem_free(prob_plain);
+    }
+}
+
+#[test]
+fn test_v11_solve_stream_callbacks() {
+    struct StreamAcc {
+        count: u64,
+        stop_after: u64,
+        fail_at: u64,
+        saw_null_fz: bool,
+        saw_nonnull_fz: bool,
+        trigger_reentrant_err: bool,
+    }
+
+    unsafe extern "C" fn stream_cb(
+        view: *const EmpqpRegionCallbackView,
+        user_data: *mut c_void,
+    ) -> i32 {
+        let v = unsafe { &*view };
+        let acc = unsafe { &mut *(user_data as *mut StreamAcc) };
+        acc.count += 1;
+        assert_eq!(v._pad, 0);
+        assert!(!v.cheb_center_orig.is_null());
+        if v.f_z.is_null() {
+            acc.saw_null_fz = true;
+        } else {
+            acc.saw_nonnull_fz = true;
+        }
+        if acc.trigger_reentrant_err {
+            let mut dummy = 0usize;
+            let rc = unsafe {
+                empqp_problem_dims(
+                    ptr::null(),
+                    &mut dummy,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, EMPQP_ERR_NULL);
+        }
+        if acc.fail_at > 0 && acc.count >= acc.fail_at {
+            return -7;
+        }
+        if acc.stop_after > 0 && acc.count >= acc.stop_after {
+            return 1;
+        }
+        0
+    }
+
+    unsafe {
+        let prob = build_test_problem(false);
+
+        // NULL callback rejected.
+        assert_eq!(
+            empqp_solve_stream(prob, ptr::null(), None, ptr::null_mut(), ptr::null_mut()),
+            EMPQP_ERR_NULL
+        );
+
+        // Full stream with primal laws (+ re-entrant FFI error inside callback must NOT leak
+        // into empqp_last_error() once empqp_solve_stream returns EMPQP_OK).
+        let mut acc = StreamAcc {
+            count: 0,
+            stop_after: 0,
+            fail_at: 0,
+            saw_null_fz: false,
+            saw_nonnull_fz: false,
+            trigger_reentrant_err: true,
+        };
+        let mut stats = EmpqpSolveStatsEx::default();
+        assert_eq!(
+            empqp_solve_stream(
+                prob,
+                ptr::null(),
+                Some(stream_cb),
+                (&mut acc as *mut StreamAcc).cast::<c_void>(),
+                &mut stats,
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(last_err_string(), "");
+        assert!(acc.count >= 5);
+        assert_eq!(stats.n_regions, acc.count);
+        assert_eq!(stats.solve_status, EMPQP_SOLVE_STATUS_SOLVED);
+        assert!(acc.saw_nonnull_fz && !acc.saw_null_fz);
+
+        // Stream with compute_primal_laws = 0.
+        let mut cfg_np = empqp_solve_config_ex_default();
+        cfg_np.compute_primal_laws = 0;
+        let mut acc_np = StreamAcc {
+            count: 0,
+            stop_after: 0,
+            fail_at: 0,
+            saw_null_fz: false,
+            saw_nonnull_fz: false,
+            trigger_reentrant_err: false,
+        };
+        assert_eq!(
+            empqp_solve_stream(
+                prob,
+                &cfg_np,
+                Some(stream_cb),
+                (&mut acc_np as *mut StreamAcc).cast::<c_void>(),
+                &mut stats,
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(acc_np.count, acc.count);
+        assert!(acc_np.saw_null_fz && !acc_np.saw_nonnull_fz);
+
+        // Clean early stop (callback returns > 0 => EMPQP_OK + "stopped by callback").
+        let mut acc_stop = StreamAcc {
+            count: 0,
+            stop_after: 2,
+            fail_at: 0,
+            saw_null_fz: false,
+            saw_nonnull_fz: false,
+            trigger_reentrant_err: true,
+        };
+        assert_eq!(
+            empqp_solve_stream(
+                prob,
+                ptr::null(),
+                Some(stream_cb),
+                (&mut acc_stop as *mut StreamAcc).cast::<c_void>(),
+                &mut stats,
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(last_err_string(), "");
+        assert_eq!(acc_stop.count, 2);
+        assert_eq!(stats.n_regions, 2);
+        assert_eq!(stats.solve_status, EMPQP_SOLVE_STATUS_REGION_LIMIT);
+        let reason = CStr::from_ptr(stats.status_reason.as_ptr())
+            .to_str()
+            .unwrap();
+        assert_eq!(reason, "stopped by callback");
+
+        // Error abort (callback returns < 0 => EMPQP_ERR_SOLVE_FAILED).
+        let mut acc_err = StreamAcc {
+            count: 0,
+            stop_after: 0,
+            fail_at: 2,
+            saw_null_fz: false,
+            saw_nonnull_fz: false,
+            trigger_reentrant_err: false,
+        };
+        assert_eq!(
+            empqp_solve_stream(
+                prob,
+                ptr::null(),
+                Some(stream_cb),
+                (&mut acc_err as *mut StreamAcc).cast::<c_void>(),
+                &mut stats,
+            ),
+            EMPQP_ERR_SOLVE_FAILED
+        );
+        assert_eq!(stats.solve_status, EMPQP_SOLVE_STATUS_NUMERICAL_ERROR);
+        let err_reason = CStr::from_ptr(stats.status_reason.as_ptr())
+            .to_str()
+            .unwrap();
+        assert!(err_reason.contains("-7"));
+
+        empqp_problem_free(prob);
+    }
+}
+
+#[test]
+fn test_v11_solution_geometry_and_bulk_copy_parity() {
+    unsafe {
+        let prob = build_test_problem(false);
+        let cfg = empqp_solve_config_default();
+        let mut sol: *mut EmpqpSolution = ptr::null_mut();
+        assert_eq!(
+            empqp_solve_offline(prob, &cfg, ptr::null_mut(), &mut sol),
+            EMPQP_OK
+        );
+
+        let mut nr = 0u64;
+        let (mut n, mut m, mut p, mut ny, mut nh) = (0, 0, 0, 0, 0u64);
+        assert_eq!(empqp_solution_num_regions(sol, &mut nr), EMPQP_OK);
+        assert_eq!(
+            empqp_solution_dims(sol, &mut n, &mut m, &mut p, &mut ny, &mut nh),
+            EMPQP_OK
+        );
+        assert!(nr >= 5 && nh > 0);
+
+        let mut tc = [0.0f64; 2];
+        let mut ts = [0.0f64; 2];
+        let mut rmin = 0.0f64;
+        assert_eq!(
+            empqp_solution_domain_normalization(sol, tc.as_mut_ptr(), ts.as_mut_ptr(), &mut rmin),
+            EMPQP_OK
+        );
+        assert_eq!(tc, [0.0, 0.0]);
+        assert_eq!(ts, [1.5, 1.5]);
+        assert!((rmin - 1e-7).abs() < 1e-15);
+
+        let mut offsets = vec![0u64; (nr as usize) + 1];
+        let mut a_all = vec![0.0f64; (nh as usize) * p];
+        let mut b_all = vec![0.0f64; nh as usize];
+        let mut c_all = vec![0.0f64; (nr as usize) * p];
+        let mut r_all = vec![0.0f64; nr as usize];
+        let mut fl_all = vec![0u32; nr as usize];
+        assert_eq!(
+            empqp_solution_copy_all_geometry_f64(
+                sol,
+                offsets.as_mut_ptr(),
+                a_all.as_mut_ptr(),
+                b_all.as_mut_ptr(),
+                c_all.as_mut_ptr(),
+                r_all.as_mut_ptr(),
+                fl_all.as_mut_ptr(),
+            ),
+            EMPQP_OK
+        );
+
+        // Compare bulk copy bit-for-bit against per-region direct readers.
+        for r in 0..nr {
+            let ru = r as usize;
+            let mut nf = 0usize;
+            assert_eq!(
+                empqp_solution_get_region_halfspaces_f64(
+                    sol,
+                    r,
+                    &mut nf,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                EMPQP_OK
+            );
+            let h0 = offsets[ru] as usize;
+            let h1 = offsets[ru + 1] as usize;
+            assert_eq!(nf, h1 - h0);
+            let mut a_r = vec![0.0f64; nf * p];
+            let mut b_r = vec![0.0f64; nf];
+            assert_eq!(
+                empqp_solution_get_region_halfspaces_f64(
+                    sol,
+                    r,
+                    &mut nf,
+                    a_r.as_mut_ptr(),
+                    b_r.as_mut_ptr()
+                ),
+                EMPQP_OK
+            );
+            assert_eq!(a_r, &a_all[h0 * p..h1 * p]);
+            assert_eq!(b_r, &b_all[h0..h1]);
+
+            let mut c_r = [0.0f64; 2];
+            let mut rad_r = 0.0f64;
+            assert_eq!(
+                empqp_solution_get_region_cheb_ball_f64(sol, r, c_r.as_mut_ptr(), &mut rad_r),
+                EMPQP_OK
+            );
+            assert_eq!(c_r, &c_all[ru * p..(ru + 1) * p]);
+            assert_eq!(rad_r, r_all[ru]);
+
+            let mut fl_r = 999u32;
+            assert_eq!(empqp_solution_get_region_flags(sol, r, &mut fl_r), EMPQP_OK);
+            assert_eq!(fl_r, fl_all[ru]);
+
+            let mut na = 0usize;
+            assert_eq!(
+                empqp_solution_get_region_active_set(sol, r, &mut na, ptr::null_mut()),
+                EMPQP_OK
+            );
+            let mut act_r = vec![0u32; na];
+            assert_eq!(
+                empqp_solution_get_region_active_set(sol, r, &mut na, act_r.as_mut_ptr()),
+                EMPQP_OK
+            );
+            assert!(act_r.iter().all(|&idx| (idx as usize) < m));
+        }
+
+        // Overlap and OOB defenses.
+        assert_eq!(
+            empqp_solution_get_region_flags(sol, nr, fl_all.as_mut_ptr()),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            empqp_solution_copy_all_geometry_f64(
+                sol,
+                offsets.as_mut_ptr(),
+                a_all.as_mut_ptr(),
+                a_all.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+
+        empqp_solution_free(sol);
+        empqp_problem_free(prob);
+    }
+}
+
+#[test]
+fn test_v11_verify_ex_utf8_truncation_and_fair_audit() {
+    // Direct UTF-8 character boundary truncation check on multibyte Chinese text.
+    let mut small_buf = [0xAAu8; 6]; // max 5 content bytes + NUL
+    let msg = "错误ABC"; // "错" (3B) + "误" (3B) + "ABC" (3B) = 9B
+    let full_len = crate::error::write_utf8_cstr_truncated(&mut small_buf, msg);
+    assert_eq!(full_len, 9);
+    // Must cut cleanly at 3 bytes ("错") + NUL, never splitting "误" across bytes 3..5!
+    let cstr = unsafe { CStr::from_ptr(small_buf.as_ptr().cast::<c_char>()) };
+    assert_eq!(cstr.to_str().unwrap(), "错");
+
+    unsafe {
+        let prob = build_test_problem(false);
+        let cfg = empqp_solve_config_default();
+        let mut sol: *mut EmpqpSolution = ptr::null_mut();
+        assert_eq!(
+            empqp_solve_offline(prob, &cfg, ptr::null_mut(), &mut sol),
+            EMPQP_OK
+        );
+
+        // 1. verify_solution_ex pass path.
+        let mut rep = EmpqpVerifyReport {
+            structural_errors: 0,
+            kkt_failures: 0,
+            interior_failures: 0,
+            hrep_mismatches: 0,
+            overlap_errors: 0,
+            true_gaps: 0,
+            unresolved_gaps: 0,
+            max_kkt_err: 0.0,
+            elapsed_secs: 0.0,
+            passed: 0,
+            status: -1,
+        };
+        let mut buf = [0x55 as c_char; 64];
+        let mut rlen = 999usize;
+        assert_eq!(
+            empqp_verify_solution_ex(
+                prob,
+                sol,
+                2,
+                10.0,
+                &mut rep,
+                buf.as_mut_ptr(),
+                64,
+                &mut rlen
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(rep.passed, 1);
+        assert_eq!(rlen, 0);
+        assert_eq!(buf[0], 0);
+
+        // Invalid timeout_s & NULL buffer with nonzero cap.
+        assert_eq!(
+            empqp_verify_solution_ex(
+                prob,
+                sol,
+                1,
+                -1.0,
+                &mut rep,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut()
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            empqp_verify_solution_ex(
+                prob,
+                sol,
+                1,
+                0.0,
+                &mut rep,
+                ptr::null_mut(),
+                16,
+                ptr::null_mut()
+            ),
+            EMPQP_ERR_NULL
+        );
+
+        // 2. Corrupt solution -> fail_reasons populated & cleanly truncated on small buffer.
+        let mut bad_inner = (*sol).inner.clone();
+        bad_inner.g_z[0] += 10.0;
+        let bad_sol = Box::into_raw(Box::new(EmpqpSolution { inner: bad_inner }));
+        let mut tiny_buf = [0x7F as c_char; 12];
+        let mut full_reason_len = 0usize;
+        assert_eq!(
+            empqp_verify_solution_ex(
+                prob,
+                bad_sol,
+                1,
+                0.0,
+                &mut rep,
+                tiny_buf.as_mut_ptr(),
+                tiny_buf.len(),
+                &mut full_reason_len,
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(rep.passed, 0);
+        assert!(full_reason_len > 11);
+        let trunc_s = CStr::from_ptr(tiny_buf.as_ptr()).to_str().unwrap();
+        assert!(trunc_s.len() <= 11 && !trunc_s.is_empty());
+
+        // 3. Fair audit: explicit self-audit PASS + Tier-B, NULL ext self-audits emp_sol
+        //    (matching CLI `empqp-cli fair-audit prob sol`), coarse ext FAIL, and no-laws error.
+        let mut fa = EmpqpFairAuditReport::default();
+        assert_eq!(empqp_fair_audit(prob, sol, sol, 1, &mut fa), EMPQP_OK);
+        assert_eq!(fa.strict_status, EMPQP_AUDIT_PASS);
+        assert_eq!(fa.relaxed_status, EMPQP_AUDIT_PASS);
+        assert_eq!(fa.missed_total, 0);
+        assert_eq!(fa.has_tier_b, 1);
+        assert_eq!(fa.is_strictly_convex, 1);
+        assert!(fa.n_distinct_laws_gt_1e6 >= 1);
+
+        let mut fa_none = EmpqpFairAuditReport::default();
+        assert_eq!(
+            empqp_fair_audit(prob, sol, ptr::null(), 1, &mut fa_none),
+            EMPQP_OK
+        );
+        assert_eq!(fa_none.strict_status, EMPQP_AUDIT_PASS);
+        assert_eq!(fa_none.relaxed_status, EMPQP_AUDIT_PASS);
+        assert_eq!(fa_none.n_ext, fa.n_ext);
+        assert_eq!(fa_none.n_emp_ge_1e7, fa.n_emp_ge_1e7);
+        assert_eq!(fa_none.n_evaluated, fa.n_evaluated);
+        assert_eq!(fa_none.missed_total, 0);
+        assert_eq!(fa_none.has_tier_b, 1);
+        assert_eq!(fa_none.is_strictly_convex, 1);
+        assert_eq!(fa_none.n_distinct_laws_gt_1e6, fa.n_distinct_laws_gt_1e6);
+
+        // Solution without primal laws (compute_primal_laws = 0) rejected on NULL self-audit too.
+        let mut cfg_no_laws = empqp_solve_config_ex_default();
+        cfg_no_laws.compute_primal_laws = 0;
+        let mut sol_no_laws: *mut EmpqpSolution = ptr::null_mut();
+        assert_eq!(
+            empqp_solve_offline_ex(
+                prob,
+                &cfg_no_laws,
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+                &mut sol_no_laws,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_OK
+        );
+        let mut fa_nolaw = EmpqpFairAuditReport::default();
+        assert_eq!(
+            empqp_fair_audit(prob, sol_no_laws, ptr::null(), 0, &mut fa_nolaw),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(last_err_string().contains("primal laws"));
+        assert_eq!(
+            empqp_fair_audit(prob, sol_no_laws, sol, 0, &mut fa_nolaw),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(last_err_string().contains("emp_sol") && last_err_string().contains("primal laws"));
+        assert_eq!(
+            empqp_fair_audit(prob, sol, sol_no_laws, 0, &mut fa_nolaw),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(
+            last_err_string().contains("ext_sol_opt") && last_err_string().contains("primal laws")
+        );
+        empqp_solution_free(sol_no_laws);
+
+        let mut fa_bad = EmpqpFairAuditReport::default();
+        assert_eq!(
+            empqp_fair_audit(prob, sol, bad_sol, 0, &mut fa_bad),
+            EMPQP_OK
+        );
+        assert_eq!(fa_bad.strict_status, EMPQP_AUDIT_FAIL);
+        assert!(fa_bad.missed_total > 0);
+        assert_eq!(fa_bad.has_tier_b, 0);
+
+        // 4. Fair audit on non-strictly-convex pure mpLP with compute_tier_b=1 gracefully skips Tier-B.
+        let c_lp = [-1.0, -2.0];
+        let a_lp = [1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0];
+        let b_lp = [1.0, 0.0, 1.0, 0.0];
+        let a_eq_lp = [1.0, 1.0];
+        let b_eq_lp = [0.0];
+        let s_eq_lp = [1.0];
+        let lb_lp = [0.1];
+        let ub_lp = [1.9];
+        let mut p_lp: *mut EmpqpProblem = ptr::null_mut();
+        assert_eq!(
+            empqp_problem_new_dense_f64(
+                2,
+                4,
+                1,
+                ptr::null(),
+                c_lp.as_ptr(),
+                ptr::null(),
+                a_lp.as_ptr(),
+                b_lp.as_ptr(),
+                ptr::null(),
+                1,
+                a_eq_lp.as_ptr(),
+                b_eq_lp.as_ptr(),
+                s_eq_lp.as_ptr(),
+                lb_lp.as_ptr(),
+                ub_lp.as_ptr(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                &mut p_lp,
+            ),
+            EMPQP_OK
+        );
+        let mut s_lp: *mut EmpqpSolution = ptr::null_mut();
+        assert_eq!(
+            empqp_solve_offline(p_lp, &cfg, ptr::null_mut(), &mut s_lp),
+            EMPQP_OK
+        );
+        let mut fa_lp = EmpqpFairAuditReport::default();
+        assert_eq!(empqp_fair_audit(p_lp, s_lp, s_lp, 1, &mut fa_lp), EMPQP_OK);
+        assert_eq!(fa_lp.strict_status, EMPQP_AUDIT_PASS);
+        assert_eq!(fa_lp.has_tier_b, 0);
+        assert_eq!(fa_lp.is_strictly_convex, 0);
+
+        // 5. Fair audit rejects (n, p) dimension mismatches on emp_sol and ext_sol_opt.
+        //    Here prob/sol have (n=2, p=2) while p_lp/s_lp have (n=2, p=1).
+        let mut fa_dim = EmpqpFairAuditReport::default();
+        assert_eq!(
+            empqp_fair_audit(prob, s_lp, ptr::null(), 0, &mut fa_dim),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(last_err_string().contains("emp_sol dims"));
+        assert_eq!(
+            empqp_fair_audit(prob, s_lp, sol, 0, &mut fa_dim),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(last_err_string().contains("emp_sol dims"));
+        assert_eq!(
+            empqp_fair_audit(prob, sol, s_lp, 0, &mut fa_dim),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(last_err_string().contains("ext_sol_opt dims"));
+
+        // Also check n mismatch (n=3 != prob.n=2).
+        let mut wrong_n_inner = (*sol).inner.clone();
+        wrong_n_inner.n = 3;
+        let wrong_n_sol = Box::into_raw(Box::new(EmpqpSolution {
+            inner: wrong_n_inner,
+        }));
+        assert_eq!(
+            empqp_fair_audit(prob, wrong_n_sol, ptr::null(), 0, &mut fa_dim),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(last_err_string().contains("emp_sol dims"));
+        assert_eq!(
+            empqp_fair_audit(prob, sol, wrong_n_sol, 0, &mut fa_dim),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(last_err_string().contains("ext_sol_opt dims"));
+        empqp_solution_free(wrong_n_sol);
+
+        empqp_solution_free(s_lp);
+        empqp_problem_free(p_lp);
+
+        empqp_solution_free(bad_sol);
+        empqp_solution_free(sol);
+        empqp_problem_free(prob);
+    }
+}
+
+#[test]
+fn test_v11_evaluator_ex_memory_report_and_wcet_bounds() {
+    unsafe {
+        let prob = build_test_problem(false);
+        let cfg = empqp_solve_config_default();
+        let mut sol: *mut EmpqpSolution = ptr::null_mut();
+        assert_eq!(
+            empqp_solve_offline(prob, &cfg, ptr::null_mut(), &mut sol),
+            EMPQP_OK
+        );
+        let mut nr = 0u64;
+        assert_eq!(empqp_solution_num_regions(sol, &mut nr), EMPQP_OK);
+
+        // Reject invalid index_mode and non-finite tol.
+        let mut bad_eval: *mut EmpqpEvaluator = ptr::null_mut();
+        assert_eq!(
+            empqp_evaluator_new_ex(
+                sol,
+                prob,
+                EMPQP_FALLBACK_ONLINE,
+                EMPQP_PRECISION_ADAPTIVE_EFT_106,
+                99,
+                0.0,
+                1,
+                &mut bad_eval,
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(bad_eval.is_null());
+        assert_eq!(
+            empqp_evaluator_new_ex(
+                sol,
+                prob,
+                EMPQP_FALLBACK_ONLINE,
+                EMPQP_PRECISION_ADAPTIVE_EFT_106,
+                EMPQP_INDEX_PARETO_SLIM,
+                f64::NAN,
+                1,
+                &mut bad_eval,
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+
+        let th = [0.3, -0.2];
+        let mut z_ref = [0.0f64; 2];
+        for (i, &mode) in [
+            EMPQP_INDEX_PARETO_SLIM,
+            EMPQP_INDEX_MAX_SPEED,
+            EMPQP_INDEX_TONDEL_OHDD,
+            EMPQP_INDEX_ULTRA_SLIM,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut ev: *mut EmpqpEvaluator = ptr::null_mut();
+            assert_eq!(
+                empqp_evaluator_new_ex(
+                    sol,
+                    prob,
+                    EMPQP_FALLBACK_ONLINE,
+                    EMPQP_PRECISION_ADAPTIVE_EFT_106,
+                    mode,
+                    -1.0, // <= 0.0 => default 1e-7
+                    2,
+                    &mut ev,
+                ),
+                EMPQP_OK,
+                "evaluator_new_ex failed for mode {mode}: {}",
+                last_err_string()
+            );
+            let mut mem = EmpqpEvaluatorMemoryReport::default();
+            let mut wcet = EmpqpEvaluatorWcetBounds::default();
+            assert_eq!(empqp_evaluator_memory_report(ev, &mut mem), EMPQP_OK);
+            assert_eq!(empqp_evaluator_wcet_bounds(ev, &mut wcet), EMPQP_OK);
+            assert!(mem.total_bytes > 0);
+            assert_eq!(wcet.index_mode, mode);
+            assert_eq!(wcet._pad, 0);
+            assert_eq!(wcet.n_regions, nr);
+            assert_eq!((wcet.n, wcet.m, wcet.p), (2, 5, 2));
+
+            let mut z = [0.0f64; 2];
+            let mut st = -1i32;
+            assert_eq!(
+                empqp_evaluator_eval_single_f64(
+                    ev,
+                    th.as_ptr(),
+                    z.as_mut_ptr(),
+                    ptr::null_mut(),
+                    &mut st
+                ),
+                EMPQP_OK
+            );
+            assert_eq!(st, EMPQP_EVAL_HIT_EXPLICIT);
+            if i == 0 {
+                z_ref = z;
+            } else {
+                for k in 0..2 {
+                    assert!((z[k] - z_ref[k]).abs() < 1e-11);
+                }
+            }
+            empqp_evaluator_free(ev);
+        }
+
+        empqp_solution_free(sol);
+        empqp_problem_free(prob);
+    }
+}
+
+#[test]
+fn test_v11_cert_tree_end_to_end() {
+    unsafe {
+        empqp_cert_tree_free(ptr::null_mut());
+        let prob = build_test_problem(false);
+
+        let mut cfg = empqp_cert_tree_config_default();
+        cfg.target_max_iters = 6;
+        cfg.max_depth = 12;
+        cfg.max_leaves = 2048;
+        cfg.n_threads = 1;
+
+        // Invalid reserved_flags, target_max_iters, and max_depth bounds rejected.
+        let mut bad_cfg = cfg;
+        bad_cfg.reserved_flags = 1;
+        let mut tree: *mut EmpqpCertTree = 0x10usize as *mut EmpqpCertTree;
+        assert_eq!(
+            empqp_cert_tree_new(prob, &bad_cfg, &mut tree),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(tree.is_null());
+
+        for &bad_iters in &[10_001u32, u32::MAX] {
+            let mut c_hi = cfg;
+            c_hi.target_max_iters = bad_iters;
+            tree = 0x10usize as *mut EmpqpCertTree;
+            assert_eq!(
+                empqp_cert_tree_new(prob, &c_hi, &mut tree),
+                EMPQP_ERR_INVALID_ARG
+            );
+            assert!(tree.is_null());
+            assert!(last_err_string().contains("target_max_iters"));
+        }
+        for &bad_depth in &[65u32, u32::MAX] {
+            let mut c_hi = cfg;
+            c_hi.max_depth = bad_depth;
+            tree = 0x10usize as *mut EmpqpCertTree;
+            assert_eq!(
+                empqp_cert_tree_new(prob, &c_hi, &mut tree),
+                EMPQP_ERR_INVALID_ARG
+            );
+            assert!(tree.is_null());
+            assert!(last_err_string().contains("max_depth"));
+        }
+
+        assert_eq!(
+            empqp_cert_tree_new(prob, &cfg, &mut tree),
+            EMPQP_OK,
+            "cert_tree_new failed: {}",
+            last_err_string()
+        );
+        assert!(!tree.is_null());
+
+        let (mut n, mut m, mut p) = (0, 0, 0);
+        assert_eq!(empqp_cert_tree_dims(tree, &mut n, &mut m, &mut p), EMPQP_OK);
+        assert_eq!((n, m, p), (2, 5, 2));
+
+        let mut rep = EmpqpCertTreeReport::default();
+        assert_eq!(empqp_cert_tree_report(tree, &mut rep), EMPQP_OK);
+        assert_eq!(rep.all_certified, 1);
+        assert!(rep.total_leaves >= 1 && rep.certified_leaves == rep.total_leaves);
+        assert!(rep.memory_bytes > 0);
+
+        let mut online: *mut EmpqpOnlineSolver = ptr::null_mut();
+        assert_eq!(empqp_online_solver_new(prob, &mut online), EMPQP_OK);
+
+        // Single query + parity with OnlineSolver.
+        let th = [0.4, -0.5];
+        let mut z_ct = [0.0f64; 2];
+        let mut z_on = [0.0f64; 2];
+        let mut ok = 0i32;
+        let mut qstats = EmpqpCertQueryStats::default();
+        assert_eq!(
+            empqp_cert_tree_eval_single_f64(
+                tree,
+                th.as_ptr(),
+                z_ct.as_mut_ptr(),
+                &mut ok,
+                &mut qstats
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(ok, 1);
+        assert_eq!(qstats.ok, 1);
+        assert_eq!(qstats.used_fallback, 0);
+        assert!(qstats.kkt_res <= 1e-9);
+        assert_eq!(
+            empqp_online_solver_solve_f64(
+                online,
+                th.as_ptr(),
+                z_on.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut()
+            ),
+            EMPQP_OK
+        );
+        for k in 0..2 {
+            assert!((z_ct[k] - z_on[k]).abs() < 1e-9);
+        }
+
+        // Batch eval (including n_batch=0 and parallel threads=2).
+        let mut zero_sum = EmpqpCertBatchSummary::default();
+        assert_eq!(
+            empqp_cert_tree_eval_batch_f64(tree, ptr::null(), 0, 2, ptr::null_mut(), &mut zero_sum),
+            EMPQP_OK
+        );
+        assert_eq!(zero_sum.n_queries, 0);
+
+        let mut thetas = Vec::new();
+        for ix in 0..10 {
+            for iy in 0..10 {
+                let t0 = -1.2 + 2.4 * (ix as f64) / 9.0;
+                let t1 = -1.2 + 2.4 * (iy as f64) / 9.0;
+                if t0 + t1 <= 2.1 {
+                    thetas.push(t0);
+                    thetas.push(t1);
+                }
+            }
+        }
+        let nb = thetas.len() / 2;
+        let mut zb = vec![0.0f64; nb * 2];
+        let mut bsum = EmpqpCertBatchSummary::default();
+        assert_eq!(
+            empqp_cert_tree_eval_batch_f64(
+                tree,
+                thetas.as_ptr(),
+                nb,
+                2,
+                zb.as_mut_ptr(),
+                &mut bsum
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(bsum.n_queries, nb as u64);
+        assert_eq!(bsum.n_ok, nb as u64);
+        assert_eq!(bsum.budget_violations, 0);
+        assert!(bsum.max_kkt_res <= 1e-9);
+
+        // NaN and overlap guards.
+        let bad_th = [f64::NAN, 0.0];
+        assert_eq!(
+            empqp_cert_tree_eval_single_f64(
+                tree,
+                bad_th.as_ptr(),
+                z_ct.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut()
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+        let mut shared = [0.0f64; 2];
+        assert_eq!(
+            empqp_cert_tree_eval_single_f64(
+                tree,
+                shared.as_ptr(),
+                shared.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut()
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+
+        empqp_online_solver_free(online);
+        empqp_cert_tree_free(tree);
+        empqp_problem_free(prob);
+    }
+}
+
+#[test]
+fn test_v11_hybrid_evaluator_and_online_batch() {
+    unsafe {
+        empqp_hybrid_free(ptr::null_mut());
+        let prob = build_test_problem(false);
+        let cfg = empqp_solve_config_default();
+        let mut sol: *mut EmpqpSolution = ptr::null_mut();
+        assert_eq!(
+            empqp_solve_offline(prob, &cfg, ptr::null_mut(), &mut sol),
+            EMPQP_OK
+        );
+
+        // Test all 4 TopKRanking modes + invalid ranking rejected.
+        let mut bad_hyb: *mut EmpqpHybridEvaluator = ptr::null_mut();
+        assert_eq!(
+            empqp_hybrid_new(
+                sol,
+                prob,
+                2,
+                99,
+                EMPQP_PRECISION_ADAPTIVE_EFT_106,
+                &mut bad_hyb
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(bad_hyb.is_null());
+
+        for &rk in &[
+            EMPQP_TOPK_CROSS_EXACT,
+            EMPQP_TOPK_CROSS_ZERO_LP,
+            EMPQP_TOPK_EXACT_CHEB,
+            EMPQP_TOPK_STORED_RADIUS,
+        ] {
+            let mut h: *mut EmpqpHybridEvaluator = ptr::null_mut();
+            assert_eq!(
+                empqp_hybrid_new(sol, prob, 3, rk, EMPQP_PRECISION_ADAPTIVE_EFT_106, &mut h),
+                EMPQP_OK,
+                "hybrid_new failed for ranking {rk}: {}",
+                last_err_string()
+            );
+            let (mut n, mut m, mut p, mut tk) = (0, 0, 0, 0);
+            assert_eq!(
+                empqp_hybrid_dims(h, &mut n, &mut m, &mut p, &mut tk),
+                EMPQP_OK
+            );
+            assert_eq!((n, m, p, tk), (2, 5, 2, 3));
+            let mut mr = EmpqpHybridMemoryReport::default();
+            assert_eq!(empqp_hybrid_memory_report(h, &mut mr), EMPQP_OK);
+            assert_eq!(mr.top_k_regions, 3);
+            assert!(mr.total_table_bytes > 0);
+            empqp_hybrid_free(h);
+        }
+
+        let mut hybrid: *mut EmpqpHybridEvaluator = ptr::null_mut();
+        assert_eq!(
+            empqp_hybrid_new(
+                sol,
+                prob,
+                3,
+                EMPQP_TOPK_CROSS_EXACT,
+                EMPQP_PRECISION_ADAPTIVE_EFT_106,
+                &mut hybrid,
+            ),
+            EMPQP_OK
+        );
+        let mut online: *mut EmpqpOnlineSolver = ptr::null_mut();
+        assert_eq!(empqp_online_solver_new(prob, &mut online), EMPQP_OK);
+
+        // Single query (in-domain + out-of-domain).
+        let th_in = [0.2, -0.1];
+        let mut z_h = [0.0f64; 2];
+        let (mut path, mut st, mut rid, mut iters) = (-1i32, -1i32, 0u32, 0u32);
+        let (mut obj, mut kkt) = (0.0f64, 0.0f64);
+        assert_eq!(
+            empqp_hybrid_eval_single_f64(
+                hybrid,
+                th_in.as_ptr(),
+                z_h.as_mut_ptr(),
+                &mut path,
+                &mut st,
+                &mut rid,
+                &mut iters,
+                &mut obj,
+                &mut kkt,
+            ),
+            EMPQP_OK
+        );
+        assert!(
+            path == EMPQP_HYBRID_EXPLICIT_HIT
+                || path == EMPQP_HYBRID_WARM_START
+                || path == EMPQP_HYBRID_COLD_FALLBACK
+        );
+
+        let th_ood = [5.0, 5.0];
+        assert_eq!(
+            empqp_hybrid_eval_single_f64(
+                hybrid,
+                th_ood.as_ptr(),
+                z_h.as_mut_ptr(),
+                &mut path,
+                &mut st,
+                &mut rid,
+                &mut iters,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(path, EMPQP_HYBRID_OUT_OF_DOMAIN);
+        assert_eq!(st, EMPQP_EVAL_OUT_OF_DOMAIN);
+        assert_eq!(rid, EMPQP_REGION_NONE);
+
+        // Build smooth trajectory inside domain for hybrid batch, hybrid trajectory, and online batch.
+        let n_steps = 160usize;
+        let mut traj = Vec::with_capacity(n_steps * 2);
+        for s in 0..n_steps {
+            let t = (s as f64) / ((n_steps - 1) as f64);
+            traj.push(-1.3 + 2.4 * t);
+            traj.push(0.9 - 2.1 * t + 0.2 * (t * 6.0).sin());
+        }
+
+        let mut zh_b1 = vec![0.0f64; n_steps * 2];
+        let mut ph_b1 = vec![-1i32; n_steps];
+        let mut sh_b1 = vec![-1i32; n_steps];
+        let mut rh_b1 = vec![0u32; n_steps];
+        let mut ih_b1 = vec![0u32; n_steps];
+        assert_eq!(
+            empqp_hybrid_eval_batch_f64(
+                hybrid,
+                traj.as_ptr(),
+                n_steps,
+                1,
+                zh_b1.as_mut_ptr(),
+                ph_b1.as_mut_ptr(),
+                sh_b1.as_mut_ptr(),
+                rh_b1.as_mut_ptr(),
+                ih_b1.as_mut_ptr(),
+            ),
+            EMPQP_OK
+        );
+
+        let mut zh_b2 = vec![0.0f64; n_steps * 2];
+        let mut ph_b2 = vec![-1i32; n_steps];
+        assert_eq!(
+            empqp_hybrid_eval_batch_f64(
+                hybrid,
+                traj.as_ptr(),
+                n_steps,
+                2,
+                zh_b2.as_mut_ptr(),
+                ph_b2.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(zh_b1, zh_b2);
+        assert_eq!(ph_b1, ph_b2);
+
+        let mut zh_tr = vec![0.0f64; n_steps * 2];
+        let mut ph_tr = vec![-1i32; n_steps];
+        assert_eq!(
+            empqp_hybrid_eval_trajectory_f64(
+                hybrid,
+                traj.as_ptr(),
+                n_steps,
+                zh_tr.as_mut_ptr(),
+                ph_tr.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_OK
+        );
+
+        // OnlineSolver single-pass parallel batch with obj, status, kkt, iters, F_z, active_mask!
+        let mut zo_1 = vec![0.0f64; n_steps * 2];
+        let mut obj_1 = vec![0.0f64; n_steps];
+        let mut st_1 = vec![-1i32; n_steps];
+        let mut kkt_1 = vec![0.0f64; n_steps];
+        let mut it_1 = vec![0u32; n_steps];
+        let mut fz_1 = vec![0.0f64; n_steps * 4];
+        let mut mask_1 = vec![0u8; n_steps * 5];
+        assert_eq!(
+            empqp_online_solver_solve_batch_f64(
+                online,
+                traj.as_ptr(),
+                n_steps,
+                1,
+                zo_1.as_mut_ptr(),
+                obj_1.as_mut_ptr(),
+                st_1.as_mut_ptr(),
+                kkt_1.as_mut_ptr(),
+                it_1.as_mut_ptr(),
+                fz_1.as_mut_ptr(),
+                mask_1.as_mut_ptr(),
+            ),
+            EMPQP_OK
+        );
+
+        let mut zo_2 = vec![0.0f64; n_steps * 2];
+        let mut fz_2 = vec![0.0f64; n_steps * 4];
+        let mut mask_2 = vec![0u8; n_steps * 5];
+        assert_eq!(
+            empqp_online_solver_solve_batch_f64(
+                online,
+                traj.as_ptr(),
+                n_steps,
+                2,
+                zo_2.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                fz_2.as_mut_ptr(),
+                mask_2.as_mut_ptr(),
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(zo_1, zo_2);
+        assert_eq!(fz_1, fz_2);
+        assert_eq!(mask_1, mask_2);
+
+        for q in 0..n_steps {
+            assert_eq!(st_1[q], EMPQP_ONLINE_OPTIMAL);
+            assert!(kkt_1[q] <= 1e-9);
+            assert!(obj_1[q].is_finite());
+            for i in 0..2 {
+                assert!((zh_b1[2 * q + i] - zo_1[2 * q + i]).abs() < 1e-9);
+                assert!((zh_tr[2 * q + i] - zo_1[2 * q + i]).abs() < 1e-9);
+            }
+            assert!(mask_1[q * 5..(q + 1) * 5].iter().all(|&b| b == 0 || b == 1));
+        }
+
+        // Verify online batch active_mask matches OnlineSolver::solve_at and F_z matches FD.
+        let mut saw_active = false;
+        let eps = 1e-6;
+        for q in (0..n_steps).step_by(8) {
+            let th = [traj[2 * q], traj[2 * q + 1]];
+            let ref_sol = (*online).inner.solve_at(&th);
+            let mut exp_mask = [0u8; 5];
+            for &idx in &ref_sol.active_set {
+                exp_mask[idx] = 1;
+                saw_active = true;
+            }
+            assert_eq!(&mask_1[q * 5..(q + 1) * 5], &exp_mask);
+
+            // Check central FD Jacobian if active set stays constant in +/- eps neighborhood.
+            let mut same_act = true;
+            let mut fd = [0.0f64; 4];
+            for j in 0..2 {
+                let mut tp = th;
+                let mut tm = th;
+                tp[j] += eps;
+                tm[j] -= eps;
+                let sp = (*online).inner.solve_at(&tp);
+                let sm = (*online).inner.solve_at(&tm);
+                if sp.active_set != ref_sol.active_set || sm.active_set != ref_sol.active_set {
+                    same_act = false;
+                    break;
+                }
+                for i in 0..2 {
+                    fd[i * 2 + j] = (sp.z[i] - sm.z[i]) / (2.0 * eps);
+                }
+            }
+            if same_act {
+                for k in 0..4 {
+                    assert!(
+                        (fz_1[q * 4 + k] - fd[k]).abs() < 1e-7,
+                        "online batch F_z mismatch at q={q}, k={k}: got {}, fd {}",
+                        fz_1[q * 4 + k],
+                        fd[k]
+                    );
+                }
+            }
+        }
+        assert!(saw_active, "expected active constraints along trajectory");
+
+        // Overlap rejection on online_solver_solve_batch_f64.
+        assert_eq!(
+            empqp_online_solver_solve_batch_f64(
+                online,
+                zo_1.as_ptr(),
+                2,
+                1,
+                zo_1.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+
+        // Mixed Optimal -> Infeasible -> Optimal batch must strictly zero z_out, fz_jacobian,
+        // and active_mask on the Infeasible slot without leaking workspace state from prior Optimal.
+        let h_m = [1.0f64];
+        let c_m = [0.0f64];
+        let f_m = [-1.0f64];
+        // Constraints: -z <= 0 (z >= 0) and z <= theta => infeasible whenever theta < 0.
+        let a_m = [-1.0f64, 1.0];
+        let b_m = [0.0f64, 0.0];
+        let s_m = [0.0f64, 1.0];
+        let lb_m = [-2.0f64];
+        let ub_m = [2.0f64];
+        let mut p_mix: *mut EmpqpProblem = ptr::null_mut();
+        assert_eq!(
+            empqp_problem_new_dense_f64(
+                1,
+                2,
+                1,
+                h_m.as_ptr(),
+                c_m.as_ptr(),
+                f_m.as_ptr(),
+                a_m.as_ptr(),
+                b_m.as_ptr(),
+                s_m.as_ptr(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                lb_m.as_ptr(),
+                ub_m.as_ptr(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                &mut p_mix,
+            ),
+            EMPQP_OK
+        );
+        let mut on_mix: *mut EmpqpOnlineSolver = ptr::null_mut();
+        assert_eq!(empqp_online_solver_new(p_mix, &mut on_mix), EMPQP_OK);
+        let th_mix = [1.0f64, -1.0, 0.5];
+        let mut z_mix = [99.0f64; 3];
+        let mut st_mix = [-1i32; 3];
+        let mut fz_mix = [88.0f64; 3];
+        let mut mask_mix = [7u8; 6];
+        assert_eq!(
+            empqp_online_solver_solve_batch_f64(
+                on_mix,
+                th_mix.as_ptr(),
+                3,
+                1,
+                z_mix.as_mut_ptr(),
+                ptr::null_mut(),
+                st_mix.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                fz_mix.as_mut_ptr(),
+                mask_mix.as_mut_ptr(),
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(st_mix[0], EMPQP_ONLINE_OPTIMAL);
+        assert!((z_mix[0] - 1.0).abs() < 1e-12);
+        assert_eq!(st_mix[1], EMPQP_ONLINE_INFEASIBLE);
+        assert_eq!(z_mix[1], 0.0);
+        assert_eq!(fz_mix[1], 0.0);
+        assert_eq!(&mask_mix[2..4], &[0, 0]);
+        assert_eq!(st_mix[2], EMPQP_ONLINE_OPTIMAL);
+        assert!((z_mix[2] - 0.5).abs() < 1e-12);
+
+        // Single-query infeasible solve also strictly zeros z_out.
+        let mut z_inf = [42.0f64];
+        let mut st_inf = -1i32;
+        assert_eq!(
+            empqp_online_solver_solve_f64(
+                on_mix,
+                (&th_mix[1]) as *const f64,
+                z_inf.as_mut_ptr(),
+                ptr::null_mut(),
+                &mut st_inf,
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(st_inf, EMPQP_ONLINE_INFEASIBLE);
+        assert_eq!(z_inf[0], 0.0);
+
+        empqp_online_solver_free(on_mix);
+        empqp_problem_free(p_mix);
+
+        empqp_online_solver_free(online);
+        empqp_hybrid_free(hybrid);
+        empqp_solution_free(sol);
+        empqp_problem_free(prob);
+    }
+}
+
+#[test]
+fn test_v11_codegen_ex_fast_bst_clip_storage_single_header() {
+    unsafe {
+        let prob = build_test_problem(false);
+        let cfg = empqp_solve_config_default();
+        let mut sol: *mut EmpqpSolution = ptr::null_mut();
+        assert_eq!(
+            empqp_solve_offline(prob, &cfg, ptr::null_mut(), &mut sol),
+            EMPQP_OK
+        );
+
+        // 1. v1.0 default stays BVH (0), while v1.0 function also accepts FAST_BST (2).
+        let v10_def = empqp_codegen_options_default();
+        assert_eq!(v10_def.index_mode, EMPQP_CODEGEN_INDEX_BVH);
+        let mut v10_fb = v10_def;
+        v10_fb.index_mode = EMPQP_CODEGEN_INDEX_FAST_BST;
+        let mut cg: *mut EmpqpCodegenOutput = ptr::null_mut();
+        assert_eq!(
+            empqp_solution_codegen_c99(
+                sol,
+                CString::new("v10_fastbst").unwrap().as_ptr(),
+                &v10_fb,
+                ptr::null(),
+                0,
+                &mut cg,
+            ),
+            EMPQP_OK,
+            "v1.0 FastBst failed: {}",
+            last_err_string()
+        );
+        let mut w10 = EmpqpCodegenWcet::default();
+        assert_eq!(empqp_codegen_output_wcet(cg, &mut w10), EMPQP_OK);
+        assert_eq!(w10.index_mode, EMPQP_CODEGEN_INDEX_FAST_BST);
+        empqp_codegen_output_free(cg);
+        cg = ptr::null_mut();
+
+        // 2. v1.1 defaults check.
+        let ex_def = empqp_codegen_options_ex_default();
+        assert_eq!(ex_def.index_mode, EMPQP_CODEGEN_INDEX_FAST_BST);
+        assert_eq!(ex_def.boundary_policy, EMPQP_CODEGEN_BOUNDARY_AUTO);
+        assert_eq!(ex_def.storage_scalar, EMPQP_CODEGEN_STORAGE_SAME);
+        assert_eq!(ex_def.inline_node_limit, -1);
+        assert_eq!(ex_def.law_dedup_tol, -1.0);
+        assert_eq!(ex_def.fast_bst_max_nodes, 0);
+
+        // 3. FastBst + F32 storage + ClampDomain + clip with +/-Inf + single_header + write_files parity.
+        let mut opts_ex = empqp_codegen_options_ex_default();
+        opts_ex.storage_scalar = EMPQP_CODEGEN_STORAGE_F32;
+        opts_ex.boundary_policy = EMPQP_CODEGEN_BOUNDARY_CLAMP_DOMAIN;
+        opts_ex.clip_prune_saturated = 1;
+        opts_ex.single_header = 1;
+        let clip_min = [-0.5f64, f64::NEG_INFINITY];
+        let clip_max = [f64::INFINITY, 0.5f64];
+        let prefix = CString::new("v11_fast_ctrl").unwrap();
+        assert_eq!(
+            empqp_solution_codegen_c99_ex(
+                sol,
+                prefix.as_ptr(),
+                &opts_ex,
+                ptr::null(),
+                0,
+                clip_min.as_ptr(),
+                clip_max.as_ptr(),
+                &mut cg,
+            ),
+            EMPQP_OK,
+            "codegen_c99_ex failed: {}",
+            last_err_string()
+        );
+        let mut wex = EmpqpCodegenWcetEx::default();
+        assert_eq!(empqp_codegen_output_wcet_ex(cg, &mut wex), EMPQP_OK);
+        assert_eq!(wex.index_mode, EMPQP_CODEGEN_INDEX_FAST_BST);
+        assert_eq!(wex._pad, 0);
+        assert!(wex.fast_bst_n_unique_laws >= 1);
+        assert_eq!(wex.fast_bst_is_inlined, 1);
+
+        let mut h_ptr: *const c_char = ptr::null();
+        let mut c_ptr: *const c_char = ptr::null();
+        assert_eq!(
+            empqp_codegen_output_header(cg, &mut h_ptr, ptr::null_mut()),
+            EMPQP_OK
+        );
+        assert_eq!(
+            empqp_codegen_output_source(cg, &mut c_ptr, ptr::null_mut()),
+            EMPQP_OK
+        );
+        let h_str = CStr::from_ptr(h_ptr).to_str().unwrap();
+        let c_str = CStr::from_ptr(c_ptr).to_str().unwrap();
+        assert!(h_str.contains("V11_FAST_CTRL_IMPLEMENTATION"));
+        assert!(c_str.contains("#define V11_FAST_CTRL_IMPLEMENTATION"));
+
+        // Verify write_files matches empqp_codegen_c::write_c99_files under single_header.
+        let dir_ffi = std::env::temp_dir().join(format!("empqp_v11_cg_ffi_{}", std::process::id()));
+        let dir_ref = std::env::temp_dir().join(format!("empqp_v11_cg_ref_{}", std::process::id()));
+        let dir_ffi_c = CString::new(dir_ffi.to_str().unwrap()).unwrap();
+        assert_eq!(
+            empqp_codegen_output_write_files(cg, dir_ffi_c.as_ptr()),
+            EMPQP_OK
+        );
+        let ref_opts = empqp_codegen_c::CodegenOptions::default()
+            .with_prefix("v11_fast_ctrl")
+            .with_index_mode(empqp_codegen_c::CodegenIndexMode::FastBst)
+            .with_storage_scalar(empqp_codegen_c::ScalarType::F32)
+            .with_boundary_policy(empqp_codegen_c::CodegenBoundaryPolicy::ClampDomain)
+            .with_output_clip(clip_min.to_vec(), clip_max.to_vec())
+            .with_clip_prune_saturated(true)
+            .with_single_header(true);
+        empqp_codegen_c::write_c99_files(&(*sol).inner, &ref_opts, &dir_ref).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir_ffi.join("v11_fast_ctrl.h")).unwrap(),
+            std::fs::read_to_string(dir_ref.join("v11_fast_ctrl.h")).unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir_ffi.join("v11_fast_ctrl.c")).unwrap(),
+            std::fs::read_to_string(dir_ref.join("v11_fast_ctrl.c")).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir_ffi);
+        let _ = std::fs::remove_dir_all(&dir_ref);
+        empqp_codegen_output_free(cg);
+        cg = ptr::null_mut();
+
+        // 4. inline_node_limit = 0 forces table-driven loop (fast_bst_is_inlined == 0).
+        let mut opts_tbl = empqp_codegen_options_ex_default();
+        opts_tbl.inline_node_limit = 0;
+        assert_eq!(
+            empqp_solution_codegen_c99_ex(
+                sol,
+                CString::new("v11_tbl_ctrl").unwrap().as_ptr(),
+                &opts_tbl,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                &mut cg,
+            ),
+            EMPQP_OK
+        );
+        assert_eq!(empqp_codegen_output_wcet_ex(cg, &mut wex), EMPQP_OK);
+        assert_eq!(wex.fast_bst_is_inlined, 0);
+        empqp_codegen_output_free(cg);
+        cg = ptr::null_mut();
+
+        // 5. Validation errors: NaN clip, inverted clip, FastBst+Strict, inline_node_limit < -1.
+        let bad_nan = [f64::NAN, 0.0];
+        assert_eq!(
+            empqp_solution_codegen_c99_ex(
+                sol,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                bad_nan.as_ptr(),
+                ptr::null(),
+                &mut cg,
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(cg.is_null());
+
+        let inv_min = [1.0, 0.0];
+        let inv_max = [-1.0, 1.0];
+        assert_eq!(
+            empqp_solution_codegen_c99_ex(
+                sol,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                inv_min.as_ptr(),
+                inv_max.as_ptr(),
+                &mut cg,
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+
+        let mut bad_strict = empqp_codegen_options_ex_default();
+        bad_strict.boundary_policy = EMPQP_CODEGEN_BOUNDARY_STRICT;
+        assert_eq!(
+            empqp_solution_codegen_c99_ex(
+                sol,
+                ptr::null(),
+                &bad_strict,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                &mut cg,
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+
+        let mut bad_inl = empqp_codegen_options_ex_default();
+        bad_inl.inline_node_limit = -2;
+        assert_eq!(
+            empqp_solution_codegen_c99_ex(
+                sol,
+                ptr::null(),
+                &bad_inl,
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                &mut cg,
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+
+        // Non-null misaligned sol must still clear *out_codegen = NULL in both v1.0 and v1.1.
+        let bad_sol_ptr = ptr::without_provenance::<EmpqpSolution>(3);
+        cg = ptr::without_provenance_mut::<EmpqpCodegenOutput>(0x10);
+        assert_eq!(
+            empqp_solution_codegen_c99(
+                bad_sol_ptr,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                &mut cg
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(cg.is_null());
+        cg = 0x10usize as *mut EmpqpCodegenOutput;
+        assert_eq!(
+            empqp_solution_codegen_c99_ex(
+                bad_sol_ptr,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                &mut cg,
+            ),
+            EMPQP_ERR_INVALID_ARG
+        );
+        assert!(cg.is_null());
+
+        empqp_solution_free(sol);
         empqp_problem_free(prob);
     }
 }

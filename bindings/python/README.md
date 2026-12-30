@@ -31,7 +31,7 @@ with sol:
     res = sol.eval(np.array([1.5, -0.5]))
     print(f"{sol.num_regions} regions (verified={stats.verify_passed}), u0*={res.z[0]:+.4f}")
     gen = sol.generate_c99(prefix="di_mpc", scalar="f32", u_indices=[0], out_dir="./build_c99")
-    print(f"Table .rodata: {gen.wcet.flash_bytes_total:,} B | Worst-case FLOPs: {gen.wcet.worst_case_flops}")
+    print(f"Flash est.: {gen.wcet.flash_bytes_total:,} B | Worst-case FLOPs: {gen.wcet.worst_case_flops}")
     sol.save("di_mpc.empqpsol")
 ```
 

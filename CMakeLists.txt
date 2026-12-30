@@ -1,13 +1,13 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(empqp
-    VERSION 1.0.0
+    VERSION 1.0.1
     DESCRIPTION "Certified, zero-dependency C99 ABI for the empQP explicit mpQP/mpLP engine"
     HOMEPAGE_URL "https://github.com/lixc21/empqp"
     LANGUAGES C
 )
 
-set(EMPQP_VERSION_FULL "1.0.0")
+set(EMPQP_VERSION_FULL "1.0.1")
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)

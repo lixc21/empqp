@@ -59,10 +59,13 @@ static int test_error_paths(void) {
     empqp_evaluator_free(NULL);
     empqp_online_solver_free(NULL);
     empqp_codegen_output_free(NULL);
+    empqp_cert_tree_free(NULL);
+    empqp_hybrid_free(NULL);
 
     /* ABI version check. */
     CHECK(empqp_abi_version() == EMPQP_ABI_VERSION, "ABI version mismatch");
-    CHECK(EMPQP_ABI_VERSION == EMPQP_ABI_VERSION_1_0, "ABI version macro mismatch");
+    CHECK(EMPQP_ABI_VERSION == EMPQP_ABI_VERSION_1_1, "ABI version v1.1 macro mismatch");
+    CHECK(EMPQP_ABI_VERSION_1_0 == ((uint32_t)0x00010000u), "ABI v1.0 macro mismatch");
 
     /* Null pointer checks across every subsystem. */
     CHECK(empqp_problem_load_file(NULL, &prob) == EMPQP_ERR_NULL, "load NULL path");
@@ -397,6 +400,232 @@ static int test_psd_mplp_fallback_jacobian_and_edges(
         empqp_evaluator_free(e_lp);
         empqp_solution_free(s_lp_empty);
         empqp_problem_free(p_lp);
+    }
+
+    return 0;
+}
+
+static int32_t c_smoke_stream_cb(const EmpqpRegionCallbackView *view, void *user_data) {
+    uint64_t *cnt = (uint64_t *)user_data;
+    if (!view || !cnt || view->_pad != 0U) {
+        return -1;
+    }
+    (*cnt)++;
+    return (*cnt >= 2U) ? 1 : 0;
+}
+
+static int test_v11_c99_extensions(
+    const EmpqpProblem *prob,
+    const EmpqpSolution *sol,
+    const EmpqpOnlineSolver *online,
+    uint64_t expected_regions
+) {
+    /* 1. v1.1 POD struct layout size checks (64-bit & portable checks). */
+    CHECK(sizeof(EmpqpSolveConfigEx) == 72U, "EmpqpSolveConfigEx size != 72");
+    CHECK(sizeof(EmpqpSolveStatsEx) == 448U, "EmpqpSolveStatsEx size != 448");
+    CHECK(sizeof(EmpqpRegionCallbackView) == (16U + 8U * sizeof(size_t) + 8U),
+          "EmpqpRegionCallbackView size mismatch");
+    CHECK(sizeof(EmpqpFairAuditReport) == 120U, "EmpqpFairAuditReport size != 120");
+    CHECK(sizeof(EmpqpEvaluatorMemoryReport) == 112U, "EmpqpEvaluatorMemoryReport size != 112");
+    CHECK(sizeof(EmpqpEvaluatorWcetBounds) == 120U, "EmpqpEvaluatorWcetBounds size != 120");
+    CHECK(sizeof(EmpqpCertTreeConfig) == 48U, "EmpqpCertTreeConfig size != 48");
+    CHECK(sizeof(EmpqpCertTreeReport) == 72U, "EmpqpCertTreeReport size != 72");
+    CHECK(sizeof(EmpqpCertQueryStats) == 48U, "EmpqpCertQueryStats size != 48");
+    CHECK(sizeof(EmpqpCertBatchSummary) == 64U, "EmpqpCertBatchSummary size != 64");
+    CHECK(sizeof(EmpqpHybridMemoryReport) == 40U, "EmpqpHybridMemoryReport size != 40");
+    CHECK(sizeof(EmpqpCodegenOptionsEx) == 88U, "EmpqpCodegenOptionsEx size != 88");
+    CHECK(sizeof(EmpqpCodegenWcetEx) == 160U, "EmpqpCodegenWcetEx size != 160");
+
+    /* 2. Problem save/load round-trip. */
+    {
+        char tmp_prob_path[512];
+        EmpqpProblem *p_loaded = NULL;
+        const char *tmp_dir = getenv("TEMP");
+        if (!tmp_dir || !tmp_dir[0]) tmp_dir = getenv("TMP");
+        if (!tmp_dir || !tmp_dir[0]) tmp_dir = getenv("TMPDIR");
+        if (!tmp_dir || !tmp_dir[0]) tmp_dir = ".";
+        snprintf(tmp_prob_path, sizeof(tmp_prob_path), "%s/empqp_c_smoke_v11.mpqpbin", tmp_dir);
+        CHECK(empqp_problem_save_file(prob, tmp_prob_path) == EMPQP_OK, "problem_save_file failed");
+        CHECK(empqp_problem_load_file(tmp_prob_path, &p_loaded) == EMPQP_OK, "problem_load_file failed");
+        remove(tmp_prob_path);
+        empqp_problem_free(p_loaded);
+    }
+
+    /* 3. Extended solve (LIPSCHITZ + BOUNDARY) & streaming callback early stop. */
+    {
+        EmpqpSolveConfigEx cfg = empqp_solve_config_ex_default();
+        EmpqpSolveStatsEx st_ex;
+        double worst_c[2] = {0.0, 0.0};
+        uint32_t worst_act[16];
+        size_t act_len = 16U;
+        uint64_t cb_count = 0U;
+
+        cfg.sink_mode = EMPQP_SINK_LIPSCHITZ;
+        CHECK(empqp_solve_offline_ex(prob, &cfg, NULL, 0U, &st_ex, NULL,
+                                     worst_c, worst_act, &act_len) == EMPQP_OK,
+              "solve_offline_ex LIPSCHITZ failed");
+        CHECK(st_ex.n_regions == expected_regions, "LIPSCHITZ n_regions mismatch");
+        CHECK(st_ex.lipschitz_max_spectral_norm > 0.0 && st_ex.lipschitz_max_l1_norm > 0.0,
+              "LIPSCHITZ norms invalid");
+
+        cfg = empqp_solve_config_ex_default();
+        cfg.sink_mode = EMPQP_SINK_BOUNDARY;
+        CHECK(empqp_solve_offline_ex(prob, &cfg, NULL, 0U, &st_ex, NULL, NULL, NULL, NULL) ==
+                  EMPQP_OK,
+              "solve_offline_ex BOUNDARY failed");
+        CHECK(st_ex.n_regions == expected_regions && st_ex.sink_bytes > 0U,
+              "BOUNDARY stats mismatch");
+
+        cfg = empqp_solve_config_ex_default();
+        CHECK(empqp_solve_stream(prob, &cfg, c_smoke_stream_cb, &cb_count, &st_ex) == EMPQP_OK,
+              "solve_stream early stop failed");
+        CHECK(cb_count == 2U && st_ex.n_regions == 2U &&
+                  strcmp(st_ex.status_reason, "stopped by callback") == 0,
+              "solve_stream early stop status mismatch");
+    }
+
+    /* 4. Direct region geometry & bulk copy. */
+    {
+        double tc[2] = {0.0, 0.0}, ts[2] = {0.0, 0.0}, rmin = 0.0;
+        size_t nf = 0U, na = 0U;
+        uint32_t fl = 0U;
+        uint64_t *offs = (uint64_t *)malloc((size_t)(expected_regions + 1U) * sizeof(uint64_t));
+        CHECK(offs != NULL, "malloc offsets failed");
+        CHECK(empqp_solution_domain_normalization(sol, tc, ts, &rmin) == EMPQP_OK,
+              "domain_normalization failed");
+        CHECK(empqp_solution_get_region_halfspaces_f64(sol, 0U, &nf, NULL, NULL) == EMPQP_OK &&
+                  nf > 0U,
+              "get_region_halfspaces failed");
+        CHECK(empqp_solution_get_region_cheb_ball_f64(sol, 0U, tc, &rmin) == EMPQP_OK &&
+                  rmin > 0.0,
+              "get_region_cheb_ball failed");
+        CHECK(empqp_solution_get_region_active_set(sol, 0U, &na, NULL) == EMPQP_OK,
+              "get_region_active_set failed");
+        CHECK(empqp_solution_get_region_flags(sol, 0U, &fl) == EMPQP_OK,
+              "get_region_flags failed");
+        CHECK(empqp_solution_copy_all_geometry_f64(sol, offs, NULL, NULL, NULL, NULL, NULL) ==
+                  EMPQP_OK,
+              "copy_all_geometry failed");
+        CHECK(offs[1] - offs[0] == (uint64_t)nf, "bulk offset mismatch");
+        free(offs);
+    }
+
+    /* 5. verify_solution_ex & fair_audit. */
+    {
+        EmpqpVerifyReport vr;
+        char rbuf[32];
+        size_t rlen = 99U;
+        EmpqpFairAuditReport fa;
+        CHECK(empqp_verify_solution_ex(prob, sol, 2U, 10.0, &vr, rbuf, sizeof(rbuf), &rlen) ==
+                  EMPQP_OK,
+              "verify_solution_ex failed");
+        CHECK(vr.passed == 1 && rlen == 0U && rbuf[0] == '\0', "verify_ex pass mismatch");
+        CHECK(empqp_fair_audit(prob, sol, sol, 1U, &fa) == EMPQP_OK, "fair_audit failed");
+        CHECK(fa.strict_status == EMPQP_AUDIT_PASS && fa.has_tier_b == 1 && fa.missed_total == 0U,
+              "fair_audit verdict mismatch");
+        CHECK(empqp_fair_audit(prob, sol, NULL, 1U, &fa) == EMPQP_OK, "fair_audit NULL self failed");
+        CHECK(fa.strict_status == EMPQP_AUDIT_PASS && fa.n_ext == expected_regions &&
+                  fa.missed_total == 0U && fa.has_tier_b == 1,
+              "fair_audit NULL self verdict mismatch");
+    }
+
+    /* 6. Evaluator ex + memory_report + wcet_bounds + OnlineSolver batch. */
+    {
+        EmpqpEvaluator *ev_ex = NULL;
+        EmpqpEvaluatorMemoryReport mem;
+        EmpqpEvaluatorWcetBounds wc;
+        const double batch_th[4] = {0.1, -0.2, -0.4, 0.3};
+        double z_on[6], obj_on[2], kkt_on[2], fz_on[12];
+        int32_t st_on[2];
+        uint32_t it_on[2];
+        uint8_t mask_on[16];
+
+        CHECK(empqp_evaluator_new_ex(sol, prob, EMPQP_FALLBACK_ONLINE,
+                                     EMPQP_PRECISION_ADAPTIVE_EFT_106,
+                                     EMPQP_INDEX_TONDEL_OHDD, 0.0, 1U, &ev_ex) == EMPQP_OK,
+              "evaluator_new_ex failed");
+        CHECK(empqp_evaluator_memory_report(ev_ex, &mem) == EMPQP_OK && mem.total_bytes > 0U,
+              "evaluator_memory_report failed");
+        CHECK(empqp_evaluator_wcet_bounds(ev_ex, &wc) == EMPQP_OK &&
+                  wc.index_mode == EMPQP_INDEX_TONDEL_OHDD,
+              "evaluator_wcet_bounds failed");
+        empqp_evaluator_free(ev_ex);
+
+        CHECK(empqp_online_solver_solve_batch_f64(online, batch_th, 2U, 2U, z_on, obj_on, st_on,
+                                                  kkt_on, it_on, fz_on, mask_on) == EMPQP_OK,
+              "online_solver_solve_batch_f64 failed");
+        CHECK(st_on[0] == EMPQP_ONLINE_OPTIMAL && st_on[1] == EMPQP_ONLINE_OPTIMAL &&
+                  kkt_on[0] <= 1e-9 && kkt_on[1] <= 1e-9,
+              "online batch output mismatch");
+    }
+
+    /* 7. CertifiedActiveSetTree + HybridEvaluator. */
+    {
+        EmpqpCertTreeConfig ct_cfg = empqp_cert_tree_config_default();
+        EmpqpCertTree *ct = NULL;
+        EmpqpCertTreeReport ct_rep;
+        EmpqpCertQueryStats ct_qs;
+        EmpqpCertBatchSummary ct_bs;
+        const double th2[4] = {0.1, -0.2, -0.3, 0.25};
+        double z_ct[6];
+        int32_t ok_ct = 0;
+
+        ct_cfg.max_leaves = 1024U;
+        ct_cfg.n_threads = 1U;
+        CHECK(empqp_cert_tree_new(prob, &ct_cfg, &ct) == EMPQP_OK, "cert_tree_new failed");
+        CHECK(empqp_cert_tree_report(ct, &ct_rep) == EMPQP_OK && ct_rep.all_certified == 1,
+              "cert_tree_report failed");
+        CHECK(empqp_cert_tree_eval_single_f64(ct, th2, z_ct, &ok_ct, &ct_qs) == EMPQP_OK &&
+                  ok_ct == 1 && ct_qs.kkt_res <= 1e-9,
+              "cert_tree_eval_single failed");
+        CHECK(empqp_cert_tree_eval_batch_f64(ct, th2, 2U, 2U, z_ct, &ct_bs) == EMPQP_OK &&
+                  ct_bs.n_ok == 2U && ct_bs.budget_violations == 0U,
+              "cert_tree_eval_batch failed");
+        empqp_cert_tree_free(ct);
+    }
+    {
+        EmpqpHybridEvaluator *hyb = NULL;
+        EmpqpHybridMemoryReport hmem;
+        const double traj[4] = {0.1, -0.2, 0.15, -0.18};
+        double zh[6];
+        int32_t hp[2], hs[2];
+        uint32_t hr[2], hi[2];
+
+        CHECK(empqp_hybrid_new(sol, prob, 3U, EMPQP_TOPK_CROSS_EXACT,
+                               EMPQP_PRECISION_ADAPTIVE_EFT_106, &hyb) == EMPQP_OK,
+              "hybrid_new failed");
+        CHECK(empqp_hybrid_memory_report(hyb, &hmem) == EMPQP_OK && hmem.top_k_regions == 3U,
+              "hybrid_memory_report failed");
+        CHECK(empqp_hybrid_eval_single_f64(hyb, traj, zh, &hp[0], &hs[0], &hr[0], &hi[0],
+                                           NULL, NULL) == EMPQP_OK,
+              "hybrid_eval_single failed");
+        CHECK(empqp_hybrid_eval_batch_f64(hyb, traj, 2U, 2U, zh, hp, hs, hr, hi) == EMPQP_OK,
+              "hybrid_eval_batch failed");
+        CHECK(empqp_hybrid_eval_trajectory_f64(hyb, traj, 2U, zh, hp, hs, hr, hi) == EMPQP_OK,
+              "hybrid_eval_trajectory failed");
+        empqp_hybrid_free(hyb);
+    }
+
+    /* 8. Extended C99 codegen (FastBst + F32 storage + clip + single_header). */
+    {
+        EmpqpCodegenOptionsEx cg_ex = empqp_codegen_options_ex_default();
+        EmpqpCodegenOutput *cg = NULL;
+        EmpqpCodegenWcetEx wex;
+        const size_t u0[1] = {0U};
+        const double cmin[1] = {-0.8};
+        const double cmax[1] = {0.8};
+
+        cg_ex.storage_scalar = EMPQP_CODEGEN_STORAGE_F32;
+        cg_ex.boundary_policy = EMPQP_CODEGEN_BOUNDARY_CLAMP_DOMAIN;
+        cg_ex.single_header = 1U;
+        CHECK(empqp_solution_codegen_c99_ex(sol, "smoke_fastbst", &cg_ex, u0, 1U, cmin, cmax,
+                                            &cg) == EMPQP_OK,
+              "codegen_c99_ex FastBst failed");
+        CHECK(empqp_codegen_output_wcet_ex(cg, &wex) == EMPQP_OK &&
+                  wex.index_mode == EMPQP_CODEGEN_INDEX_FAST_BST &&
+                  wex.fast_bst_n_unique_laws >= 1U,
+              "codegen_output_wcet_ex failed");
+        empqp_codegen_output_free(cg);
     }
 
     return 0;
@@ -777,6 +1006,20 @@ int main(void) {
                   wcet.flash_bytes_total > 0U,
               "bvh wcet valid");
         empqp_codegen_output_free(cg_out);
+    }
+
+    if (test_v11_c99_extensions(prob, sol_loaded, online, n_regions) != 0) {
+        free(fz_batch);
+        free(st_batch);
+        free(reg_batch);
+        free(z_batch);
+        free(thetas);
+        empqp_online_solver_free(online);
+        empqp_evaluator_free(eval);
+        empqp_solution_free(sol_loaded);
+        empqp_solution_free(sol);
+        empqp_problem_free(prob);
+        return 1;
     }
 
     printf("C99_SMOKE_PASS regions=%llu n_batch=%zu fd_checked=%zu "

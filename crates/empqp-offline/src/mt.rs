@@ -517,6 +517,7 @@ impl<'s, 'a, 'raw> GraphBackend<'a, 'raw> for MtWorker<'s, 'a, 'raw> {
                 &mut self.idx_buf,
                 &mut self.orbit_scratch,
                 |member| {
+                    let mut quant_res = Ok(());
                     out_batch.push_slot_in_place(track_mem, |slot| {
                         fill_prepared_region_in_place(
                             slot,
@@ -532,7 +533,20 @@ impl<'s, 'a, 'raw> GraphBackend<'a, 'raw> for MtWorker<'s, 'a, 'raw> {
                             member.g_z_red,
                             member.flags,
                         );
+                        if !shared.prob.is_zero_theta_center {
+                            quant_res = crate::graph::audit_exported_hrep_quantization(
+                                shared.prob,
+                                &slot.a_norm,
+                                &slot.b_norm,
+                                &slot.a_orig,
+                                &slot.b_orig,
+                                member.radius,
+                                shared.r_cut,
+                            );
+                        }
+                        slot.ambiguous_radius_kept = member.ambiguous_radius_kept;
                     });
+                    quant_res?;
                     if out_batch.used >= OUT_BATCH_REGIONS {
                         flushed_any = true;
                         if !send_out_batch(shared, worker_id, out_batch, local_recycled, tx) {
@@ -574,6 +588,7 @@ impl<'s, 'a, 'raw> GraphBackend<'a, 'raw> for MtWorker<'s, 'a, 'raw> {
         }
         let n_facets = facets.len();
         let p_eff = shared.prob.p_eff;
+        let mut quant_res = Ok(());
         self.out_batch.push_slot_in_place(track_mem, |slot| {
             fill_prepared_region_in_place(
                 slot,
@@ -589,8 +604,21 @@ impl<'s, 'a, 'raw> GraphBackend<'a, 'raw> for MtWorker<'s, 'a, 'raw> {
                 &sys.g_z_red,
                 flags,
             );
+            if !shared.prob.is_zero_theta_center {
+                quant_res = crate::graph::audit_exported_hrep_quantization(
+                    shared.prob,
+                    &slot.a_norm,
+                    &slot.b_norm,
+                    &slot.a_orig,
+                    &slot.b_orig,
+                    radius,
+                    shared.r_cut,
+                );
+            }
+            slot.ambiguous_radius_kept = sys.ambiguous_radius_kept;
         });
         self.prof.stop(PhaseBucket::ExpLaw, t_law);
+        quant_res?;
 
         if self.out_batch.used >= OUT_BATCH_REGIONS {
             if !self.flush_out_buf() {
@@ -854,6 +882,7 @@ impl<'s, 'a, 'raw> MtWorker<'s, 'a, 'raw> {
         let _ = self.flush_out_buf();
         self.prof.stop_solve(t_solve);
         self.diag.n_lp_calls += self.kkt_ws.cheb_scratch.n_lp_calls;
+        self.diag.n_ambiguous_radius_thin += self.kkt_ws.n_ambiguous_radius_thin;
         (self.diag, self.prof.stats())
     }
 }
@@ -1072,6 +1101,11 @@ pub(crate) fn run_exploration_mt(
             armed: true,
         };
         let rx = rx;
+        let mt_start = Instant::now();
+        let mut last_progress_elapsed = Duration::ZERO;
+        let progress_enabled =
+            sink.live_max_l2().is_some() || std::env::var_os("EMPQP_PROGRESS").is_some();
+        let mut drained_batches = 0usize;
 
         loop {
             if shared.pool.is_stopped() {
@@ -1165,7 +1199,12 @@ pub(crate) fn run_exploration_mt(
                 let emit_res = sink.on_region(&view);
                 main_prof.stop(PhaseBucket::ExpEmit, t_emit);
                 match emit_res {
-                    Ok(()) => total_diag.n_regions += 1,
+                    Ok(()) => {
+                        total_diag.n_regions += 1;
+                        if prep.ambiguous_radius_kept {
+                            total_diag.n_ambiguous_radius_kept += 1;
+                        }
+                    }
                     Err(st) => {
                         main_err = Some(st.clone());
                         shared.record_abort(st);
@@ -1184,6 +1223,27 @@ pub(crate) fn run_exploration_mt(
             if stop_now {
                 break;
             }
+            drained_batches = drained_batches.wrapping_add(1);
+            if progress_enabled && (drained_batches & 15) == 0 {
+                let elapsed = mt_start.elapsed();
+                if elapsed.saturating_sub(last_progress_elapsed) >= Duration::from_secs(15) {
+                    if let Some(l2) = sink.live_max_l2() {
+                        eprintln!(
+                            "  [progress] n_cr={} max_L2={:.6e} elapsed={:.1}s",
+                            total_diag.n_regions,
+                            l2,
+                            elapsed.as_secs_f64(),
+                        );
+                    } else {
+                        eprintln!(
+                            "  [progress] n_cr={} elapsed={:.1}s",
+                            total_diag.n_regions,
+                            elapsed.as_secs_f64(),
+                        );
+                    }
+                    last_progress_elapsed = elapsed;
+                }
+            }
             shared.return_recycled_batch(batch);
         }
         drop(rx);
@@ -1201,6 +1261,8 @@ pub(crate) fn run_exploration_mt(
         total_diag.n_licq += w_diag.n_licq;
         total_diag.n_zero_vol_skipped += w_diag.n_zero_vol_skipped;
         total_diag.n_thin_traversed += w_diag.n_thin_traversed;
+        total_diag.n_ambiguous_radius_kept += w_diag.n_ambiguous_radius_kept;
+        total_diag.n_ambiguous_radius_thin += w_diag.n_ambiguous_radius_thin;
         total_diag.n_ray_rescues += w_diag.n_ray_rescues;
         total_diag.n_ray_probes += w_diag.n_ray_probes;
         total_diag.inward_probes += w_diag.inward_probes;

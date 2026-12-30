@@ -1962,7 +1962,13 @@ fn choose_balanced_split(
             if near_leaf {
                 if let Some(w) = witness_opt {
                     if !fl && contains_point_eft(pl, w) {
-                        match eval_point_iters(qp, &pf_l, w, target_max_iters + 4, probe_ws) {
+                        match eval_point_iters(
+                            qp,
+                            &pf_l,
+                            w,
+                            target_max_iters.saturating_add(4),
+                            probe_ws,
+                        ) {
                             Some(it) => {
                                 itl = itl.max(it);
                                 if it > target_max_iters {
@@ -1971,12 +1977,18 @@ fn choose_balanced_split(
                             }
                             None => {
                                 fl = true;
-                                itl = target_max_iters + 5;
+                                itl = target_max_iters.saturating_add(5);
                             }
                         }
                     }
                     if !fr && contains_point_eft(pr, w) {
-                        match eval_point_iters(qp, &pf_r, w, target_max_iters + 4, probe_ws) {
+                        match eval_point_iters(
+                            qp,
+                            &pf_r,
+                            w,
+                            target_max_iters.saturating_add(4),
+                            probe_ws,
+                        ) {
                             Some(it) => {
                                 itr = itr.max(it);
                                 if it > target_max_iters {
@@ -1985,7 +1997,7 @@ fn choose_balanced_split(
                             }
                             None => {
                                 fr = true;
-                                itr = target_max_iters + 5;
+                                itr = target_max_iters.saturating_add(5);
                             }
                         }
                     }
@@ -2033,7 +2045,7 @@ fn choose_balanced_split(
             max_it: if probe_fails == 0 {
                 max_it
             } else {
-                target_max_iters + 1
+                target_max_iters.saturating_add(1)
             },
             max_sw,
             sum_sw,
@@ -2156,7 +2168,7 @@ fn choose_balanced_split(
             entry.max_it = if entry.probe_fails == 0 {
                 itl.max(itr)
             } else {
-                target_max_iters + 1
+                target_max_iters.saturating_add(1)
             };
         }
         let n_top = scored.len().min(4);
@@ -2754,7 +2766,7 @@ fn eval_probe_point(
         DaqpSolveOutcome::Optimal(stats, _) | DaqpSolveOutcome::PrimalInfeasible(stats) => {
             (stats.iters > target_max_iters, stats.iters)
         }
-        DaqpSolveOutcome::Failed => (true, target_max_iters.saturating_add(1)),
+        DaqpSolveOutcome::Failed(_) => (true, target_max_iters.saturating_add(1)),
     };
     ws.last_probe_iters = iters;
     if exceeded {
@@ -2800,7 +2812,7 @@ fn eval_point_iters(
         DaqpSolveOutcome::Optimal(stats, _) | DaqpSolveOutcome::PrimalInfeasible(stats) => {
             Some(stats.iters)
         }
-        DaqpSolveOutcome::Failed => None,
+        DaqpSolveOutcome::Failed(_) => None,
     }
 }
 
@@ -6496,7 +6508,7 @@ fn repair_one_ancestor(
         let it_key = if pfail == 0 {
             itl.max(itr)
         } else {
-            cfg.target_max_iters + 1
+            cfg.target_max_iters.saturating_add(1)
         };
         let fb_bonus = usize::from(*is_fb);
         ranked.push((
@@ -7621,7 +7633,7 @@ fn harvest_failed_leaves_into_pool(
                     cand.copy_from_slice(&theta_c);
                     cand[d] += sgn * (0.98 * tmax);
                     let it = eval_point_iters(qp, fpf, &cand, cfg.target_max_iters, pws)
-                        .unwrap_or(cfg.target_max_iters + 1);
+                        .unwrap_or(cfg.target_max_iters.saturating_add(1));
                     let diff_act = solve_daqp_active_at(qp, &cand, pws) != act_c;
                     let better = match &best_ep {
                         None => true,

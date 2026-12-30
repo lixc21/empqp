@@ -377,6 +377,7 @@ pub struct KktSystem {
     pub(crate) psd_max_inact_u_norm: f64,
     pub(crate) psd_max_inact_raw_err: f64,
     pub(crate) psd_inact_dropped_near_const: bool,
+    pub(crate) ambiguous_radius_kept: bool,
     pub(crate) tier1_factor: CachedTier1Factor,
 }
 
@@ -410,6 +411,7 @@ impl KktSystem {
             psd_max_inact_u_norm: f64::INFINITY,
             psd_max_inact_raw_err: f64::INFINITY,
             psd_inact_dropped_near_const: true,
+            ambiguous_radius_kept: false,
             tier1_factor: CachedTier1Factor::None,
         }
     }
@@ -442,12 +444,14 @@ impl KktSystem {
         self.psd_max_inact_u_norm = f64::INFINITY;
         self.psd_max_inact_raw_err = f64::INFINITY;
         self.psd_inact_dropped_near_const = true;
+        self.ambiguous_radius_kept = false;
         self.tier1_factor = CachedTier1Factor::None;
     }
 
     #[inline]
     pub(crate) fn replace_preserving_gen(&mut self, mut next: KktSystem) -> KktSystem {
         next.halfspace_gen = self.halfspace_gen.wrapping_add(1);
+        next.ambiguous_radius_kept |= self.ambiguous_radius_kept;
         std::mem::replace(self, next)
     }
 
@@ -1127,6 +1131,7 @@ impl KktCaches {
     }
 
     #[inline]
+    #[allow(clippy::manual_contains)] // Rust 1.99 false positive on bitmask subset `(cand_bits & c) == c`
     pub(crate) fn is_licq_superset(&self, key: &ActiveSetKey) -> bool {
         match key {
             &ActiveSetKey::U64(cand_bits) => {
@@ -1749,6 +1754,8 @@ pub struct KktWorkspace {
     pub(crate) tier2: Tier2Scratch,
     pub(crate) eft_scratch: Vec<f64>,
     pub(crate) rescue: RescueWorkspace,
+    pub(crate) strict_radius_cut: bool,
+    pub(crate) n_ambiguous_radius_thin: usize,
 }
 
 impl KktWorkspace {
@@ -1766,7 +1773,14 @@ impl KktWorkspace {
             tier2: Tier2Scratch::new(),
             eft_scratch: Vec::new(),
             rescue: RescueWorkspace::default(),
+            strict_radius_cut: false,
+            n_ambiguous_radius_thin: 0,
         }
+    }
+
+    #[inline]
+    pub fn set_strict_radius_cut(&mut self, strict: bool) {
+        self.strict_radius_cut = strict;
     }
 
     /// Clone worker-local caches while sharing immutable `Arc<ProblemKktPrecomp>` with zero deep copy.
@@ -1782,6 +1796,8 @@ impl KktWorkspace {
             tier2: Tier2Scratch::new(),
             eft_scratch: Vec::new(),
             rescue: RescueWorkspace::default(),
+            strict_radius_cut: self.strict_radius_cut,
+            n_ambiguous_radius_thin: 0,
         }
     }
 
@@ -4171,7 +4187,8 @@ fn maybe_tighten_cheb_gray(
         return;
     }
     let eps_target = 1e-9_f64.min(1e-2 * r_cut.max(0.0));
-    let in_zero_gray = cheb.r_lower_64 <= 0.0 && cheb.r_upper_64 > ZERO_SLIVER_TOL;
+    let z_sliver = ZERO_SLIVER_TOL.min(0.01 * r_cut.max(0.0));
+    let in_zero_gray = cheb.r_lower_64 <= 0.0 && cheb.r_upper_64 > z_sliver;
     let in_cut_gray = cheb.r_lower_64 < r_cut + eps_target && cheb.r_upper_64 >= r_cut - eps_target;
     if in_zero_gray || in_cut_gray {
         tighten_cheb_r_upper_slices(a_rows, b_rhs, row_err_norm, q_rows, p_eff, cheb);
@@ -4180,10 +4197,11 @@ fn maybe_tighten_cheb_gray(
 
 #[inline]
 pub(crate) fn cheb_in_gray_band(cheb: &ChebLpResult, r_cut: f64, eps_target: f64) -> bool {
+    let z_sliver = ZERO_SLIVER_TOL.min(0.01 * r_cut.max(0.0));
     match cheb.status {
         ChebStatus::Optimal => {
             (cheb.r_lower_64 < r_cut && cheb.r_upper_64 >= r_cut - eps_target)
-                || (cheb.r_lower_64 <= 0.0 && cheb.r_upper_64 > ZERO_SLIVER_TOL)
+                || (cheb.r_lower_64 <= 0.0 && cheb.r_upper_64 > z_sliver)
                 || (cheb.r_upper_64 - r_cut).abs() <= eps_target
                 || (cheb.r_lower_64 - r_cut).abs() <= eps_target
         }
@@ -4875,7 +4893,14 @@ pub(crate) fn evaluate_canonical_full_domain(
     ws.warm.last_infeas_basis.clear();
     ws.warm.sibling_infeas_basis.clear();
     let t_qr = prof.start();
-    let res = evaluate_tier2_unwhitened_prof(prob, key, r_cut, eps_target, None, ws, Some(prof));
+    let res = crate::kkt_tier2::evaluate_tier2_canonical_prof(
+        prob,
+        key,
+        r_cut,
+        eps_target,
+        ws,
+        Some(prof),
+    );
     prof.stop(PhaseBucket::ChkQrEft, t_qr);
     ws.warm.clear_same_key_retry_basis();
     res

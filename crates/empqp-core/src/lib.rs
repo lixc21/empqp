@@ -75,5 +75,5 @@ pub use types::{
     ActiveSetBitIter, ActiveSetKey, EvalStatus, ExplicitAuxData, ExplicitSolution, FallbackPolicy,
     MpqpRaw, MpqpRawView, OutputMap, OutputOptions, ProblemClass, RegionFlags, RegionSink,
     RegionView, ResourceLimits, SolveDiagnostics, SolveSettings, SolveStatus, BENCHMARK_RADIUS,
-    R_MIN,
+    R_MIN, R_MIN_FLOOR,
 };

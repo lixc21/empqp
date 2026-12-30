@@ -41,14 +41,14 @@ use empqp_core::lp::{
 };
 use empqp_core::problem::{exact_collinear_normals, NormalizedProblem};
 use empqp_core::types::{
-    ExplicitSolution, MpqpRaw, MpqpRawView, ProblemClass, RegionFlags, RegionSink, RegionView,
-    SolveDiagnostics, SolveSettings, SolveStatus,
+    ExplicitSolution, LipschitzSummary, MpqpRaw, MpqpRawView, OutputMap, ProblemClass, RegionFlags,
+    RegionSink, RegionView, SolveDiagnostics, SolveSettings, SolveStatus,
 };
-use empqp_online::{OnlineSolver, OnlineWorkspace};
+use empqp_online::{OnlineSolver, OnlineStatus, OnlineWorkspace};
 
 use crate::engine::{find_feasible_seed_theta, solve_with_sink_inner};
 use crate::prof::PhaseStats;
-use crate::sinks::{CountOnlySink, FullExplicitSink};
+use crate::sinks::{CountOnlySink, FullExplicitSink, LipschitzSink};
 
 /// Presolve summary metadata attached to `PhaseStats` for diagnostic visibility.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -175,6 +175,20 @@ pub(crate) fn solve_unused_param_reduced(
         emitted_bytes: usize,
     }
 
+    impl ParamLiftSink<'_> {
+        fn lift_lipschitz_summary(&self, s: &LipschitzSummary) -> LipschitzSummary {
+            let mut out = s.clone();
+            if s.worst_cheb_center_orig.len() == self.used_cols.len() {
+                let mut c_orig = self.th_center.to_vec();
+                for (sj, &gj) in self.used_cols.iter().enumerate() {
+                    c_orig[gj] = s.worst_cheb_center_orig[sj];
+                }
+                out.worst_cheb_center_orig = c_orig;
+            }
+            out
+        }
+    }
+
     impl RegionSink for ParamLiftSink<'_> {
         fn on_region(&mut self, v: &RegionView<'_>) -> Result<(), SolveStatus> {
             let (p_orig, p_sub, n) = (self.raw.p, self.used_cols.len(), self.raw.n);
@@ -255,6 +269,56 @@ pub(crate) fn solve_unused_param_reduced(
                 self.raw.p,
                 n_facets + 2 * self.unused_cols.len(),
             )
+        }
+
+        fn is_lipschitz_only(&self) -> bool {
+            self.inner.is_lipschitz_only()
+        }
+
+        fn supports_lipschitz_summary(&self) -> bool {
+            self.inner.supports_lipschitz_summary()
+        }
+
+        fn lipschitz_output_map(&self) -> Option<&OutputMap> {
+            self.inner.lipschitz_output_map()
+        }
+
+        fn lipschitz_row_indices(&self) -> Option<&[usize]> {
+            self.inner.lipschitz_row_indices()
+        }
+
+        fn accept_lipschitz_summary(
+            &mut self,
+            n_regions: usize,
+            max_spectral_norm: f64,
+            max_frobenius_norm: f64,
+            worst_region_idx: Option<usize>,
+        ) -> bool {
+            self.inner.accept_lipschitz_summary(
+                n_regions,
+                max_spectral_norm,
+                max_frobenius_norm,
+                worst_region_idx,
+            )
+        }
+
+        fn accept_lipschitz_summary_ex(&mut self, summary: &LipschitzSummary) -> bool {
+            let lifted = self.lift_lipschitz_summary(summary);
+            self.inner.accept_lipschitz_summary_ex(&lifted)
+        }
+
+        fn observe_lipschitz_bound(&mut self, max_spectral_norm: f64, max_frobenius_norm: f64) {
+            self.inner
+                .observe_lipschitz_bound(max_spectral_norm, max_frobenius_norm);
+        }
+
+        fn observe_lipschitz_bound_ex(&mut self, summary: &LipschitzSummary) {
+            let lifted = self.lift_lipschitz_summary(summary);
+            self.inner.observe_lipschitz_bound_ex(&lifted);
+        }
+
+        fn live_max_l2(&self) -> Option<f64> {
+            self.inner.live_max_l2()
         }
     }
 
@@ -489,6 +553,7 @@ pub(crate) fn solve_primal_equilibrated(
         n: usize,
         p: usize,
         shifts: &'a [i32],
+        scaled_output_map: Option<OutputMap>,
         f_z_buf: Vec<f64>,
         g_z_buf: Vec<f64>,
     }
@@ -585,13 +650,144 @@ pub(crate) fn solve_primal_equilibrated(
                 n_qr_protected,
             )
         }
+
+        fn is_lipschitz_only(&self) -> bool {
+            self.inner.is_lipschitz_only()
+        }
+
+        fn supports_lipschitz_summary(&self) -> bool {
+            self.scaled_output_map.is_some() && self.inner.supports_lipschitz_summary()
+        }
+
+        fn lipschitz_output_map(&self) -> Option<&OutputMap> {
+            self.scaled_output_map.as_ref()
+        }
+
+        fn accept_lipschitz_summary(
+            &mut self,
+            n_regions: usize,
+            max_spectral_norm: f64,
+            max_frobenius_norm: f64,
+            worst_region_idx: Option<usize>,
+        ) -> bool {
+            if self.scaled_output_map.is_none() {
+                return false;
+            }
+            self.inner.accept_lipschitz_summary(
+                n_regions,
+                max_spectral_norm,
+                max_frobenius_norm,
+                worst_region_idx,
+            )
+        }
+
+        fn accept_lipschitz_summary_ex(&mut self, summary: &LipschitzSummary) -> bool {
+            if self.scaled_output_map.is_none() {
+                return false;
+            }
+            self.inner.accept_lipschitz_summary_ex(summary)
+        }
+
+        fn observe_lipschitz_bound(&mut self, max_spectral_norm: f64, max_frobenius_norm: f64) {
+            if self.scaled_output_map.is_some() {
+                self.inner
+                    .observe_lipschitz_bound(max_spectral_norm, max_frobenius_norm);
+            }
+        }
+
+        fn observe_lipschitz_bound_ex(&mut self, summary: &LipschitzSummary) {
+            if self.scaled_output_map.is_some() {
+                self.inner.observe_lipschitz_bound_ex(summary);
+            }
+        }
+
+        fn live_max_l2(&self) -> Option<f64> {
+            self.inner.live_max_l2()
+        }
     }
+
+    // Fold `diag(2^{shifts})` into an equivalent `OutputMap` (`C_eff = C * D` / `I[rows] * D` / `D`)
+    // so `PrimalUnscaleSink` preserves true O(1) streaming Lipschitz reduction + 75%/80% leaf cap
+    // in `domain_decomp` even on stiff multiscale problems where primal equilibration triggers.
+    let scaled_output_map = if sink.is_lipschitz_only() && sink.supports_lipschitz_summary() {
+        const MAX_OM_ELEMS: usize = 1_048_576;
+        if let Some(om) = sink.lipschitz_output_map() {
+            if om.ny > 0 && om.c.len() == om.ny.saturating_mul(n) {
+                let mut c = vec![0.0f64; om.c.len()];
+                let mut ok = true;
+                for i in 0..om.ny {
+                    for k in 0..n {
+                        let orig = om.c[i * n + k];
+                        let v = exact_pow2_shift(orig, shifts[k]);
+                        if !v.is_finite() || (orig != 0.0 && v == 0.0) {
+                            ok = false;
+                            break;
+                        }
+                        c[i * n + k] = v;
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                ok.then_some(OutputMap {
+                    ny: om.ny,
+                    c,
+                    d: vec![0.0; om.ny],
+                })
+            } else {
+                None
+            }
+        } else if let Some(rows) = sink.lipschitz_row_indices() {
+            let valid_rows: Vec<usize> = rows.iter().copied().filter(|&r| r < n).collect();
+            let ny = valid_rows.len();
+            if ny > 0 && ny.saturating_mul(n) <= MAX_OM_ELEMS {
+                let mut c = vec![0.0f64; ny * n];
+                let mut ok = true;
+                for (out_i, &r) in valid_rows.iter().enumerate() {
+                    let v = exact_pow2_shift(1.0, shifts[r]);
+                    if !v.is_finite() || v == 0.0 {
+                        ok = false;
+                        break;
+                    }
+                    c[out_i * n + r] = v;
+                }
+                ok.then_some(OutputMap {
+                    ny,
+                    c,
+                    d: vec![0.0; ny],
+                })
+            } else {
+                None
+            }
+        } else if n > 0 && n.saturating_mul(n) <= MAX_OM_ELEMS {
+            let mut c = vec![0.0f64; n * n];
+            let mut ok = true;
+            for i in 0..n {
+                let v = exact_pow2_shift(1.0, shifts[i]);
+                if !v.is_finite() || v == 0.0 {
+                    ok = false;
+                    break;
+                }
+                c[i * n + i] = v;
+            }
+            ok.then_some(OutputMap {
+                ny: n,
+                c,
+                d: vec![0.0; n],
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let mut unscale = PrimalUnscaleSink {
         inner: sink,
         n,
         p,
         shifts,
+        scaled_output_map,
         f_z_buf: Vec::new(),
         g_z_buf: Vec::new(),
     };
@@ -823,6 +1019,8 @@ fn merge_block_diag(
     agg_diag.n_eft_ir_calls += sdiag.n_eft_ir_calls;
     agg_diag.n_thin_traversed += sdiag.n_thin_traversed;
     agg_diag.n_zero_vol_skipped += sdiag.n_zero_vol_skipped;
+    agg_diag.n_ambiguous_radius_kept += sdiag.n_ambiguous_radius_kept;
+    agg_diag.n_ambiguous_radius_thin += sdiag.n_ambiguous_radius_thin;
     agg_diag.n_ray_rescues += sdiag.n_ray_rescues;
     agg_diag.n_ray_probes += sdiag.n_ray_probes;
     agg_diag.inward_probes += sdiag.inward_probes;
@@ -924,6 +1122,243 @@ impl RegionSink for BlockCountCollector {
             n_qr_protected,
         )
     }
+}
+
+/// Exact power-of-2 row equilibration for equality constraints (`raw.eq`) prior to
+/// `NormalizedProblem::from_view_unchecked`, ensuring `empqp-core`'s dependent-equality
+/// consistency tolerance (`1e-9 * scale`) is invariant under extreme row scaling (e.g. `1e-12` or `1e+12`).
+///
+/// Uses pure IEEE-754 exponent shifts (zero mantissa rounding error) and preserves primal/parameter
+/// coordinates and feasible sets identically. Returns `None` with zero allocations when `raw.n_eq == 0`
+/// or every equality row is already well-scaled (`row_max in [0.25, 4.0]`).
+pub(crate) fn equilibrate_equality_rows_view(raw: MpqpRawView<'_>) -> Option<MpqpRaw> {
+    if raw.n_eq == 0 {
+        return None;
+    }
+    let (n, p) = (raw.n, raw.p);
+    let mut tc = [0.0f64; 32];
+    let mut ts = [0.0f64; 32];
+    let mut tc_heap = Vec::new();
+    let mut ts_heap = Vec::new();
+    let (theta_center, theta_scale): (&mut [f64], &mut [f64]) = if p <= 32 {
+        (&mut tc[..p], &mut ts[..p])
+    } else {
+        tc_heap.resize(p, 0.0);
+        ts_heap.resize(p, 0.0);
+        (&mut tc_heap[..], &mut ts_heap[..])
+    };
+    for j in 0..p {
+        let lo = raw.thmin[j];
+        let hi = raw.thmax[j];
+        if !(lo.is_finite() && hi.is_finite()) || lo > hi {
+            return None;
+        }
+        theta_center[j] = 0.5 * lo + 0.5 * hi;
+        theta_scale[j] = 0.5 * hi - 0.5 * lo;
+    }
+
+    let bin_exp = |x: f64| -> Option<i32> {
+        if x == 0.0 || !x.is_finite() {
+            return None;
+        }
+        let ax = x.abs();
+        let (y, bias) = if ax < f64::MIN_POSITIVE {
+            (ax * f64::from_bits((1023u64 + 64) << 52), 64i32)
+        } else {
+            (ax, 0i32)
+        };
+        let e = (((y.to_bits() >> 52) & 0x7ff) as i32) - 1023 - bias;
+        Some(e)
+    };
+
+    let mut shifts = vec![0i32; raw.n_eq];
+    let mut any_shift = false;
+    for (ci, &row_u32) in raw.eq.iter().enumerate() {
+        let r = row_u32 as usize;
+        if r >= raw.m {
+            return None;
+        }
+        let a_row = &raw.a[r * n..(r + 1) * n];
+        let bth_row = &raw.b_th[r * p..(r + 1) * p];
+        let b_r = raw.b[r];
+        let mut a_max = 0.0f64;
+        let mut raw_max = b_r.abs();
+        let mut raw_min_nz = if b_r != 0.0 { b_r.abs() } else { f64::INFINITY };
+        for &v in a_row {
+            let av = v.abs();
+            if !av.is_finite() {
+                return None;
+            }
+            if av > a_max {
+                a_max = av;
+            }
+            if av > raw_max {
+                raw_max = av;
+            }
+            if av > 0.0 && av < raw_min_nz {
+                raw_min_nz = av;
+            }
+        }
+        let mut bth_scaled_max = 0.0f64;
+        for j in 0..p {
+            let v = bth_row[j];
+            let av = v.abs();
+            if !av.is_finite() {
+                return None;
+            }
+            if av > raw_max {
+                raw_max = av;
+            }
+            if av > 0.0 && av < raw_min_nz {
+                raw_min_nz = av;
+            }
+            let sc = (v * theta_scale[j]).abs();
+            if sc.is_finite() && sc > bth_scaled_max {
+                bth_scaled_max = sc;
+            }
+        }
+        if !b_r.is_finite() {
+            return None;
+        }
+        let (bt_hi, bt_lo) = eft_dot(bth_row, theta_center);
+        let (s_hi, s_lo) = two_sum(b_r, bt_hi);
+        let b_shifted_abs = (s_hi + (s_lo + bt_lo)).abs();
+        let row_metric = if b_shifted_abs.is_finite() {
+            a_max.max(b_shifted_abs).max(bth_scaled_max)
+        } else {
+            raw_max
+        };
+        if !(row_metric > 0.0 && row_metric.is_finite()) {
+            continue;
+        }
+        if (0.25..=4.0).contains(&row_metric) {
+            continue;
+        }
+        let Some(e_row) = bin_exp(row_metric) else {
+            continue;
+        };
+        let mut k = -e_row;
+        if let Some(e_max) = bin_exp(raw_max) {
+            // Keep `raw_max * 2^k <= 2^830` (~1e250) to avoid f64 overflow.
+            k = k.min(830 - e_max);
+        }
+        if raw_min_nz.is_finite() {
+            if let Some(e_min) = bin_exp(raw_min_nz) {
+                // Keep `raw_min_nz * 2^k >= 2^-830` (~1e-250) to avoid subnormal underflow.
+                k = k.max(-830 - e_min);
+            }
+        }
+        k = k.clamp(-900, 900);
+        if k != 0 {
+            shifts[ci] = k;
+            any_shift = true;
+        }
+    }
+
+    if !any_shift {
+        return None;
+    }
+
+    let mut scaled = MpqpRaw {
+        n: raw.n,
+        m: raw.m,
+        p: raw.p,
+        k_th: raw.k_th,
+        n_eq: raw.n_eq,
+        flags: raw.flags,
+        h: raw.h.to_vec(),
+        f: raw.f.to_vec(),
+        f_th: raw.f_th.to_vec(),
+        a: raw.a.to_vec(),
+        b: raw.b.to_vec(),
+        b_th: raw.b_th.to_vec(),
+        thmin: raw.thmin.to_vec(),
+        thmax: raw.thmax.to_vec(),
+        ath: raw.ath.to_vec(),
+        bth: raw.bth.to_vec(),
+        eq: raw.eq.to_vec(),
+        meta_json: String::new(),
+    };
+    for (ci, &row_u32) in raw.eq.iter().enumerate() {
+        let k = shifts[ci];
+        if k == 0 {
+            continue;
+        }
+        let r = row_u32 as usize;
+        let sc = f64::from_bits(((1023 + k) as u64) << 52);
+        for v in &mut scaled.a[r * n..(r + 1) * n] {
+            *v *= sc;
+        }
+        scaled.b[r] *= sc;
+        for v in &mut scaled.b_th[r * p..(r + 1) * p] {
+            *v *= sc;
+        }
+    }
+    Some(scaled)
+}
+
+/// Extract a single certified feasible witness `(theta_orig, active_orig_u32)` for an unsolved
+/// independent block when an earlier block hits `MemoryLimitReached` or `TimeLimitReached`,
+/// ensuring observed `LipschitzSink` lower bounds retain a valid full-dimensional witness point.
+fn extract_block_feasible_witness(
+    sub_raw: &MpqpRaw,
+    deadline: Option<Instant>,
+    online_ws: &mut OnlineWorkspace,
+) -> Option<(Vec<f64>, Vec<u32>)> {
+    let prob = NormalizedProblem::from_view_unchecked(sub_raw.as_view()).ok()?;
+    if matches!(
+        prob.class,
+        ProblemClass::EmptyParameterDomain
+            | ProblemClass::NonConvex
+            | ProblemClass::Infeasible
+            | ProblemClass::Unbounded
+    ) {
+        return None;
+    }
+    // O(1) zero-LP fast path when unconstrained `theta_norm = 0` is strictly primal-feasible.
+    if prob.class == ProblemClass::StrictConvexQp
+        && prob.k_th_norm == 0
+        && prob.b_th_norm.iter().all(|&b| b >= 0.0)
+        && prob
+            .w_const
+            .as_deref()
+            .is_some_and(|wc| wc.iter().all(|&w| w >= 0.0))
+    {
+        return Some((prob.theta_center.clone(), Vec::new()));
+    }
+    let k_center = if prob.k_th_norm == 0 {
+        vec![0.0f64; prob.p_eff]
+    } else {
+        let k_cheb = solve_chebyshev_ball_lp_with_cert_deadline(
+            &prob.a_th_norm,
+            &prob.b_th_norm,
+            None,
+            prob.k_th_norm,
+            prob.p_eff,
+            true,
+            None,
+            None,
+            deadline,
+        );
+        if k_cheb.status != ChebStatus::Optimal {
+            return None;
+        }
+        k_cheb.center.into_vec()
+    };
+    let online = OnlineSolver::from_normalized(&prob).ok()?;
+    let th_norm =
+        find_feasible_seed_theta(&prob, &online, &k_center, online_ws, deadline).ok()??;
+    let mut th_orig = vec![0.0f64; prob.p_orig];
+    prob.theta_norm_to_orig(&th_norm, &mut th_orig);
+    online_ws.set_deadline(deadline);
+    let sol = online.solve_at_into(&th_orig, online_ws);
+    if sol.status != OnlineStatus::Optimal {
+        return None;
+    }
+    let mut act: Vec<u32> = sol.active_set.iter().map(|&i| i as u32).collect();
+    act.sort_unstable();
+    act.dedup();
+    Some((th_orig, act))
 }
 
 /// Screen remaining unsolved blocks for higher-precedence terminal conditions
@@ -1330,6 +1765,7 @@ pub(crate) fn solve_block_decomposed(
 
         if sink.accept_count_summary(emit_n, hs_out, act_out, min_r_out, max_r_out, qr_out) {
             agg_diag.n_regions = emit_n;
+            agg_diag.n_ambiguous_radius_kept = agg_diag.n_ambiguous_radius_kept.min(emit_n);
             agg_diag.solve_time_secs = t0.elapsed().as_secs_f64();
             return (
                 emit_status,
@@ -1343,6 +1779,239 @@ pub(crate) fn solve_block_decomposed(
             );
         }
         // Sink declined summary aggregation: reset counters and fall back to regular materialization.
+        agg_diag = SolveDiagnostics::default();
+        agg_pstats = PhaseStats::default();
+        agg_pstats.presolve.decomposed_blocks = blocks.len();
+    }
+
+    // Constant-memory `LipschitzSink` fast path for independent block-diagonal problems
+    // (`M = block_diag(M_1, ..., M_B)` preserves exact `L2 = max_b L2_b`, `L1 = max_b L1_b`,
+    // `Linf = max_b Linf_b`, and `Fro = sqrt(sum_b Fro_b^2)` whenever `output_map.is_none()`).
+    if sink.is_lipschitz_only()
+        && sink.supports_lipschitz_summary()
+        && sink.lipschitz_output_map().is_none()
+        && settings.limits.max_regions.is_none()
+    {
+        let row_filter = sink.lipschitz_row_indices().map(|r| r.to_vec());
+        let mut block_lips: Vec<LipschitzSink> = Vec::with_capacity(sub_raws.len());
+        let mut any_block_solved_zero = false;
+        for (b_idx, (sub_raw, blk)) in sub_raws.iter().zip(blocks.iter()).enumerate() {
+            let mut sub_lip = if let Some(ref rows) = row_filter {
+                let mut sub_rows = Vec::new();
+                for &gr in rows {
+                    if let Some(li) = blk.z_cols.iter().position(|&z| z == gr) {
+                        sub_rows.push(li);
+                    }
+                }
+                LipschitzSink::with_row_indices(sub_raw.n, sub_raw.p, sub_rows)
+            } else {
+                LipschitzSink::new(sub_raw.n, sub_raw.p)
+            };
+            let (st, _cls, _sc, _ss, sdiag, _, spstats, _) =
+                solve_with_sink_inner(sub_raw.as_view(), settings, &mut sub_lip, t0);
+            merge_block_diag(&mut agg_diag, &mut agg_pstats, &sdiag, &spstats);
+            match st {
+                SolveStatus::Solved => {
+                    if sub_lip.n_regions == 0 {
+                        any_block_solved_zero = true;
+                    }
+                    block_lips.push(sub_lip);
+                }
+                _ => {
+                    let final_st = refine_block_terminal_status(&sub_raws, b_idx + 1, st, deadline);
+                    if matches!(
+                        final_st,
+                        SolveStatus::TimeLimitReached | SolveStatus::MemoryLimitReached
+                    ) {
+                        let mut partial_l2 = sub_lip.max_spectral_norm;
+                        let mut partial_l1 = sub_lip.max_l1_norm;
+                        let mut partial_linf = sub_lip.max_linf_norm;
+                        let mut fro_parts = vec![sub_lip.max_frobenius_norm];
+                        let mut any_obs = sub_lip.n_regions > 0
+                            || sub_lip.max_spectral_norm > 0.0
+                            || sub_lip.max_frobenius_norm > 0.0
+                            || sub_lip.max_l1_norm > 0.0
+                            || sub_lip.max_linf_norm > 0.0;
+                        for bl in &block_lips {
+                            any_obs |= bl.n_regions > 0
+                                || bl.max_spectral_norm > 0.0
+                                || bl.max_frobenius_norm > 0.0
+                                || bl.max_l1_norm > 0.0
+                                || bl.max_linf_norm > 0.0;
+                            partial_l2 =
+                                crate::sinks::max_propagate_nan(partial_l2, bl.max_spectral_norm);
+                            partial_l1 =
+                                crate::sinks::max_propagate_nan(partial_l1, bl.max_l1_norm);
+                            partial_linf =
+                                crate::sinks::max_propagate_nan(partial_linf, bl.max_linf_norm);
+                            fro_parts.push(bl.max_frobenius_norm);
+                        }
+                        if any_obs {
+                            let mut worst_c = vec![0.0f64; raw.p];
+                            let mut worst_act = Vec::new();
+                            let mut all_centers_ok = true;
+                            let mut wit_ws = OnlineWorkspace::default();
+                            for (k, blk) in blocks.iter().enumerate() {
+                                let known_bl = if k < block_lips.len() {
+                                    Some(&block_lips[k])
+                                } else if k == b_idx {
+                                    Some(&sub_lip)
+                                } else {
+                                    None
+                                };
+                                if let Some(bl) = known_bl.filter(|bl| {
+                                    bl.worst_cheb_center_orig.len() == blk.p_cols.len()
+                                }) {
+                                    for (sj, &gj) in blk.p_cols.iter().enumerate() {
+                                        worst_c[gj] = bl.worst_cheb_center_orig[sj];
+                                    }
+                                    for &lr in &bl.worst_active_set {
+                                        if let Some(&gr) = blk.m_rows.get(lr as usize) {
+                                            worst_act.push(gr as u32);
+                                        }
+                                    }
+                                } else if let Some((th_b, act_b)) = extract_block_feasible_witness(
+                                    &sub_raws[k],
+                                    deadline,
+                                    &mut wit_ws,
+                                ) {
+                                    if th_b.len() == blk.p_cols.len() {
+                                        for (sj, &gj) in blk.p_cols.iter().enumerate() {
+                                            worst_c[gj] = th_b[sj];
+                                        }
+                                        for lr in act_b {
+                                            if let Some(&gr) = blk.m_rows.get(lr as usize) {
+                                                worst_act.push(gr as u32);
+                                            }
+                                        }
+                                    } else {
+                                        all_centers_ok = false;
+                                    }
+                                } else {
+                                    all_centers_ok = false;
+                                }
+                            }
+                            if all_centers_ok {
+                                worst_act.sort_unstable();
+                            }
+                            let partial_summary = LipschitzSummary {
+                                n_regions: 0,
+                                max_spectral_norm: partial_l2,
+                                max_frobenius_norm: crate::kkt::overflow_safe_l2(&fro_parts),
+                                max_l1_norm: partial_l1,
+                                max_linf_norm: partial_linf,
+                                worst_region_idx: None,
+                                worst_cheb_center_orig: if all_centers_ok {
+                                    worst_c
+                                } else {
+                                    Vec::new()
+                                },
+                                worst_active_set: if all_centers_ok {
+                                    worst_act
+                                } else {
+                                    Vec::new()
+                                },
+                            };
+                            sink.observe_lipschitz_bound_ex(&partial_summary);
+                        }
+                    }
+                    let final_cls = class_for_terminal_status(&final_st, agg_class);
+                    agg_diag.solve_time_secs = t0.elapsed().as_secs_f64();
+                    return (
+                        final_st, final_cls, th_center, th_scale, agg_diag, 0, agg_pstats, 0.0,
+                    );
+                }
+            }
+        }
+
+        if any_block_solved_zero {
+            agg_diag.solve_time_secs = t0.elapsed().as_secs_f64();
+            return (
+                SolveStatus::Solved,
+                agg_class,
+                th_center,
+                th_scale,
+                agg_diag,
+                0,
+                agg_pstats,
+                0.0,
+            );
+        }
+
+        let mut total_prod: u128 = 1;
+        let mut max_l2 = 0.0f64;
+        let mut max_l1 = 0.0f64;
+        let mut max_linf = 0.0f64;
+        let mut fro_parts = Vec::with_capacity(block_lips.len());
+        for bl in &block_lips {
+            total_prod = total_prod.saturating_mul(bl.n_regions as u128);
+            max_l2 = max_l2.max(bl.max_spectral_norm);
+            max_l1 = max_l1.max(bl.max_l1_norm);
+            max_linf = max_linf.max(bl.max_linf_norm);
+            fro_parts.push(bl.max_frobenius_norm);
+        }
+        let max_fro = crate::kkt::overflow_safe_l2(&fro_parts);
+
+        let (emit_n, emit_status) = if total_prod > usize::MAX as u128 {
+            (usize::MAX, SolveStatus::RegionLimitReached)
+        } else {
+            (total_prod as usize, SolveStatus::Solved)
+        };
+
+        let mut worst_c = vec![0.0f64; raw.p];
+        let mut worst_act = Vec::new();
+        let mut all_centers_ok = true;
+        let mut worst_idx_u128: Option<u128> = Some(0);
+        for (bl, blk) in block_lips.iter().zip(blocks.iter()) {
+            if bl.worst_cheb_center_orig.len() == blk.p_cols.len() {
+                for (sj, &gj) in blk.p_cols.iter().enumerate() {
+                    worst_c[gj] = bl.worst_cheb_center_orig[sj];
+                }
+            } else {
+                all_centers_ok = false;
+            }
+            for &lr in &bl.worst_active_set {
+                if let Some(&gr) = blk.m_rows.get(lr as usize) {
+                    worst_act.push(gr as u32);
+                }
+            }
+            worst_idx_u128 = worst_idx_u128.and_then(|acc| {
+                let wi = bl.worst_region_idx? as u128;
+                acc.checked_mul(bl.n_regions as u128)?.checked_add(wi)
+            });
+        }
+        worst_act.sort_unstable();
+        let worst_region_idx = worst_idx_u128.and_then(|v| usize::try_from(v).ok());
+
+        let summary = LipschitzSummary {
+            n_regions: emit_n,
+            max_spectral_norm: max_l2,
+            max_frobenius_norm: max_fro,
+            max_l1_norm: max_l1,
+            max_linf_norm: max_linf,
+            worst_region_idx,
+            worst_cheb_center_orig: if all_centers_ok { worst_c } else { Vec::new() },
+            worst_active_set: if all_centers_ok {
+                worst_act
+            } else {
+                Vec::new()
+            },
+        };
+        if sink.accept_lipschitz_summary_ex(&summary) {
+            agg_diag.n_regions = emit_n;
+            agg_diag.n_ambiguous_radius_kept = agg_diag.n_ambiguous_radius_kept.min(emit_n);
+            agg_diag.solve_time_secs = t0.elapsed().as_secs_f64();
+            return (
+                emit_status,
+                agg_class,
+                th_center,
+                th_scale,
+                agg_diag,
+                0,
+                agg_pstats,
+                0.0,
+            );
+        }
         agg_diag = SolveDiagnostics::default();
         agg_pstats = PhaseStats::default();
         agg_pstats.presolve.decomposed_blocks = blocks.len();
@@ -1589,6 +2258,7 @@ pub(crate) fn solve_block_decomposed(
         }
     }
 
+    agg_diag.n_ambiguous_radius_kept = agg_diag.n_ambiguous_radius_kept.min(agg_diag.n_regions);
     agg_diag.solve_time_secs = t0.elapsed().as_secs_f64();
     (
         emit_status,

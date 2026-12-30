@@ -424,7 +424,7 @@ fn mutation_4_missing_permuted_facet_and_oob_center_caught() {
 #[test]
 fn structural_and_diagnostic_invariants_caught() {
     let (raw, mut sol) = make_1d_box_qp(0.5);
-    sol.min_norm_radius = 1e-8;
+    sol.min_norm_radius = 1e-11;
     sol.diagnostics.inward_probes = 1;
     let rep = verify_solution(&raw, &sol);
     assert!(!rep.passed);
@@ -5457,13 +5457,14 @@ fn equality_reduced_large_particular_solution_infeasible_strip_and_missing_regio
         meta_json: String::new(),
     };
 
-    // Confirm the unreduced online solver is fooled by large s_p on the infeasible strip midpoint.
+    // Confirm the equality-reduced online solver now cleanly detects infeasibility on the strip
+    // midpoint (instead of being fooled by large s_p in the ambient space).
     let online = OnlineSolver::from_raw(&raw).expect("OnlineSolver::from_raw");
     let strip_mid = 1.0 - 0.5 * strip_w;
     assert_eq!(
         online.solve_at(&[strip_mid]).status,
-        OnlineStatus::Optimal,
-        "test fixture must trigger unreduced OnlineStatus::Optimal on the external infeasible strip"
+        OnlineStatus::Infeasible,
+        "equality-reduced OnlineSolver must detect Infeasible on the external infeasible strip"
     );
 
     let sol = empqp_offline::solve_explicit(&raw);

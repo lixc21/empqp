@@ -950,6 +950,11 @@ impl SchurQpCore {
                     cache,
                 );
                 if kr <= 2e-10 {
+                    if let Some(bk) = best_kkt {
+                        if kr < *bk {
+                            *bk = kr;
+                        }
+                    }
                     z_out[..n].copy_from_slice(&x[..n]);
                     return Some(true);
                 }
@@ -1142,6 +1147,11 @@ impl SchurQpCore {
                                 cache,
                             );
                             if kr2 <= 5e-10 {
+                                if let Some(bk) = best_kkt {
+                                    if kr2 < *bk {
+                                        *bk = kr2;
+                                    }
+                                }
                                 z_out[..n].copy_from_slice(&x[..n]);
                                 return Some(true);
                             }
@@ -1250,6 +1260,11 @@ impl SchurQpCore {
                     kr.max_scaled
                 };
                 if combined <= 5e-10 {
+                    if let Some(bk) = best_kkt {
+                        if combined < *bk {
+                            *bk = combined;
+                        }
+                    }
                     z_out[..n].copy_from_slice(&x_tmp);
                     return true;
                 }
@@ -1410,6 +1425,11 @@ impl SchurQpCore {
                         cache,
                     );
                     if kr0 <= 2e-10 {
+                        if let Some(bk) = best_kkt {
+                            if kr0 < *bk {
+                                *bk = kr0;
+                            }
+                        }
                         z_out[..n].copy_from_slice(&x[..n]);
                         return true;
                     }
@@ -1487,6 +1507,11 @@ impl SchurQpCore {
                         cache,
                     );
                     if kr1 <= 2e-10 {
+                        if let Some(bk) = best_kkt {
+                            if kr1 < *bk {
+                                *bk = kr1;
+                            }
+                        }
                         z_out[..n].copy_from_slice(&x[..n]);
                         return true;
                     }
@@ -1669,6 +1694,11 @@ impl SchurQpCore {
                             cache,
                         );
                         if kr2 <= 5e-10 {
+                            if let Some(bk) = best_kkt {
+                                if kr2 < *bk {
+                                    *bk = kr2;
+                                }
+                            }
                             z_out[..n].copy_from_slice(&x[..n]);
                             return true;
                         }
@@ -1723,6 +1753,11 @@ impl SchurQpCore {
                                 cache,
                             );
                             if kr_eq <= 5e-10 {
+                                if let Some(bk) = best_kkt {
+                                    if kr_eq < *bk {
+                                        *bk = kr_eq;
+                                    }
+                                }
                                 z_out[..n].copy_from_slice(&x_eq[..n]);
                                 return true;
                             }
@@ -2041,6 +2076,11 @@ impl SchurQpCore {
                 kr.max_scaled
             };
             if combined <= 5e-10 {
+                if let Some(bk) = best_kkt {
+                    if combined < *bk {
+                        *bk = combined;
+                    }
+                }
                 z_out[..n].copy_from_slice(z);
                 return true;
             }
@@ -2132,6 +2172,11 @@ impl SchurQpCore {
                     kr.max_scaled
                 };
                 if combined <= 5e-10 {
+                    if let Some(bk) = best_kkt {
+                        if combined < *bk {
+                            *bk = combined;
+                        }
+                    }
                     z_out[..n].copy_from_slice(z);
                     return true;
                 }

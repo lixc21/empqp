@@ -29,13 +29,15 @@ Supported MPC formulations
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+import operator
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import ArrayLike, NDArray
 
-    from ._ffi import Problem, Solution, SolveStats
+    from ._ffi import GeneratedC99, Problem, Solution, SolveStats
 
 
 def _require_numpy() -> Any:
@@ -1019,6 +1021,30 @@ class LinearMpc:
     def __init__(self, spec: LinearMpcSpec) -> None:
         self._spec = spec
         self._mats, self._meta, self._phi, self._gamma = _condense_spec(spec)
+        np = _require_numpy()
+        nu = self._meta.n_inputs
+        u_min, u_max = _validate_box_pair(
+            spec.u_min, spec.u_max, "u_min", "u_max", nu, allow_inf=True
+        )
+        if u_min is None and u_max is None:
+            self._u0_clip_bounds: Optional[
+                Tuple["NDArray[np.float64]", "NDArray[np.float64]"]
+            ] = None
+        else:
+            lo = (
+                np.array(u_min, dtype=np.float64, copy=True)
+                if u_min is not None
+                else np.full((nu,), -np.inf, dtype=np.float64)
+            )
+            hi = (
+                np.array(u_max, dtype=np.float64, copy=True)
+                if u_max is not None
+                else np.full((nu,), np.inf, dtype=np.float64)
+            )
+            if bool(np.any(np.isfinite(lo))) or bool(np.any(np.isfinite(hi))):
+                self._u0_clip_bounds = (lo, hi)
+            else:
+                self._u0_clip_bounds = None
 
     @classmethod
     def from_state_space(
@@ -1170,6 +1196,94 @@ class LinearMpc:
         """Reshape optimal decision vector(s) ``z`` into ``(N, n_inputs)`` or ``(B, N, n_inputs)``."""
         return self._meta.extract_u_sequence(z)
 
+    def u0_clip_bounds(
+        self,
+    ) -> Optional[Tuple["NDArray[np.float64]", "NDArray[np.float64]"]]:
+        """Return ``(u0_min, u0_max)`` float64 arrays for first-step control clipping, or ``None``.
+
+        Unbounded sides are represented by ``-inf`` / ``+inf`` so the returned pair can be passed
+        directly to ``sol.generate_c99(u_indices=list(range(mpc.n_inputs)), output_clip_min=..., output_clip_max=...)``.
+        Returns ``None`` when neither ``u_min`` nor ``u_max`` imposes any finite bound.
+        """
+        if self._u0_clip_bounds is None:
+            return None
+        lo, hi = self._u0_clip_bounds
+        return lo.copy(), hi.copy()
+
+    def generate_c99(
+        self,
+        sol: "Solution",
+        *,
+        auto_clip_u: bool = False,
+        **kwargs: Any,
+    ) -> "GeneratedC99":
+        """Compile explicit MPC solution ``sol`` to freestanding ISO C99 projecting ``u_0*``.
+
+        Defaults ``u_indices`` to ``list(range(self.n_inputs))`` (first-step control ``u_0*``)
+        unless explicitly provided in ``kwargs``. When ``auto_clip_u=True`` and this MPC has
+        finite input bounds, automatically populates ``output_clip_min`` / ``output_clip_max``
+        (without overriding any explicit clip bounds already passed in ``kwargs``).
+        """
+        from ._ffi import Solution
+
+        if not isinstance(sol, Solution):
+            raise TypeError(
+                f"`sol` must be an empqp.Solution instance, got {type(sol).__name__}"
+            )
+        sol_n, _, sol_p, _, _ = sol.dims
+        if (sol_n, sol_p) != (self._meta.n_decisions, self._meta.n_params):
+            raise ValueError(
+                f"Solution dimensions (n={sol_n}, p={sol_p}) do not match this LinearMpc "
+                f"(n_decisions={self._meta.n_decisions}, n_params={self._meta.n_params})"
+            )
+        if not isinstance(auto_clip_u, bool):
+            raise TypeError(f"`auto_clip_u` must be a bool, got {type(auto_clip_u).__name__}")
+        opts = dict(kwargs)
+        if "u_indices" not in opts:
+            opts["u_indices"] = list(range(self._meta.n_inputs))
+        u_idx = opts["u_indices"]
+        if u_idx is not None:
+            eff_idx: list[int] = []
+            for raw_i in u_idx:
+                if isinstance(raw_i, bool):
+                    raise ValueError(
+                        f"`u_indices` entries must be integers in [0, {self._meta.n_decisions}), "
+                        f"got {raw_i!r}"
+                    )
+                try:
+                    iv = operator.index(raw_i)
+                except TypeError as exc:
+                    raise ValueError(
+                        f"`u_indices` entries must be integers in [0, {self._meta.n_decisions}), "
+                        f"got {raw_i!r}"
+                    ) from exc
+                if iv < 0 or iv >= self._meta.n_decisions:
+                    raise ValueError(
+                        f"`u_indices` entry {iv} out of range [0, {self._meta.n_decisions})"
+                    )
+                eff_idx.append(iv)
+            if not eff_idx:
+                raise ValueError("`u_indices` must be non-empty or None")
+            opts["u_indices"] = eff_idx
+        else:
+            eff_idx = list(range(self._meta.n_decisions))
+
+        if auto_clip_u:
+            bounds = self.u0_clip_bounds()
+            if bounds is not None:
+                np = _require_numpy()
+                lo_u, hi_u = bounds
+                nu = self._meta.n_inputs
+                if opts.get("output_clip_min") is None:
+                    opts["output_clip_min"] = np.array(
+                        [lo_u[i % nu] for i in eff_idx], dtype=np.float64
+                    )
+                if opts.get("output_clip_max") is None:
+                    opts["output_clip_max"] = np.array(
+                        [hi_u[i % nu] for i in eff_idx], dtype=np.float64
+                    )
+        return sol.generate_c99(**opts)
+
 
 def dare(
     A: ArrayLike,
@@ -1191,7 +1305,11 @@ def dare(
     np = _require_numpy()
     if isinstance(max_iter, bool) or not isinstance(max_iter, int) or max_iter <= 0:
         raise ValueError(f"`max_iter` must be a positive integer, got {max_iter!r}")
-    if isinstance(tol, bool) or not isinstance(tol, (int, float)) or not (tol > 0.0):
+    if (
+        isinstance(tol, bool)
+        or not isinstance(tol, (int, float))
+        or not (math.isfinite(tol) and tol > 0.0)
+    ):
         raise ValueError(f"`tol` must be a positive finite float, got {tol!r}")
     tol_f = float(tol)
 

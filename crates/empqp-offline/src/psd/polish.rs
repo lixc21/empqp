@@ -57,10 +57,11 @@ pub(crate) fn certify_psd_region_for_export(
             || !max_err.is_finite()
             || *radius < r_cut
             || s_min < r_cut
+            || (ws.strict_radius_cut && (*r_lower_64 < r_cut || s_min - max_err < r_cut))
             || (s_min - *radius).abs() > 5e-7 * (1.0 + s_min.abs());
         if need_exact_cheb {
             ran_exact_cheb = true;
-            let cheb = solve_chebyshev_ball_lp(
+            let mut cheb = solve_chebyshev_ball_lp(
                 &sys.a_rows,
                 &sys.b_rhs,
                 Some(&sys.row_err_norm),
@@ -68,6 +69,26 @@ pub(crate) fn certify_psd_region_for_export(
                 p_eff,
                 assume_unit,
             );
+            if ws.strict_radius_cut
+                && cheb.status == ChebStatus::Optimal
+                && cheb.r_lower_64 < r_cut
+                && cheb.r_upper_64 >= r_cut
+            {
+                crate::kkt_polish::tighten_cheb_r_upper_slices(
+                    &sys.a_rows,
+                    &sys.b_rhs,
+                    &sys.row_err_norm,
+                    sys.q_rows,
+                    p_eff,
+                    &mut cheb,
+                );
+                if cheb.r_lower_64 < r_cut && cheb.r_upper_64 >= r_cut {
+                    return Err(format!(
+                        "PSD/mpLP export certified radius interval [r_lo={:.3e}, r_hi={:.3e}] renders r_cut={r_cut:.1e} ambiguous",
+                        cheb.r_lower_64, cheb.r_upper_64
+                    ));
+                }
+            }
             match cheb.status {
                 ChebStatus::NumericalError | ChebStatus::AmbiguousConstantRow { .. } => {
                     return Err(format!(

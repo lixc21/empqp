@@ -20,8 +20,8 @@ use empqp_online::{
 };
 
 use crate::{
-    file_id, fmt_f64, has_help_flag, in_raw_domain, json_escape, next_arg, parse_usize,
-    resolve_cli_threads, SplitMix64, USAGE,
+    file_id, fmt_f64, has_help_flag, in_raw_domain, json_escape, next_arg, normalize_cli_args,
+    parse_usize, resolve_cli_threads, SplitMix64, USAGE,
 };
 
 /// Default number of synthetic in-domain queries for `eval-exact` when `--queries-file` is absent.
@@ -66,6 +66,8 @@ pub(crate) struct EvalExactCliArgs {
 }
 
 pub(crate) fn parse_eval_exact_args(args: &[String]) -> Result<EvalExactCliArgs, String> {
+    let norm = normalize_cli_args(args);
+    let args = norm.as_slice();
     let mut sol_path: Option<PathBuf> = None;
     let mut prob_path: Option<PathBuf> = None;
     let mut mode = IndexMode::ParetoSlim;

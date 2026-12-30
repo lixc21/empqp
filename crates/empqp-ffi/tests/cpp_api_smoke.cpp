@@ -36,11 +36,40 @@ static_assert(sizeof(EmpqpSolveStats) == 112, "EmpqpSolveStats ABI size mismatch
 static_assert(sizeof(EmpqpVerifyReport) == 80, "EmpqpVerifyReport ABI size mismatch");
 static_assert(sizeof(EmpqpCodegenOptions) == 56, "EmpqpCodegenOptions ABI size mismatch");
 static_assert(sizeof(EmpqpCodegenWcet) == 136, "EmpqpCodegenWcet ABI size mismatch");
+static_assert(sizeof(EmpqpSolveConfigEx) == 72, "EmpqpSolveConfigEx ABI size mismatch");
+static_assert(sizeof(EmpqpSolveStatsEx) == 448, "EmpqpSolveStatsEx ABI size mismatch");
+static_assert(sizeof(EmpqpRegionCallbackView) == 16 + 8 * sizeof(std::size_t) + 8,
+              "EmpqpRegionCallbackView ABI size mismatch");
+static_assert(sizeof(EmpqpFairAuditReport) == 120, "EmpqpFairAuditReport ABI size mismatch");
+static_assert(sizeof(EmpqpEvaluatorMemoryReport) == 112,
+              "EmpqpEvaluatorMemoryReport ABI size mismatch");
+static_assert(sizeof(EmpqpEvaluatorWcetBounds) == 120,
+              "EmpqpEvaluatorWcetBounds ABI size mismatch");
+static_assert(sizeof(EmpqpCertTreeConfig) == 48, "EmpqpCertTreeConfig ABI size mismatch");
+static_assert(sizeof(EmpqpCertTreeReport) == 72, "EmpqpCertTreeReport ABI size mismatch");
+static_assert(sizeof(EmpqpCertQueryStats) == 48, "EmpqpCertQueryStats ABI size mismatch");
+static_assert(sizeof(EmpqpCertBatchSummary) == 64, "EmpqpCertBatchSummary ABI size mismatch");
+static_assert(sizeof(EmpqpHybridMemoryReport) == 40, "EmpqpHybridMemoryReport ABI size mismatch");
+static_assert(sizeof(EmpqpCodegenOptionsEx) == 88, "EmpqpCodegenOptionsEx ABI size mismatch");
+static_assert(sizeof(EmpqpCodegenWcetEx) == 160, "EmpqpCodegenWcetEx ABI size mismatch");
 static_assert(std::is_standard_layout_v<EmpqpSolveConfig>, "EmpqpSolveConfig must be standard-layout");
 static_assert(std::is_standard_layout_v<EmpqpSolveStats>, "EmpqpSolveStats must be standard-layout");
 static_assert(std::is_standard_layout_v<EmpqpVerifyReport>, "EmpqpVerifyReport must be standard-layout");
 static_assert(std::is_standard_layout_v<EmpqpCodegenOptions>, "EmpqpCodegenOptions must be standard-layout");
 static_assert(std::is_standard_layout_v<EmpqpCodegenWcet>, "EmpqpCodegenWcet must be standard-layout");
+static_assert(std::is_standard_layout_v<EmpqpSolveConfigEx>, "EmpqpSolveConfigEx must be standard-layout");
+static_assert(std::is_standard_layout_v<EmpqpSolveStatsEx>, "EmpqpSolveStatsEx must be standard-layout");
+static_assert(std::is_standard_layout_v<EmpqpRegionCallbackView>, "EmpqpRegionCallbackView must be standard-layout");
+static_assert(std::is_standard_layout_v<EmpqpFairAuditReport>, "EmpqpFairAuditReport must be standard-layout");
+static_assert(std::is_standard_layout_v<EmpqpEvaluatorMemoryReport>, "EmpqpEvaluatorMemoryReport must be standard-layout");
+static_assert(std::is_standard_layout_v<EmpqpEvaluatorWcetBounds>, "EmpqpEvaluatorWcetBounds must be standard-layout");
+static_assert(std::is_standard_layout_v<EmpqpCertTreeConfig>, "EmpqpCertTreeConfig must be standard-layout");
+static_assert(std::is_standard_layout_v<EmpqpCertTreeReport>, "EmpqpCertTreeReport must be standard-layout");
+static_assert(std::is_standard_layout_v<EmpqpCertQueryStats>, "EmpqpCertQueryStats must be standard-layout");
+static_assert(std::is_standard_layout_v<EmpqpCertBatchSummary>, "EmpqpCertBatchSummary must be standard-layout");
+static_assert(std::is_standard_layout_v<EmpqpHybridMemoryReport>, "EmpqpHybridMemoryReport must be standard-layout");
+static_assert(std::is_standard_layout_v<EmpqpCodegenOptionsEx>, "EmpqpCodegenOptionsEx must be standard-layout");
+static_assert(std::is_standard_layout_v<EmpqpCodegenWcetEx>, "EmpqpCodegenWcetEx must be standard-layout");
 
 struct ProblemDeleter {
     void operator()(EmpqpProblem *p) const noexcept { empqp_problem_free(p); }
@@ -57,12 +86,20 @@ struct OnlineSolverDeleter {
 struct CodegenOutputDeleter {
     void operator()(EmpqpCodegenOutput *p) const noexcept { empqp_codegen_output_free(p); }
 };
+struct CertTreeDeleter {
+    void operator()(EmpqpCertTree *p) const noexcept { empqp_cert_tree_free(p); }
+};
+struct HybridDeleter {
+    void operator()(EmpqpHybridEvaluator *p) const noexcept { empqp_hybrid_free(p); }
+};
 
 using ProblemPtr = std::unique_ptr<EmpqpProblem, ProblemDeleter>;
 using SolutionPtr = std::unique_ptr<EmpqpSolution, SolutionDeleter>;
 using EvaluatorPtr = std::unique_ptr<EmpqpEvaluator, EvaluatorDeleter>;
 using OnlineSolverPtr = std::unique_ptr<EmpqpOnlineSolver, OnlineSolverDeleter>;
 using CodegenOutputPtr = std::unique_ptr<EmpqpCodegenOutput, CodegenOutputDeleter>;
+using CertTreePtr = std::unique_ptr<EmpqpCertTree, CertTreeDeleter>;
+using HybridPtr = std::unique_ptr<EmpqpHybridEvaluator, HybridDeleter>;
 
 bool check_cond(bool cond, const char *msg, int line) {
     if (!cond) {
@@ -88,9 +125,12 @@ int test_error_and_null_paths() {
     empqp_evaluator_free(nullptr);
     empqp_online_solver_free(nullptr);
     empqp_codegen_output_free(nullptr);
+    empqp_cert_tree_free(nullptr);
+    empqp_hybrid_free(nullptr);
 
     CHECK(empqp_abi_version() == EMPQP_ABI_VERSION, "ABI version mismatch");
-    CHECK(EMPQP_ABI_VERSION == EMPQP_ABI_VERSION_1_0, "ABI version macro mismatch");
+    CHECK(EMPQP_ABI_VERSION == EMPQP_ABI_VERSION_1_1, "ABI version v1.1 macro mismatch");
+    CHECK(EMPQP_ABI_VERSION_1_0 == 0x00010000U, "ABI version v1.0 macro mismatch");
 
     EmpqpProblem *raw_prob = nullptr;
     CHECK(empqp_problem_load_file(nullptr, &raw_prob) == EMPQP_ERR_NULL,
@@ -460,6 +500,68 @@ int main() {
         CHECK(wcet.index_mode == EMPQP_CODEGEN_INDEX_TONDEL_OHDD && wcet.n_out == 1U &&
                   wcet.n_regions == stats.n_regions && wcet.flash_bytes_total > 0U,
               "codegen wcet valid");
+    }
+
+    // ABI v1.1 C++17 RAII smoke checks (CertTree, Hybrid, EvaluatorEx, OnlineBatch, CodegenEx, FairAudit).
+    {
+        EmpqpCertTreeConfig ct_cfg = empqp_cert_tree_config_default();
+        ct_cfg.max_leaves = 1024U;
+        ct_cfg.n_threads = 1U;
+        EmpqpCertTree *raw_ct = nullptr;
+        CHECK(empqp_cert_tree_new(prob.get(), &ct_cfg, &raw_ct) == EMPQP_OK,
+              "C++17 cert_tree_new failed");
+        CertTreePtr ct(raw_ct);
+        EmpqpCertTreeReport ct_rep{};
+        CHECK(empqp_cert_tree_report(ct.get(), &ct_rep) == EMPQP_OK && ct_rep.all_certified == 1,
+              "C++17 cert_tree_report failed");
+        const std::array<double, kP> qpt{0.1, -0.2};
+        std::array<double, kN> zct{};
+        EmpqpCertQueryStats qs{};
+        std::int32_t ok_ct = 0;
+        CHECK(empqp_cert_tree_eval_single_f64(ct.get(), qpt.data(), zct.data(), &ok_ct, &qs) ==
+                  EMPQP_OK &&
+                  ok_ct == 1 && qs.kkt_res <= 1e-9,
+              "C++17 cert_tree_eval_single failed");
+
+        EmpqpHybridEvaluator *raw_hyb = nullptr;
+        CHECK(empqp_hybrid_new(sol.get(), prob.get(), 3U, EMPQP_TOPK_CROSS_EXACT,
+                               EMPQP_PRECISION_ADAPTIVE_EFT_106, &raw_hyb) == EMPQP_OK,
+              "C++17 hybrid_new failed");
+        HybridPtr hyb(raw_hyb);
+        EmpqpHybridMemoryReport hmem{};
+        CHECK(empqp_hybrid_memory_report(hyb.get(), &hmem) == EMPQP_OK && hmem.top_k_regions == 3U,
+              "C++17 hybrid_memory_report failed");
+
+        EmpqpEvaluator *raw_ev_ex = nullptr;
+        CHECK(empqp_evaluator_new_ex(sol.get(), prob.get(), EMPQP_FALLBACK_ONLINE,
+                                     EMPQP_PRECISION_ADAPTIVE_EFT_106, EMPQP_INDEX_ULTRA_SLIM,
+                                     0.0, 1U, &raw_ev_ex) == EMPQP_OK,
+              "C++17 evaluator_new_ex failed");
+        EvaluatorPtr ev_ex(raw_ev_ex);
+        EmpqpEvaluatorMemoryReport emem{};
+        EmpqpEvaluatorWcetBounds ewcet{};
+        CHECK(empqp_evaluator_memory_report(ev_ex.get(), &emem) == EMPQP_OK && emem.total_bytes > 0U,
+              "C++17 evaluator_memory_report failed");
+        CHECK(empqp_evaluator_wcet_bounds(ev_ex.get(), &ewcet) == EMPQP_OK &&
+                  ewcet.index_mode == EMPQP_INDEX_ULTRA_SLIM,
+              "C++17 evaluator_wcet_bounds failed");
+
+        EmpqpFairAuditReport fa{};
+        CHECK(empqp_fair_audit(prob.get(), sol.get(), sol.get(), 1U, &fa) == EMPQP_OK &&
+                  fa.strict_status == EMPQP_AUDIT_PASS && fa.has_tier_b == 1,
+              "C++17 fair_audit failed");
+
+        EmpqpCodegenOptionsEx cg_ex = empqp_codegen_options_ex_default();
+        cg_ex.single_header = 1U;
+        EmpqpCodegenOutput *raw_cg_ex = nullptr;
+        CHECK(empqp_solution_codegen_c99_ex(sol.get(), "cpp_fast_ctrl", &cg_ex, nullptr, 0U,
+                                            nullptr, nullptr, &raw_cg_ex) == EMPQP_OK,
+              "C++17 codegen_c99_ex failed");
+        CodegenOutputPtr cg_ex_ptr(raw_cg_ex);
+        EmpqpCodegenWcetEx wex{};
+        CHECK(empqp_codegen_output_wcet_ex(cg_ex_ptr.get(), &wex) == EMPQP_OK &&
+                  wex.index_mode == EMPQP_CODEGEN_INDEX_FAST_BST,
+              "C++17 codegen_output_wcet_ex failed");
     }
 
     std::printf("CPP17_SMOKE_PASS regions=%llu threads=%zu queries=%zu "

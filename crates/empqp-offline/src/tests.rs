@@ -410,13 +410,18 @@ fn test_min_norm_radius_validation_resource_limits_and_terminal_statuses() {
         vec![1.0, 1.0],
     );
 
-    // 1) min_norm_radius < 1e-7 or non-finite -> InvalidInput
-    for &bad_r in &[-1.0, 0.0, 1e-12, 9.99999e-8, f64::NAN, f64::INFINITY] {
+    // 1) min_norm_radius < R_MIN_FLOOR (1e-10) or non-finite -> InvalidInput
+    for &bad_r in &[-1.0, 0.0, 1e-12, 9.99999e-11, f64::NAN, f64::INFINITY] {
         let s = SolveSettings::with_min_radius(bad_r);
         let sol = solve_with_settings(&raw_ok, &s);
         assert_eq!(sol.status, SolveStatus::InvalidInput, "bad_r={bad_r}");
     }
-    for &good_r in &[R_MIN, BENCHMARK_RADIUS, 1e-4] {
+    for &good_r in &[
+        empqp_core::types::R_MIN_FLOOR,
+        R_MIN,
+        BENCHMARK_RADIUS,
+        1e-4,
+    ] {
         let s = SolveSettings::with_min_radius(good_r);
         let sol = solve_with_settings(&raw_ok, &s);
         assert_eq!(sol.status, SolveStatus::Solved, "good_r={good_r}");
@@ -2214,6 +2219,7 @@ fn test_dd_solve_active_kkt_laws_aligns_large_slope_intercept() {
         psd_max_inact_u_norm: f64::INFINITY,
         psd_max_inact_raw_err: f64::INFINITY,
         psd_inact_dropped_near_const: true,
+        ambiguous_radius_kept: false,
         tier1_factor: crate::kkt::CachedTier1Factor::None,
     };
     let det = ws.check_orig_kkt_detail(&prob, &sys, &apt);
@@ -3275,6 +3281,7 @@ fn test_eval_ball_metrics_5_catches_ill_conditioned_dual_perturbation() {
         psd_max_inact_u_norm: f64::INFINITY,
         psd_max_inact_raw_err: f64::INFINITY,
         psd_inact_dropped_near_const: true,
+        ambiguous_radius_kept: false,
         tier1_factor: crate::kkt::CachedTier1Factor::None,
     };
 
@@ -3355,6 +3362,7 @@ fn test_certified_tier1_export_bound_rejects_ill_conditioned_dense_h_slope_resid
         psd_max_inact_u_norm: f64::INFINITY,
         psd_max_inact_raw_err: f64::INFINITY,
         psd_inact_dropped_near_const: true,
+        ambiguous_radius_kept: false,
         tier1_factor: crate::kkt::CachedTier1Factor::MgsQr {
             r_a: Vec::new(),
             r_min: 1.0,
@@ -3509,6 +3517,7 @@ fn test_eval_ball_metrics_5_nan_center_or_radius_fails_closed() {
         psd_max_inact_u_norm: f64::INFINITY,
         psd_max_inact_raw_err: f64::INFINITY,
         psd_inact_dropped_near_const: true,
+        ambiguous_radius_kept: false,
         tier1_factor: crate::kkt::CachedTier1Factor::None,
     };
 
@@ -6870,6 +6879,7 @@ fn test_extreme_dual_slope_origin_cancel_and_roundtrip_verify() {
         psd_max_inact_u_norm: f64::INFINITY,
         psd_max_inact_raw_err: f64::INFINITY,
         psd_inact_dropped_near_const: true,
+        ambiguous_radius_kept: false,
         tier1_factor: crate::kkt::CachedTier1Factor::None,
     };
     let m_bias = eval_ball_metrics_5(&prob, &sys_biased, &[c0], half_w + 1e-13, &mut ws)
@@ -7050,6 +7060,7 @@ fn test_export_cert_and_whitening_adversarial_counterexamples() {
             psd_max_inact_u_norm: f64::INFINITY,
             psd_max_inact_raw_err: f64::INFINITY,
             psd_inact_dropped_near_const: true,
+            ambiguous_radius_kept: false,
             tier1_factor: crate::kkt::CachedTier1Factor::None,
         };
         let cert_np2 = try_certified_tier1_export_bound(
@@ -7121,6 +7132,7 @@ fn test_export_cert_and_whitening_adversarial_counterexamples() {
             psd_max_inact_u_norm: f64::INFINITY,
             psd_max_inact_raw_err: f64::INFINITY,
             psd_inact_dropped_near_const: true,
+            ambiguous_radius_kept: false,
             tier1_factor: crate::kkt::CachedTier1Factor::None,
         };
         assert!(
@@ -7236,6 +7248,7 @@ fn test_export_cert_and_whitening_adversarial_counterexamples() {
             psd_max_inact_u_norm: f64::INFINITY,
             psd_max_inact_raw_err: f64::INFINITY,
             psd_inact_dropped_near_const: true,
+            ambiguous_radius_kept: false,
             tier1_factor: crate::kkt::CachedTier1Factor::None,
         };
         // (a) r_safe < r_cut: must return false (never demote / drop region!)
@@ -8605,6 +8618,7 @@ fn test_eq_early_exit_merges_red_and_eq_dual_shifts() {
         psd_max_inact_u_norm: f64::INFINITY,
         psd_max_inact_raw_err: f64::INFINITY,
         psd_inact_dropped_near_const: true,
+        ambiguous_radius_kept: false,
         tier1_factor: crate::kkt::CachedTier1Factor::None,
     };
 
@@ -11007,6 +11021,7 @@ fn test_tier2_dual_sensitivity_bound_catches_small_sigma_min() {
         psd_max_inact_u_norm: f64::INFINITY,
         psd_max_inact_raw_err: f64::INFINITY,
         psd_inact_dropped_near_const: true,
+        ambiguous_radius_kept: false,
         tier1_factor: crate::kkt::CachedTier1Factor::None,
     };
 

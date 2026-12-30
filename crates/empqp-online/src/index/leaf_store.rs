@@ -443,9 +443,16 @@ impl Rank1LawForest {
         // 2. Seed remaining slots ordered by descending Chebyshev radius (or existing hot rank).
         let mut rem_order: Vec<usize> = (n_pin..k_slots).collect();
         if force_root_top_k == 0 {
+            let rad_key = |slot: usize| -> f64 {
+                let v = sol.cheb_radii_norm[slot_to_orig[slot] as usize];
+                if v.is_finite() {
+                    v
+                } else {
+                    f64::NEG_INFINITY
+                }
+            };
             rem_order.sort_unstable_by(|&a, &b| {
-                sol.cheb_radii_norm[slot_to_orig[b] as usize]
-                    .total_cmp(&sol.cheb_radii_norm[slot_to_orig[a] as usize])
+                rad_key(b).total_cmp(&rad_key(a)).then_with(|| a.cmp(&b))
             });
         }
         for seed in rem_order {
@@ -718,11 +725,18 @@ impl ParetoHotAtlas {
             }
         }
 
+        let rad_key = |r: u32| -> f64 {
+            let v = centered.norm_cheb_radii[r as usize];
+            if v.is_finite() {
+                v
+            } else {
+                f64::NEG_INFINITY
+            }
+        };
         ranked.sort_unstable_by(|a, b| {
-            b.0.cmp(&a.0).then_with(|| {
-                centered.norm_cheb_radii[b.1 as usize]
-                    .total_cmp(&centered.norm_cheb_radii[a.1 as usize])
-            })
+            b.0.cmp(&a.0)
+                .then_with(|| rad_key(b.1).total_cmp(&rad_key(a.1)))
+                .then_with(|| a.1.cmp(&b.1))
         });
 
         let k_hot = ranked.len().min(k_hot_max);
