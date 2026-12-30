@@ -6812,7 +6812,11 @@ fn test_verify_extreme_off_center_domain_aux_duals_and_value_fn() {
             rep.passed,
             "off-center domain (offset={offset}) aux duals/value_fn/output_map must verify: {rep:?}"
         );
-        assert!(rep.max_kkt_err < 1e-11, "max_kkt_err={:.3e}", rep.max_kkt_err);
+        assert!(
+            rep.max_kkt_err < 1e-11,
+            "max_kkt_err={:.3e}",
+            rep.max_kkt_err
+        );
     }
 
     // 2D off-center high-cancellation test (verifies 106-bit EFT `eval_primal` in aux synthesis & verify).
@@ -6864,7 +6868,11 @@ fn test_verify_extreme_off_center_domain_aux_duals_and_value_fn() {
         rep2.passed,
         "2D off-center 1e7+0.3 aux duals/value_fn/output_map must verify: {rep2:?}"
     );
-    assert!(rep2.max_kkt_err < 1e-11, "2D max_kkt_err={:.3e}", rep2.max_kkt_err);
+    assert!(
+        rep2.max_kkt_err < 1e-11,
+        "2D max_kkt_err={:.3e}",
+        rep2.max_kkt_err
+    );
 
     // Fixed-dimension tolerance inflation guard: huge cancelling fixed-dim aux tamper must be rejected.
     let raw_fix = empqp_core::types::MpqpRaw {
@@ -7051,11 +7059,7 @@ fn test_verify_extreme_off_center_domain_aux_duals_and_value_fn() {
         k_th: 0,
         n_eq: 0,
         flags: 0,
-        h: vec![
-            big, mid, -big,
-            mid, big, -big,
-            -big, -big, 2.0 * big,
-        ],
+        h: vec![big, mid, -big, mid, big, -big, -big, -big, 2.0 * big],
         f: vec![0.0; 3],
         f_th: vec![0.0; 3],
         a: vec![],

@@ -419,11 +419,8 @@ pub(crate) fn compute_explicit_aux_view_with_deadline(
                 d_hi = s2;
                 d_lo += e2 + p_lo + (-0.5 * theta_c[a]) * qt_lo;
             }
-            aux.val_d.push(if !d_hi.is_finite() {
-                d_hi
-            } else {
-                d_hi + d_lo
-            });
+            aux.val_d
+                .push(if !d_hi.is_finite() { d_hi } else { d_hi + d_lo });
         }
     }
 
@@ -456,11 +453,8 @@ pub(crate) fn compute_explicit_aux_view_with_deadline(
                     aux.out_f.push(eft_dot_value(c_row, &fz_col));
                 }
                 let y_c = eft_affine_eval(om.d[row], c_row, &z_c);
-                aux.out_g.push(eft_affine_sub(
-                    y_c,
-                    &aux.out_f[base_f..base_f + p],
-                    theta_c,
-                ));
+                aux.out_g
+                    .push(eft_affine_sub(y_c, &aux.out_f[base_f..base_f + p], theta_c));
             }
         }
     }

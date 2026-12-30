@@ -555,7 +555,11 @@ fn validate_aux_data(
                             grad_abs = empqp_core::cpu::fmadd(u.abs(), v.abs(), grad_abs);
                         }
                     }
-                    let grad_ref = if !gr_hi.is_finite() { gr_hi } else { gr_hi + gr_lo };
+                    let grad_ref = if !gr_hi.is_finite() {
+                        gr_hi
+                    } else {
+                        gr_hi + gr_lo
+                    };
                     let c_bound_j = grad_ref.abs() + free_grad_abs;
                     c_free_bound[j] = c_bound_j;
                     let c_j_capped = c_vec[j].abs().min(c_bound_j);
@@ -723,11 +727,8 @@ fn validate_aux_data(
                                     let (sn, q) = empqp_core::eft::two_sum(f_hi, pr);
                                     f_hi = sn;
                                     f_lo += q + er;
-                                    f_abs = empqp_core::cpu::fmadd(
-                                        c_row[k].abs(),
-                                        fz_kj.abs(),
-                                        f_abs,
-                                    );
+                                    f_abs =
+                                        empqp_core::cpu::fmadd(c_row[k].abs(), fz_kj.abs(), f_abs);
                                 }
                                 let f_ref = f_hi + f_lo;
                                 let f_diff = ((out_f_row[j] - f_ref) * sj).abs();
