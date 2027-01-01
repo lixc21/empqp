@@ -51,12 +51,12 @@ jobs:
       checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
     steps:
       - name: Checkout repository (target tag if manually specified)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.sha }}
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -166,7 +166,7 @@ jobs:
       image: quay.io/pypa/manylinux_2_28_x86_64
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.checkout_ref }}
 
@@ -329,7 +329,7 @@ jobs:
           ls -lh dist/bundles dist/wheels
 
       - name: Upload Linux x86_64 release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux-x86_64
           path: |
@@ -344,7 +344,7 @@ jobs:
       image: quay.io/pypa/manylinux_2_28_aarch64
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.checkout_ref }}
 
@@ -509,7 +509,7 @@ jobs:
           ls -lh dist/bundles dist/wheels
 
       - name: Upload Linux aarch64 release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux-aarch64
           path: |
@@ -524,7 +524,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.checkout_ref }}
 
@@ -532,7 +532,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -661,7 +661,7 @@ jobs:
           ls -lh dist/bundles dist/wheels
 
       - name: Upload macOS arm64 release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-macos-arm64
           path: |
@@ -674,7 +674,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.checkout_ref }}
 
@@ -682,7 +682,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -873,7 +873,7 @@ jobs:
           Get-ChildItem dist\bundles, dist\wheels
 
       - name: Upload Windows x86_64 release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows-x86_64
           path: |
@@ -896,7 +896,7 @@ jobs:
           dnf clean all
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.checkout_ref }}
 
@@ -965,7 +965,7 @@ jobs:
           )
 
       - name: Upload Linux x86_64 CUDA wheel
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-cuda-linux-x86_64
           path: dist/wheels/empqp_cuda-*.whl
@@ -976,7 +976,7 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.checkout_ref }}
 
@@ -984,7 +984,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -992,7 +992,7 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
 
       - name: Install CUDA 12.6 Toolkit
-        uses: Jimver/cuda-toolkit@v0.2.21
+        uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: "12.6.3"
           method: "network"
@@ -1042,7 +1042,7 @@ jobs:
           }
 
       - name: Upload Windows x86_64 CUDA wheel
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-cuda-windows-x86_64
           path: dist/wheels/empqp_cuda-*.whl
@@ -1053,7 +1053,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.checkout_ref }}
 
@@ -1145,7 +1145,7 @@ jobs:
           PY
 
       - name: Upload clean source tarball
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-source
           path: dist/src/*.tar.gz
@@ -1164,12 +1164,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: raw-assets
 
@@ -1214,7 +1214,7 @@ jobs:
           )
 
       - name: Upload verified release bundle (including dry-runs)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-bundle-${{ needs.prepare.outputs.tag }}
           path: release-assets/*
@@ -1232,13 +1232,13 @@ jobs:
       contents: write
     steps:
       - name: Download verified release bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-bundle-${{ needs.prepare.outputs.tag }}
           path: release-assets
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ needs.prepare.outputs.checkout_ref }}
@@ -1265,7 +1265,7 @@ jobs:
       contents: read
     steps:
       - name: Download verified release bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-bundle-${{ needs.prepare.outputs.tag }}
           path: all-assets
@@ -1308,7 +1308,7 @@ jobs:
       contents: read
     steps:
       - name: Download verified release bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-bundle-${{ needs.prepare.outputs.tag }}
           path: all-assets
@@ -1350,7 +1350,7 @@ jobs:
       contents: read
     steps:
       - name: Download verified release bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-bundle-${{ needs.prepare.outputs.tag }}
           path: all-assets
@@ -1396,7 +1396,7 @@ jobs:
       contents: read
     steps:
       - name: Download verified release bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-bundle-${{ needs.prepare.outputs.tag }}
           path: all-assets
@@ -1440,7 +1440,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.checkout_ref }}
 
